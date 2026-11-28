@@ -6,6 +6,7 @@
  * console (src/console/fmt.rs) can reproduce it byte for byte: no locale, no
  * floating point, no time zone (UTC throughout). */
 #include "hub_console_fmt.h"
+#include "hub_addr.h"
 #include <ctype.h>
 #include <stdarg.h>
 #include <strings.h>
@@ -1203,8 +1204,9 @@ static void render_bot_revoked(const fmt_ctx_t *ctx, const creply_t *rep, flines
 /* ==========================================================================
  * Peers and the mesh
  * ========================================================================== */
+/* ip:port of a peer record, "[v6]:port" for IPv6 (2.5.5 H4). */
 static void addr_of(const crec_t *r, char *out, size_t cap) {
-  snprintf(out, cap, "%s:%lld", rv(r, "ip") ? rv(r, "ip") : "?", rvi(r, "port", 0));
+  hub_hostport_format(out, cap, rv(r, "ip"), rvi(r, "port", 0));
 }
 
 static const char *peer_name(const crec_t *r) {
@@ -1707,7 +1709,7 @@ static void render_peer_list(const fmt_ctx_t *ctx, const creply_t *rep, flines_t
     char addr[96], bots[16], link[64], upt[32], cron[16];
     /* the address others dial: the looked-up public one before a bind */
     const char *ip = rvs(r, "public") ? rv(r, "public") : rv(r, "bind_ip");
-    snprintf(addr, sizeof(addr), "%s:%lld", ip ? ip : "?", rvi(r, "port", 0));
+    hub_hostport_format(addr, sizeof(addr), ip, rvi(r, "port", 0));
     snprintf(bots, sizeof(bots), "%lld", rvi(r, "bots", 0));
     snprintf(link, sizeof(link), "%s this hub", GL(G_DOT));
     span_since(ctx, rvi(r, "started", 0), upt, sizeof(upt));
@@ -1797,7 +1799,7 @@ static void render_peer_show(const fmt_ctx_t *ctx, const creply_t *rep, flines_t
   for (int i = 0; i < rep->n && !r; i++)
     if (!strcmp(rep->r[i].type, "peer")) r = &rep->r[i];
   if (!r) return;
-  char title[96], link[96], v[512], a[48], b[48];
+  char title[96], link[96], v[512], a[HUB_HOSTPORT_MAX], b[48];
   snprintf(title, sizeof(title), "Hub %s", peer_name(r));
   peer_link(ctx, r, link, sizeof(link));
   fmt_title(ctx, out, title, link);
@@ -1880,19 +1882,32 @@ static void render_hub_show(const fmt_ctx_t *ctx, const crec_t *h, flines_t *out
   snprintf(v, sizeof(v), "%s %s code %s %s started %s", rv(h, "ver") ? rv(h, "ver") : "?",
            GL(G_DOT), rv(h, "base") ? rv(h, "base") : "?", GL(G_DOT), a);
   fmt_card_line(ctx, out, L, "version", v, RL_NORMAL);
-  if (rvs(h, "pending_bind_ip") || rvs(h, "pending_port"))
-    snprintf(v, sizeof(v), "%s:%lld %s %s:%lld after restart", rv(h, "bind_ip"),
-             rvi(h, "port", 0), GL(G_ARROW),
-             rvs(h, "pending_bind_ip") ? rv(h, "pending_bind_ip") : rv(h, "bind_ip"),
-             rvi(h, "pending_port", rvi(h, "port", 0)));
-  else
-    snprintf(v, sizeof(v), "%s:%lld", rv(h, "bind_ip") ? rv(h, "bind_ip") : "?", rvi(h, "port", 0));
+  /* host:port as "[v6]:port" for IPv6 (2.5.5 H4) */
+  char hp[HUB_HOSTPORT_MAX], hp2[HUB_HOSTPORT_MAX];
+  hub_hostport_format(hp, sizeof(hp), rv(h, "bind_ip"), rvi(h, "port", 0));
+  if (rvs(h, "pending_bind_ip") || rvs(h, "pending_port")) {
+    hub_hostport_format(hp2, sizeof(hp2),
+                        rvs(h, "pending_bind_ip") ? rv(h, "pending_bind_ip") : rv(h, "bind_ip"),
+                        rvi(h, "pending_port", rvi(h, "port", 0)));
+    snprintf(v, sizeof(v), "%s %s %s after restart", hp, GL(G_ARROW), hp2);
+  } else {
+    snprintf(v, sizeof(v), "%s", hp);
+  }
+  if (rvs(h, "bind_ip6")) {  /* the second, IPv6-only listener (2.5.5 H4) */
+    hub_hostport_format(hp2, sizeof(hp2), rv(h, "bind_ip6"), rvi(h, "port", 0));
+    size_t vl = strlen(v);
+    snprintf(v + vl, sizeof(v) - vl, " %s %s", GL(G_DOT), hp2);
+  }
+  if (rvs(h, "pending_bind_ip6")) {
+    size_t vl = strlen(v);
+    snprintf(v + vl, sizeof(v) - vl, " (bindip6 %s after restart)", rv(h, "pending_bind_ip6"));
+  }
   fmt_card_line(ctx, out, L, "listening", v, RL_NORMAL);
   if (rvs(h, "public")) {
     char a2[64];
     fmt_when(rvi(h, "public_at", 0), ctx->now, a2, sizeof(a2));
-    snprintf(v, sizeof(v), "%s:%lld %s looked up %s", rv(h, "public"),
-             rvi(h, "port", 0), GL(G_DOT), a2);
+    hub_hostport_format(hp, sizeof(hp), rv(h, "public"), rvi(h, "port", 0));
+    snprintf(v, sizeof(v), "%s %s looked up %s", hp, GL(G_DOT), a2);
     fmt_card_line(ctx, out, L, "public", v, RL_NORMAL);
   }
   /* the 88-character key on one unbroken line (D10) */
@@ -1922,7 +1937,7 @@ static void render_hub_show(const fmt_ctx_t *ctx, const crec_t *h, flines_t *out
   snprintf(v, sizeof(v), "hubs: hub add %s <key>   %s   bots: +hub host:port <key>",
            GL(G_ELL), GL(G_DOT));
   fmt_card_line(ctx, out, L, "give to", v, RL_DIM);
-  static const char *const known[] = {"name", "uuid", "ver", "base", "started", "bind_ip", "port",
+  static const char *const known[] = {"name", "uuid", "ver", "base", "started", "bind_ip", "bind_ip6", "pending_bind_ip6", "port",
                                       "pending_bind_ip", "pending_port", "public", "public_at", "key", "fp", "ssh_fp",
                                       "peers_up", "peers", "hubs_up", "hubs", "bots_here",
                                       "bots_online", "bots", "autopurge", "log_file", "log_console", "log_size", NULL};
@@ -1939,14 +1954,17 @@ static void render_hub_settings(const fmt_ctx_t *ctx, const crec_t *h, flines_t 
   long long d = rvi(h, "autopurge", 0);
   if (d > 0) snprintf(ap, sizeof(ap), "%lld days", d);
   else snprintf(ap, sizeof(ap), "off");
-  const char *rows[5][3] = {
+  const char *b6 = rvs(h, "pending_bind_ip6") ? rv(h, "pending_bind_ip6")
+                   : rvs(h, "bind_ip6")        ? rv(h, "bind_ip6") : "off";
+  const char *rows[6][3] = {
     {"name", rv(h, "name"), "this hub's name (A-Z a-z 0-9 . _ -, 1-63)"},
     {"bindip", rvs(h, "pending_bind_ip") ? rv(h, "pending_bind_ip") : rv(h, "bind_ip"),
      "address to listen on (restart)"},
+    {"bindip6", b6, "a second, IPv6-only address beside an IPv4 bindip (restart)"},
     {"port", port, "port to listen on (restart)"},
     {"pubkey", rv(h, "fp"), "re-store the public key (must match the private key)"},
     {"autopurge", ap, "purge tombstones older than <days> daily (0 = off)"}};
-  for (int i = 0; i < 5; i++) tbl_row(ctx, &t, RL_NORMAL, NULL, rows[i]);
+  for (int i = 0; i < 6; i++) tbl_row(ctx, &t, RL_NORMAL, NULL, rows[i]);
   tbl_render(ctx, out, &t);
   tbl_free(&t);
   line(out, RL_DIM, "  cron: each hub's keepalive crontab line (hub list CRON column); help hub set");
@@ -2058,9 +2076,13 @@ static void render_hub_set(const fmt_ctx_t *ctx, const creply_t *rep, flines_t *
   if (!strcmp(setting, "autopurge"))
     effect(ctx, out, "every hub uses it; the hub with the lowest uuid runs the purge");
   if (rvb(r, "restart")) {
-    snprintf(ph, sizeof(ph), "takes effect when the hub restarts; it listens on %s:%s until then",
-             rv(r, "listen_ip") ? rv(r, "listen_ip") : "?",
-             rv(r, "listen_port") ? rv(r, "listen_port") : "?");
+    char lhp[HUB_HOSTPORT_MAX];   /* "[v6]:port" for IPv6 (2.5.5 H4) */
+    if (rv(r, "listen_port"))
+      hub_hostport_format(lhp, sizeof(lhp), rv(r, "listen_ip"), rvi(r, "listen_port", 0));
+    else
+      snprintf(lhp, sizeof(lhp), "%s:?", rv(r, "listen_ip") ? rv(r, "listen_ip") : "?");
+    snprintf(ph, sizeof(ph), "takes effect when the hub restarts; it listens on %s until then",
+             lhp);
     effect(ctx, out, ph);
     if (!strcmp(setting, "port")) {
       snprintf(ph, sizeof(ph), "after the restart, admins connect with ssh -p %s; other hubs and bots must use :%s",
@@ -2201,16 +2223,21 @@ static const char *const OPNAME[256] = {
  [0x8B] = "CMD_CRON_SET", [0x8C] = "CMD_HUB_ROLLCALL", [0x8D] = "CMD_HUB_ROLLCALL_ACK", [0x8E] = "CMD_PRESENCE2",
  [0x8F] = "CMD_BOT_TREE_DELTA", [0x90] = "CMD_BOT_TREE_PULL", [0x91] = "CMD_CONFIG_DELTA",
  [0x92] = "CMD_CFG_RESYNC", [0x93] = "CMD_ADMIN_BOT_RESYNC", [0x94] = "CMD_SYNC_DIGEST",
- [0x96] = "CMD_BOT_IRC_LINK", [0x97] = "CMD_ADMIN_POOL", [0x98] = "CMD_BOT_MOVE", [0x99] = "CMD_CHAN_ELECT_END", [0x9A] = "CMD_BOT_CHAN_STATE", [0x9B] = "CMD_BOT_HUB_MOVE", [0x9C] = "CMD_ADMIN_BOT_MOVE", [0x95] = "CMD_CHAN_WHO",
+ [0x96] = "CMD_BOT_IRC_LINK", [0x97] = "CMD_ADMIN_POOL", [0x98] = "CMD_BOT_MOVE", [0x99] = "CMD_CHAN_ELECT_END", [0x9A] = "CMD_BOT_CHAN_STATE", [0x9B] = "CMD_BOT_HUB_MOVE", [0x9C] = "CMD_ADMIN_BOT_MOVE", [0x9D] = "CMD_BOT_MOVE_REQ", [0x9E] = "CMD_BOT_MOVE_ANS", [0x95] = "CMD_CHAN_WHO",
 };
 
 /* The NAME cell for a stats "code" (0x%02X).  Every opcode a supported
  * version sends is in OPNAME; anything else (a retired value, a test's probe,
  * a hostile peer) is "unknown": match it by its code. */
 static const char *stats_op_name(const char *code) {
-  char *end = NULL;
-  unsigned long op = code ? strtoul(code, &end, 16) : 256;
-  if (!code || end == code || op > 255 || !OPNAME[op]) return "unknown";
+  if (!code) return "unknown";
+  const char *d = (code[0] == '0' && (code[1] == 'x' || code[1] == 'X')) ? code + 2 : code;
+  size_t len = strlen(d);
+  if (len == 0 || len > 2) return "unknown";
+  for (size_t i = 0; i < len; i++)
+    if (!isxdigit((unsigned char)d[i])) return "unknown";
+  unsigned long op = strtoul(d, NULL, 16);
+  if (!OPNAME[op]) return "unknown";
   return OPNAME[op];
 }
 
@@ -2810,37 +2837,54 @@ static void render_log_set(const fmt_ctx_t *ctx, const creply_t *rep, flines_t *
 /* ==========================================================================
  * Access lists
  * ========================================================================== */
-static bool ip4(const char *s, unsigned long *out) {
-  unsigned long v = 0;
-  int parts = 0;
-  while (*s && parts < 4) {
-    if (!isdigit((unsigned char)*s)) return false;
-    unsigned long p = 0;
-    int digits = 0;
-    while (isdigit((unsigned char)*s) && digits < 4) {
-      p = p * 10 + (unsigned long)(*s - '0');
-      s++;
-      digits++;
-    }
-    if (p > 255) return false;
-    v = (v << 8) | p;
-    parts++;
-    if (*s == '.' && parts < 4) s++;
-    else break;
-  }
-  if (parts != 4) return false;
-  *out = v;
-  return *s == '\0' || *s == '/';
+/* An IPv4 or IPv6 literal (inet_pton only: this file is also built alone,
+ * by the testnet's console fuzzer, so nothing from hub_addr.c): family or 0,
+ * bytes in a[16].  A mapped ::ffff:a.b.c.d is IPv4, as the hub matches it. */
+static int acl_ip(const char *s, unsigned char a[16]) {
+  memset(a, 0, 16);
+  if (inet_pton(AF_INET, s, a) == 1) return AF_INET;
+  if (inet_pton(AF_INET6, s, a) != 1) return 0;
+  static const unsigned char mapped[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+  if (memcmp(a, mapped, sizeof(mapped))) return AF_INET6;
+  memmove(a, a + 12, 4);
+  memset(a + 4, 0, 12);
+  return AF_INET;
 }
 
+/* Does the (canonical) pattern cover ip?  The "<- you" mark of acl list;
+ * only same-family entries can, as in the hub's matcher. */
 static bool acl_covers(const char *pattern, const char *ip) {
-  unsigned long net, a;
-  if (!pattern || !ip || !ip4(pattern, &net) || !ip4(ip, &a)) return false;
+  if (!pattern || !ip) return false;
+  char p[64];
   const char *sl = strchr(pattern, '/');
-  long bits = sl ? strtol(sl + 1, NULL, 10) : 32;
-  if (bits < 0 || bits > 32) return false;
-  unsigned long mask = bits == 0 ? 0 : (0xFFFFFFFFul << (32 - bits)) & 0xFFFFFFFFul;
-  return (a & mask) == (net & mask);
+  size_t pl = sl ? (size_t)(sl - pattern) : strlen(pattern);
+  if (pl == 0 || pl >= sizeof(p)) return false;
+  memcpy(p, pattern, pl);
+  p[pl] = '\0';
+  unsigned char net[16], a[16];
+  int fam = acl_ip(p, net);
+  if (!fam || acl_ip(ip, a) != fam) return false;
+  int max = fam == AF_INET ? 32 : 128;
+  long bits = sl ? strtol(sl + 1, NULL, 10) : max;
+  if (bits < 0 || bits > max) return false;
+  int whole = (int)bits / 8, rem = (int)bits % 8;
+  if (memcmp(a, net, (size_t)whole)) return false;
+  if (!rem) return true;
+  unsigned m = (0xFFu << (8 - rem)) & 0xFFu;
+  return (a[whole] & m) == (net[whole] & m);
+}
+
+/* COVERS: "N address(es)" from size=, or "2^N addresses" when the hub sent
+ * the power (an IPv6 network wider than 63 host bits, 2.5.5 H4). */
+static void acl_covers_text(const char *size, char *out, size_t cap) {
+  if (size && size[0] == '2' && size[1] == '^') {
+    snprintf(out, cap, "%.8s addresses", size);
+    return;
+  }
+  char c[32];
+  unsigned long long sz = strtoull(size ? size : "0", NULL, 10);
+  fmt_count(sz, c, sizeof(c));
+  snprintf(out, cap, "%s address%s", c, sz == 1 ? "" : "es");
 }
 
 static void render_acl_list(const fmt_ctx_t *ctx, const creply_t *rep, flines_t *out) {
@@ -2862,11 +2906,9 @@ static void render_acl_list(const fmt_ctx_t *ctx, const creply_t *rep, flines_t 
     for (int i = 0; i < rep->n; i++) {
       const crec_t *x = &rep->r[i];
       if (strcmp(x->type, "acl") || !rv(x, "list") || strcmp(rv(x, "list"), list)) continue;
-      char nn[16], cov[48], c[32], added[64];
+      char nn[16], cov[48], added[64];
       snprintf(nn, sizeof(nn), "%lld", rvi(x, "n", 0));
-      unsigned long long sz = strtoull(rv(x, "size") ? rv(x, "size") : "0", NULL, 10);
-      fmt_count(sz, c, sizeof(c));
-      snprintf(cov, sizeof(cov), "%s address%s", c, sz == 1 ? "" : "es");
+      acl_covers_text(rv(x, "size"), cov, sizeof(cov));
       when_ago(ctx, rvi(x, "ts", 0), added, sizeof(added));
       char you[16];
       snprintf(you, sizeof(you), "%s you", ctx->ascii ? "<-" : "←");
@@ -2886,14 +2928,13 @@ static void render_acl_change(const fmt_ctx_t *ctx, const creply_t *rep, flines_
   const crec_t *r = &rep->res;
   bool add = !strcmp(rep->code, "acl.added");
   const char *list = rv(r, "list") ? rv(r, "list") : "?";
-  char what[32], subj[160], c[32];
+  char what[32], subj[160], cov[48];
   bool cscope = rv(r, "scope") && !strcmp(rv(r, "scope"), "console");
   snprintf(what, sizeof(what), "%s list%s", !strcmp(list, "allow") ? "Allow" : "Deny",
            cscope ? " (console)" : "");
-  unsigned long long sz = strtoull(rv(r, "size") ? rv(r, "size") : "0", NULL, 10);
-  fmt_count(sz, c, sizeof(c));
-  snprintf(subj, sizeof(subj), "%s   %s  (%s address%s)", add ? "added" : "removed",
-           rv(r, "pattern") ? rv(r, "pattern") : "?", c, sz == 1 ? "" : "es");
+  acl_covers_text(rv(r, "size"), cov, sizeof(cov));
+  snprintf(subj, sizeof(subj), "%s   %s  (%s)", add ? "added" : "removed",
+           rv(r, "pattern") ? rv(r, "pattern") : "?", cov);
   fmt_ok(ctx, what, subj, out);
   effect(ctx, out, "local to this hub (the lists are not synced)");
   if (cscope) effect(ctx, out, "console scope: applies to SSH logins only, bots and other hubs are not affected");
@@ -3835,9 +3876,16 @@ static void render_pool_net(const fmt_ctx_t *ctx, const creply_t *rep, flines_t 
   const crec_t *r = &rep->res;
   fmt_title(ctx, out, "Network", rv(r, "net") ? rv(r, "net") : "main");
   const int L = 9;
-  fmt_card_line(ctx, out, L, "name",
-                rvs(r, "name") ? rv(r, "name") : "(not learned yet: the first bot names it)",
-                RL_NORMAL);
+  long long ircup = rvi(r, "ircup", 0), onpool = rvi(r, "onpool", 0);
+  char nm[128];
+  if (rvs(r, "name"))
+    snprintf(nm, sizeof(nm), "%s", rv(r, "name"));
+  else if (ircup > 0 && onpool == 0)
+    snprintf(nm, sizeof(nm), "(not learned yet: %lld bot%s on IRC, none on a pool server)", ircup,
+             ircup == 1 ? "" : "s");
+  else
+    snprintf(nm, sizeof(nm), "(not learned yet: the first bot names it)");
+  fmt_card_line(ctx, out, L, "name", nm, rvs(r, "name") || ircup == 0 || onpool ? RL_NORMAL : RL_WARN);
   fmt_card_line(ctx, out, L, "aliases", rvs(r, "aliases") ? rv(r, "aliases") : GL(G_DASH),
                 RL_NORMAL);
   char v[96];
@@ -3959,11 +4007,20 @@ static void render_pool_change(const fmt_ctx_t *ctx, const creply_t *rep, flines
   }
   char subj[300];
   snprintf(subj, sizeof(subj), "%s:%lld", rv(r, "host") ? rv(r, "host") : "?", rvi(r, "port", 0));
+  bool moved = rvs(r, "was_port");
   const char *what = !strcmp(code, "pool.added")   ? (rvb(r, "revived") ? "Server back" : "Server added")
                      : !strcmp(code, "pool.removed") ? "Server removed"
                      : !strcmp(code, "pool.cleared") ? "Wrong-network flag cleared"
+                     : moved                         ? "Server moved"
                                                      : "Server set";
   fmt_ok(ctx, what, subj, out);
+  if (moved) {
+    char mv[200];
+    long long np = rvi(r, "port", 0), op = rvi(r, "was_port", 0);
+    snprintf(mv, sizeof(mv), "was port %lld %s bots on it stay until they disconnect, then dial %lld%s",
+             op, GL(G_DOT), np, np == 6697 ? " (TLS)" : op == 6697 ? " (no TLS)" : "");
+    effect(ctx, out, mv);
+  }
   if (!strcmp(code, "pool.removed")) {
     effect(ctx, out, rvb(r, "last") ? "it was the last usable server: no bot can reconnect until one is added"
                                     : "bots on it stay until they disconnect");
@@ -4861,7 +4918,12 @@ static void render_bot_change(const fmt_ctx_t *ctx, const creply_t *rep, flines_
     snprintf(subj, sizeof(subj), "%s  %s  (was connected %s from %s)", rv(r, "nick") ? rv(r, "nick") : "?",
              uuid, s, rv(r, "ip") ? rv(r, "ip") : "?");
     fmt_ok(ctx, "Bot disconnected", subj, out);
-    effect(ctx, out, "it reconnects by itself; use bot del to remove it for good");
+    if (rvs(r, "hub_name")) {
+      char e[160];
+      snprintf(e, sizeof(e), "its link to %s dropped", rv(r, "hub_name"));
+      effect(ctx, out, e);
+    }
+    effect(ctx, out, "it dials a hub of its list again (maybe the same one); use bot del to remove it for good");
   } else if (!strcmp(code, "bot.resync")) {
     long long here = rvi(r, "here", 0), hubs = rvi(r, "hubs", 0);
     char e[192];

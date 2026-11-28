@@ -847,7 +847,7 @@ void hub_p2_init(hub_state_t *state) {
   }
   p2_state_t *p = state->p2;
   snprintf(p->self.origin, sizeof(p->self.origin), "%s", state->hub_uuid);
-  snprintf(p->self.caps, sizeof(p->self.caps), "rollcall");
+  p->self.caps[0] = '\0'; /* "-" on the wire: no capability is announced (2.5.5) */
   p->self.epoch = p2_epoch_read() + 1;
   p2_epoch_write(p->self.epoch);
   int64_t now = p2_now_ms();

@@ -34,7 +34,6 @@ static const gsetting_t GSET[] = {
      offsetof(hub_state_t, uhist_keep_ts)},
     {"botcron", 1, offsetof(hub_state_t, bot_cron_setting), offsetof(hub_state_t, bot_cron_ts)},
     {"hubcron", 1, offsetof(hub_state_t, hub_cron_setting), offsetof(hub_state_t, hub_cron_ts)},
-    {"sgrant", 1, offsetof(hub_state_t, sgrant_setting), offsetof(hub_state_t, sgrant_ts)},
 };
 #define GSET_COUNT ((int)(sizeof(GSET) / sizeof(GSET[0])))
 _Static_assert(sizeof(GSET) / sizeof(GSET[0]) <= HUB_GSETTINGS_MAX,
@@ -156,7 +155,8 @@ bool hub_gsetting_set(hub_state_t *state, const char *name, int value) {
 }
 
 /* rest = "<name>|<value>|<ts>".  False if it does not parse or names a
- * setting this hub does not have; *changed when it won. */
+ * setting this hub does not have; *changed when it won.  A retired setting
+ * (sgrant) is true and never changes anything. */
 bool hub_gsetting_ingest(hub_state_t *state, const char *rest, bool *changed) {
   *changed = false;
   const char *p1 = strchr(rest, '|');
@@ -177,6 +177,9 @@ bool hub_gsetting_ingest(hub_state_t *state, const char *rest, bool *changed) {
     if (e == ts_c || *e || t <= 0 || hub_ts_ahead((time_t)t)) return false;
     return cron_rec_put(state, kind, u, (int)on, (time_t)t, changed);
   }
+  /* hs|sgrant: 2.5.4's one-time +s grant marker (pool plan D11), dropped in
+   * 2.5.5 (D9).  Read quietly as a no-op: never stored, never written back. */
+  if ((size_t)(p1 - rest) == 6 && strncmp(rest, "sgrant", 6) == 0) return true;
   const gsetting_t *g = gs_find(rest, (size_t)(p1 - rest));
   if (!g) return false;
   char *end;

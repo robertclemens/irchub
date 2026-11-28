@@ -224,6 +224,8 @@ void hub_conn_cfg_fix(hub_conn_cfg_t *c) {
  * The SSH address table (D26)
  * ========================================================================== */
 static ssh_ip_t *ssh_find(ssh_ip_t *tab, int *count, const char *ip, time_t now) {
+  char key[sizeof(tab[0].ip)];
+  ip = hub_limit_key(ip, key, sizeof(key)); /* IPv6: per /64 (H4) */
   for (int i = 0; i < *count; i++)
     if (strcmp(tab[i].ip, ip) == 0) {
       tab[i].last_seen = now;
@@ -306,6 +308,8 @@ void hub_ssh_table_success(ssh_ip_t *tab, int *count, const char *ip, time_t now
 }
 
 const ssh_ip_t *hub_ssh_table_peek(const ssh_ip_t *tab, int count, const char *ip) {
+  char key[sizeof(tab[0].ip)];
+  ip = hub_limit_key(ip, key, sizeof(key));
   for (int i = 0; i < count; i++)
     if (strcmp(tab[i].ip, ip) == 0) return &tab[i];
   return NULL;
@@ -343,14 +347,28 @@ void hub_ssh_table_failed(ssh_ip_t *tab, int *count, const hub_conn_cfg_t *cfg,
 int hub_ssh_evict_pick(const char *const *ips, const long long *start_ms, int n,
                        const char *new_ip) {
   int best = -1, best_cnt = 0;
+  /* addresses compared as limit keys: IPv6 per /64 (H4) */
+  enum { KEYW = HUB_IP_TEXT_MAX + 4 };
+  char (*key)[KEYW] = n > 0 ? calloc((size_t)n, KEYW) : NULL;
+  if (n > 0 && !key) return n - 1;
+  char nk[KEYW] = "";
+  if (new_ip) {
+    char t[KEYW];
+    snprintf(nk, sizeof(nk), "%s", hub_limit_key(new_ip, t, sizeof(t)));
+  }
   for (int i = 0; i < n; i++) {
-    int cnt = (new_ip && strcmp(ips[i], new_ip) == 0) ? 1 : 0;
+    char t[KEYW];
+    snprintf(key[i], KEYW, "%s", hub_limit_key(ips[i], t, sizeof(t)));
+  }
+  for (int i = 0; i < n; i++) {
+    int cnt = (new_ip && strcmp(key[i], nk) == 0) ? 1 : 0;
     for (int j = 0; j < n; j++)
-      if (strcmp(ips[i], ips[j]) == 0) cnt++;
+      if (strcmp(key[i], key[j]) == 0) cnt++;
     if (best < 0 || cnt > best_cnt || (cnt == best_cnt && start_ms[i] < start_ms[best])) {
       best = i;
       best_cnt = cnt;
     }
   }
+  free(key);
   return best;
 }

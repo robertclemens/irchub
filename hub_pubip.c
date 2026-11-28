@@ -327,6 +327,6 @@ failed:
 
 const char *hub_dial_address(const hub_state_t *state) {
   if (state->public_ip[0]) return state->public_ip;
-  if (state->bind_ip[0] && strcmp(state->bind_ip, "0.0.0.0") != 0) return state->bind_ip;
+  if (!hub_ip_is_wild(state->bind_ip)) return state->bind_ip;   /* not "", 0.0.0.0, :: */
   return NULL;
 }

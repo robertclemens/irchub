@@ -1,6 +1,7 @@
 /* Admin console replies as records — the builder.  hub_reply.h for the
  * grammar.  Main thread only; a reply lives for one admin command. */
 #include "hub_reply.h"
+#include "field_codec.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -73,8 +74,39 @@ void reply_err(reply_t *r, const char *code, const char *msg, const char *hint) 
 
 void reply_rec(reply_t *r, const char *type) { start(r, type); }
 
+/* Keys whose values are nicks, channels or masks: stored and sent escaped
+ * (field_codec.h, plan H3), shown raw.  Text keys (reason, topic, msg, ...)
+ * are never decoded. */
+static void reply_kvn_raw(reply_t *r, const char *key, const char *val, size_t n);
+
+static bool name_key(const char *key) {
+  static const char *const K[] = {"nick", "mask", "chan", "chans", "setter", "by",
+                                  "topic_by", "bot", "who", "pattern", "n"};
+  for (size_t i = 0; i < sizeof(K) / sizeof(K[0]); i++)
+    if (!strcmp(key, K[i])) return true;
+  return false;
+}
+
 void reply_kvn(reply_t *r, const char *key, const char *val, size_t n) {
   if (!val || !r->in_line) return;
+  if (name_key(key) && memchr(val, '%', strnlen(val, n))) {
+    size_t vl = strnlen(val, n);
+    char *raw = malloc(vl + 1);
+    if (!raw) {
+      r->oom = true;
+      return;
+    }
+    memcpy(raw, val, vl);
+    raw[vl] = '\0';
+    field_unescape(raw, raw, vl + 1);
+    reply_kvn_raw(r, key, raw, strlen(raw));
+    free(raw);
+    return;
+  }
+  reply_kvn_raw(r, key, val, n);
+}
+
+static void reply_kvn_raw(reply_t *r, const char *key, const char *val, size_t n) {
   line_add(r, "|", 1);
   line_add(r, key, strlen(key));
   line_add(r, "=", 1);

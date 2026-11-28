@@ -36,7 +36,9 @@ bool hub_ascii_ieq(const char *a, const char *b) {
 
 /* A bot's hl| value: up to HL_ENTRIES_MAX comma-separated "<addr>/<fp>",
  * <addr> empty or 1..HL_ADDR_MAX bytes of [A-Za-z0-9.:_[]-], <fp> exactly
- * HL_FP_LEN lowercase hex.  "" (a bot with no keyed hub) is valid. */
+ * HL_FP_LEN lowercase hex.  "" (a bot with no keyed hub) is valid.  <addr> is
+ * the bot's own text for the hub, shown as is: "host:port" or "[v6]:port"
+ * (2.5.5 H4; the longest, "[" + 39 + "]:65535", is 47 bytes). */
 bool hub_hublist_valid(const char *v) {
   if (!v) return false;
   if (!v[0]) return true;
@@ -476,15 +478,23 @@ static bool storage_update_entry(hub_state_t *state, const char *uuid,
   /* Change 3b — zero-trust per-bot ingest bound (single enforcement point for
    * the delta path, config-push, peer-sync, and config load).  Global keys
    * (c/m/o/a/p) were already intercepted above.  A bot's per-bot state is
-   * exactly {t, n, h, pub, seen, d}; reject any other key so a hostile bot or
-   * peer cannot create arbitrarily-named entries and unbound the sync payload.
-   * pm (2.5.4) is the first migration offer's time, for the opt 'h' window.
-   * This is what makes BOT_SYNC_FIELDS a hard bound (see hub.h). Value length
-   * is capped per key so a per-bot line can never approach value[1024]. */
+   * exactly {t, n, h, pub, seen, d, hl}; reject any other key so a hostile
+   * bot or peer cannot create arbitrarily-named entries and unbound the sync
+   * payload.  This is what makes BOT_SYNC_FIELDS a hard bound (see hub.h).
+   * Value length is capped per key so a per-bot line can never approach
+   * value[1024].
+   * pm (2.5.4's migration-window mark) is gone in 2.5.5: a 2.5.4 peer's
+   * b|<uuid>|pm| line and an old .cnf's pm| are dropped quietly, so the next
+   * save forgets it. */
+  if (strcmp(key, "pm") == 0) {
+    hub_log_debug("[STORAGE] Dropped retired per-bot key 'pm' for %s\n",
+                  hub_who(state, 'b', uuid));
+    return false;
+  }
   if (strcmp(key, "t") != 0 && strcmp(key, "n") != 0 &&
       strcmp(key, "h") != 0 && strcmp(key, "pub") != 0 &&
       strcmp(key, "seen") != 0 && strcmp(key, "d") != 0 &&
-      strcmp(key, "hl") != 0 && strcmp(key, "pm") != 0) {
+      strcmp(key, "hl") != 0) {
     hub_log_warning("[STORAGE] REJECTED per-bot key '%s' for %s (not in whitelist)\n",
             key, hub_who(state, 'b', uuid));
     return false;
@@ -496,7 +506,7 @@ static bool storage_update_entry(hub_state_t *state, const char *uuid,
     else if (strcmp(key, "n") == 0)   cap = MAX_NICK - 1;
     else if (strcmp(key, "pub") == 0) cap = COMBINED_KEY_B64;
     else if (strcmp(key, "hl") == 0)  cap = HL_VALUE_MAX;
-    else                              cap = 31; /* seen/d/t/pm: short numerics */
+    else                              cap = 31; /* seen/d/t: short numerics */
     if (vlen > cap) {
       hub_log_warning("[STORAGE] REJECTED per-bot '%s' for %s: value too long "
               "(%zu > %zu)\n", key, hub_who(state, 'b', uuid), vlen, cap);
@@ -591,8 +601,7 @@ static bool storage_update_entry(hub_state_t *state, const char *uuid,
   bool is_singleton = (strcmp(key, "n") == 0 || strcmp(key, "a") == 0 ||
                        strcmp(key, "p") == 0 || strcmp(key, "h") == 0 ||
                        strcmp(key, "d") == 0 || strcmp(key, "pub") == 0 ||
-                       strcmp(key, "seen") == 0 || strcmp(key, "hl") == 0 ||
-                       strcmp(key, "pm") == 0);
+                       strcmp(key, "seen") == 0 || strcmp(key, "hl") == 0);
 
   /* is_active follows the 'd' entry alone.  An 'n' or 's' entry used to set
    * it back to true ("auto-undelete on check-in"): a peer still holding a
@@ -731,8 +740,8 @@ bool hub_storage_delete(hub_state_t *state, const char *uuid, time_t *ts_out) {
 // Generate payload for a specific bot (Global + Bot-specific)
 // Does NOT include "b|uuid|" prefix for global items, preserving protocol
 // compatibility
-void hub_generate_bot_payload(hub_state_t *state, const char *uuid, bool pool,
-                              char *buffer, int max_len) {
+void hub_generate_bot_payload(hub_state_t *state, const char *uuid, char *buffer,
+                              int max_len) {
   int offset = 0;
   int written;
   buffer[0] = 0;
@@ -748,7 +757,6 @@ void hub_generate_bot_payload(hub_state_t *state, const char *uuid, bool pool,
       continue;
     }
     if (key_is_pool(e->key)) {
-      if (!pool) continue; /* an older bot would keep them as unknown lines */
       if (e->key[0] == 'N' && strncmp(e->value, POOL_DEFAULT_NET "|",
                                       sizeof(POOL_DEFAULT_NET)) == 0)
         have_default_net = true;
@@ -761,14 +769,14 @@ void hub_generate_bot_payload(hub_state_t *state, const char *uuid, bool pool,
   }
   /* No N| stored yet: the default (name not learned, split_wait 0, the
    * default pace gap), stamp 0 so any real record beats it. */
-  if (pool && !have_default_net) {
+  if (!have_default_net) {
     written = snprintf(buffer + offset, (size_t)(max_len - offset),
                        "N|" POOL_DEFAULT_NET "|" POOL_DEFAULT_NET "|||0|%d|add|0\n",
                        hub_pool_default_pace());
     if (written > 0 && written < (max_len - offset)) offset += written;
   }
   /* R|: this bot's server order (hub_pool.c), stamp 0: computed, not stored. */
-  if (pool) {
+  {
     const char *ord = hub_pool_order_line(state, uuid);
     if (ord) {
       written = snprintf(buffer + offset, (size_t)(max_len - offset), "R|%s|0\n", ord);
@@ -799,7 +807,7 @@ void hub_generate_bot_payload(hub_state_t *state, const char *uuid, bool pool,
   }
 
   // 1b. Admin flags and oper channel bindings, after the users they name.
-  hub_access_append_bot(state, buffer, max_len, &offset, pool);
+  hub_access_append(state, buffer, max_len, &offset, NULL, NULL);
 
   // 1b. Add purge_days setting (allows bots to validate purge policies)
   // Format: pd|<days>|<timestamp>
@@ -834,8 +842,8 @@ void hub_generate_bot_payload(hub_state_t *state, const char *uuid, bool pool,
         if (strcmp(e->key, "h") == 0 || strcmp(e->key, "n") == 0 ||
             strcmp(e->key, "c") == 0 || strcmp(e->key, "m") == 0 ||
             strcmp(e->key, "o") == 0 || strcmp(e->key, "a") == 0 ||
-            strcmp(e->key, "p") == 0 || strcmp(e->key, "pm") == 0) {
-          continue;  /* pm: the hub's migration mark, never the bot's */
+            strcmp(e->key, "p") == 0) {
+          continue;
         }
         written = snprintf(buffer + offset, (size_t)(max_len - offset), "%s|%s|%ld\n",
                            e->key, e->value, (long)e->timestamp);
@@ -1228,8 +1236,7 @@ int hub_pool_eligible_count(const hub_state_t *state, const char *net_id) {
 }
 
 bool hub_pool_bot_write(hub_state_t *state, const char *who, const char *data,
-                        bool hub_only, bool migrate_ok, char *out, size_t cap,
-                        time_t *out_ts) {
+                        bool hub_only, char *out, size_t cap, time_t *out_ts) {
   const char *bar = strrchr(data, '|');
   char value[POOL_S_LINE_MAX];
   if (!bar || (size_t)(bar - data) >= sizeof(value)) return false;
@@ -1242,14 +1249,18 @@ bool hub_pool_bot_write(hub_state_t *state, const char *who, const char *data,
     hub_log_warning("[POOL] Ignored malformed S| record from %s\n", who);
     return false;
   }
-  /* Opt 'h': the pool is the console's, except a bot's one-time migration of
-   * its 2.5.3 s| lines (stamp 0, inside its POOL_MIGRATE_WINDOW; the caller
-   * decides migrate_ok).  Stamp 0 never beats anything held, so a migration
-   * only adds servers nobody knew of.  Removed with the migration in 2.5.5. */
-  if (hub_only && (ts != 0 || !migrate_ok)) {
-    hub_log_warning("[POOL] opt 'h' active: REJECTED bot-pushed S| record from %s "
-                    "(%s)\n", who, ts == 0 ? "its migration window is over"
-                                          : "the pool is managed on the hub console");
+  /* Opt 'h': the pool is the console's (plan 2.5.5 A1, D6).  A stamp-0 line
+   * is a bot's offer of its own s| list (a standalone bot that joined a hub);
+   * it adds nothing here: the hosts are logged with the command an admin
+   * holding 's' runs to take them. */
+  if (hub_only) {
+    if (ts == 0 && !in.deleted)
+      hub_log_warning("[POOL] opt 'h' active: dropped server offer %s:%d from %s; "
+                      "to take it: server add %s:%d\n", in.host, in.port, who, in.host,
+                      in.port);
+    else
+      hub_log_warning("[POOL] opt 'h' active: REJECTED bot-pushed S| record from %s "
+                      "(the pool is managed on the hub console)\n", who);
     return false;
   }
   int i = hub_global_find(state, "S", value);

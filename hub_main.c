@@ -272,7 +272,10 @@ void hub_disconnect_client(hub_state_t *state, hub_client_t *c) {
     if (!c) return;
 
     /* A console that goes away is owed nothing any more. */
-    if (c->internal) hub_chan_elect_forget_admin(state, c);
+    if (c->internal) {
+      hub_chan_elect_forget_admin(state, c);
+      hub_bot_move_forget_admin(state, c);
+    }
 
     /* fd -1: a socket handed to the SSH console, not a disconnect */
     if (c->fd >= 0) {
@@ -537,6 +540,7 @@ static void hub_maintenance(hub_state_t *state) {
 
     /* Channel-request elections: probe windows and hand-off timeouts. */
     hub_chan_elect_tick(state, now);
+    hub_bot_move_tick(state, now);
 
     /* Hub roll calls (the upgrade gates): end the ones whose wait ran out. */
     hub_rollcall_tick(state, now);
@@ -717,34 +721,37 @@ static void hub_check_peers(hub_state_t *state) {
     for (int i = 0; i < state->peer_count; i++) {
         if (state->peers[i].connected || peer_dialing(state, state->peers[i].uuid))
             continue;
-        hub_log_debug("[PEER] Attempting to connect to %s:%d...\n",
-                      state->peers[i].ip, state->peers[i].port);
+        char hp[HUB_HOSTPORT_MAX];
+        hub_hostport_format(hp, sizeof(hp), state->peers[i].ip, state->peers[i].port);
+        hub_log_debug("[PEER] Attempting to connect to %s...\n", hp);
+
+        /* 2.5.5 H4: the peer address is an IPv4 or IPv6 literal.  A DNS name
+         * is refused, never resolved: getaddrinfo blocks, and this runs on
+         * the event loop. */
+        struct sockaddr_storage peer_addr;
+        socklen_t peer_len = 0;
+        int fam = hub_sockaddr_from_ip(state->peers[i].ip, state->peers[i].port,
+                                       &peer_addr, &peer_len);
+        if (!fam) {
+            hub_log_warning("[PEER] Bad address %s for peer %s: not an IPv4 or IPv6 "
+                            "address (host names are not resolved)\n", state->peers[i].ip,
+                            hub_who(state, 'h', state->peers[i].uuid));
+            continue;
+        }
 
         /* Review 16: non-blocking, finished by hub_finish_dials from the
          * main loop; a blocking connect() froze the hub for up to
          * CONNECT_TIMEOUT per unreachable peer. */
-        int sockfd = socket(AF_INET, SOCK_STREAM, 0);
+        int sockfd = socket(fam, SOCK_STREAM, 0);
         if (sockfd < 0) continue;
         int fl = fcntl(sockfd, F_GETFL, 0);
         if (fl < 0 || fcntl(sockfd, F_SETFL, fl | O_NONBLOCK) < 0) {
             close(sockfd);
             continue;
         }
-
-        struct sockaddr_in peer_addr;
-        memset(&peer_addr, 0, sizeof(peer_addr));
-        peer_addr.sin_family = AF_INET;
-        peer_addr.sin_port = htons((uint16_t)state->peers[i].port);
-        if (inet_pton(AF_INET, state->peers[i].ip, &peer_addr.sin_addr) != 1) {
-            hub_log_warning("[PEER] Bad address %s for peer %s\n", state->peers[i].ip,
-                            hub_who(state, 'h', state->peers[i].uuid));
-            close(sockfd);
-            continue;
-        }
-        if (connect(sockfd, (struct sockaddr *)&peer_addr, sizeof(peer_addr)) != 0 &&
+        if (connect(sockfd, (struct sockaddr *)&peer_addr, peer_len) != 0 &&
             errno != EINPROGRESS) {
-            hub_log_warning("[PEER] Failed to connect to %s:%d\n",
-                            state->peers[i].ip, state->peers[i].port);
+            hub_log_warning("[PEER] Failed to connect to %s\n", hp);
             close(sockfd);
             continue;
         }
@@ -813,9 +820,10 @@ static void hub_finish_dials(hub_state_t *state, fd_set *write_fds) {
             continue;
         }
         if (!ready || err != 0) {
-            hub_log_warning("[PEER] Failed to connect to %s:%d%s%s\n", state->peers[p].ip,
-                            state->peers[p].port, ready ? ": " : " (timed out)",
-                            ready ? strerror(err) : "");
+            char hp[HUB_HOSTPORT_MAX];
+            hub_hostport_format(hp, sizeof(hp), state->peers[p].ip, state->peers[p].port);
+            hub_log_warning("[PEER] Failed to connect to %s%s%s\n", hp,
+                            ready ? ": " : " (timed out)", ready ? strerror(err) : "");
             hub_disconnect_client(state, c);
             i--;
             continue;
@@ -1076,25 +1084,36 @@ static bool instance_dir_enter(char *exe, size_t exe_len) {
     return true;
 }
 
+/* 2.5.5 H4: an AF_INET6 listener on the wildcard "::" is dual-stack
+ * (IPV6_V6ONLY 0: IPv4 clients arrive as ::ffff:a.b.c.d, which
+ * hub_sockaddr_ip turns back into a.b.c.d); on a specific IPv6 address it is
+ * IPv6 only.  Set explicitly: the default is the host's net.ipv6.bindv6only.
+ * Nothing to do for AF_INET.  False when the option could not be set. */
+static bool hub_listen_v6only(int fd, int fam, const char *ip) {
+    if (fam != AF_INET6) return true;
+    int only = hub_ip_is_wild(ip) ? 0 : 1;
+    return setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &only, sizeof(only)) == 0;
+}
+
 /* -setup: can this hub listen on ip:port?  A throwaway socket bound and
  * listened like the real listener, then closed.  why gets the reason. */
 static bool setup_test_bind(const char *ip, int port, char *why, size_t cap) {
-    struct sockaddr_in sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.sin_family = AF_INET;
-    sa.sin_port = htons((uint16_t)port);
-    if (inet_pton(AF_INET, ip, &sa.sin_addr) != 1) {
-        snprintf(why, cap, "not an IPv4 address");
+    struct sockaddr_storage sa;
+    socklen_t sl = 0;
+    int fam = hub_sockaddr_from_ip(ip, port, &sa, &sl);
+    if (!fam) {
+        snprintf(why, cap, "not an IPv4 or IPv6 address");
         return false;
     }
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    int fd = socket(fam, SOCK_STREAM, 0);
     if (fd < 0) {
         snprintf(why, cap, "%s", strerror(errno));
         return false;
     }
     int opt = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-    bool ok = bind(fd, (struct sockaddr *)&sa, sizeof(sa)) == 0 && listen(fd, 1) == 0;
+    (void)hub_listen_v6only(fd, fam, ip);   /* as the real listener: "::" is dual-stack */
+    bool ok = bind(fd, (struct sockaddr *)&sa, sl) == 0 && listen(fd, 1) == 0;
     int e = errno;
     close(fd);
     if (ok) return true;
@@ -1162,7 +1181,9 @@ static void print_paste_lines(const hub_state_t *state, const char *pub_b64) {
     cli_note("Hub links are not shared through the mesh: every hub this one links "
              "with needs this line, and this hub needs a hub add for each of them.");
     cli_skv("bots", "paste on IRC (or give to ircbot -setup):");
-    printf("\n   +hub %s:%d %s\n\n", ip, state->port, pub_b64);
+    char hp[HUB_HOSTPORT_MAX];   /* "[v6]:port": what the bot's +hub reads */
+    hub_hostport_format(hp, sizeof(hp), ip, state->port);
+    printf("\n   +hub %s %s\n\n", hp, pub_b64);
     if (state->public_ip[0])
         cli_note("%s is this host's public address; hubs and bots on the same LAN "
                  "can dial its LAN address instead.", state->public_ip);
@@ -1206,12 +1227,14 @@ static int run_identity(hub_state_t *state, char *password) {
     char fp[KEY_FP_LEN + 1], ssh_fp[80];
     hub_crypto_key_fingerprint(pub64, fp);
     console_ssh_fingerprint(pub64, ssh_fp, sizeof(ssh_fp));
-    bool wild = !state->bind_ip[0] || strcmp(state->bind_ip, "0.0.0.0") == 0;
+    char listen_hp[HUB_HOSTPORT_MAX];
+    hub_hostport_format(listen_hp, sizeof(listen_hp),
+                        state->bind_ip[0] ? state->bind_ip : "0.0.0.0", state->port);
     cli_header("irchub", HUB_VERSION, "identity");
     printf("\n");
     cli_skv("name", "%s", state->hub_friendly_name[0] ? state->hub_friendly_name : "-");
     cli_skv("uuid", "%s", state->hub_uuid);
-    cli_skv("listening", "%s:%d", wild ? "0.0.0.0" : state->bind_ip, state->port);
+    cli_skv("listening", "%s", listen_hp);
     /* -id is offline and read-only: the address the running hub last looked up */
     cli_skv("public", "%s", state->public_ip[0] ? state->public_ip : "(not looked up yet)");
     cli_skv("public key", "%s", pub_b64);
@@ -1359,8 +1382,9 @@ int main(int argc, char *argv[]) {
             pub_b64_keep[0] = id_fp[0] = sshfp[0] = '\0';
 
             cli_step(++step, "Listening");
-            cli_note("bind ip: one IPv4 address of this host to listen on, or empty for "
-                     "0.0.0.0 (every address).  Both are test-bound before going on.");
+            cli_note("bind ip: one IPv4 or IPv6 address of this host to listen on, :: for "
+                     "every IPv4 and IPv6 address, or empty for 0.0.0.0 (every IPv4 "
+                     "address).  Both are test-bound before going on.");
             for (;;) {
                 char port_buf[16];
                 cli_ask("port", port_buf, sizeof(port_buf));
@@ -1376,20 +1400,25 @@ int main(int argc, char *argv[]) {
                 memset(bind_buf, 0, sizeof(bind_buf));
                 cli_ask("bind ip (empty = 0.0.0.0)", bind_buf, sizeof(bind_buf));
                 if (feof(stdin)) return 1;
-                struct in_addr ba;
-                if (bind_buf[0] && inet_pton(AF_INET, bind_buf, &ba) != 1) {
-                    cli_err("not an IPv4 address (a.b.c.d), or leave it empty for 0.0.0.0");
+                /* stored canonical (a mapped ::ffff:a.b.c.d as a.b.c.d) */
+                char canon[HUB_IP_TEXT_MAX];
+                if (bind_buf[0] && !hub_ip_canon(bind_buf, canon, sizeof(canon))) {
+                    cli_err("not an IPv4 (a.b.c.d) or IPv6 address, or leave it empty "
+                            "for 0.0.0.0");
                     continue;
                 }
                 snprintf(state.bind_ip, sizeof(state.bind_ip), "%s",
-                         bind_buf[0] ? bind_buf : "0.0.0.0");
-                char why[160];
+                         bind_buf[0] ? canon : "0.0.0.0");
+                char why[160], hp[HUB_HOSTPORT_MAX];
+                hub_hostport_format(hp, sizeof(hp), state.bind_ip, state.port);
                 if (!setup_test_bind(state.bind_ip, state.port, why, sizeof(why))) {
-                    cli_err("cannot listen on %s:%d: %s", state.bind_ip, state.port, why);
+                    cli_err("cannot listen on %s: %s", hp, why);
                     continue;
                 }
-                cli_ok("%s:%d is free%s", state.bind_ip, state.port,
-                       bind_buf[0] ? "" : " (0.0.0.0: every address of this host)");
+                cli_ok("%s is free%s", hp,
+                       !bind_buf[0] ? " (0.0.0.0: every address of this host)"
+                       : strcmp(state.bind_ip, "::") == 0
+                           ? " (every IPv4 and IPv6 address of this host)" : "");
                 break;
             }
 
@@ -1566,8 +1595,10 @@ int main(int argc, char *argv[]) {
             /* The summary: every answer, and what to paste elsewhere. */
             cli_summary("Summary");
             cli_skv("name", "%s", state.hub_friendly_name);
-            cli_skv("listening", "%s:%d%s", state.bind_ip, state.port,
-                    strcmp(state.bind_ip, "0.0.0.0") == 0 ? " (every address)" : "");
+            char listen_hp[HUB_HOSTPORT_MAX];
+            hub_hostport_format(listen_hp, sizeof(listen_hp), state.bind_ip, state.port);
+            cli_skv("listening", "%s%s", listen_hp,
+                    hub_ip_is_wild(state.bind_ip) ? " (every address)" : "");
             cli_skv("public", "%s", state.public_ip[0] ? state.public_ip : "(not found)");
             cli_skv("uuid", "%s", state.hub_uuid);
             cli_skv("key", "%s", id_fp);
@@ -1731,7 +1762,6 @@ int main(int argc, char *argv[]) {
     }
     hub_uhist_boot(&state);
     hub_plan_boot(&state);
-    hub_access_sgrant_once(&state); /* 2.5.4: +b admins get +s, once per mesh */
     hub_p2_init(&state); /* bumps the boot counter: after the config gave us our uuid */
     secure_wipe(_hub_plain_pass, sizeof(_hub_plain_pass));
 
@@ -1771,36 +1801,118 @@ int main(int argc, char *argv[]) {
 
     hub_log_info("[HUB] Started on port %d (PID: %d)\n", state.port, getpid());
 
-    state.listen_fd = socket(AF_INET, SOCK_STREAM, 0);
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons((uint16_t)state.port);
-
-    // Use bind_ip if set, otherwise default to 0.0.0.0
+    /* 2.5.5 H4: bind_ip picks the family.  An IPv4 literal (0.0.0.0 = every
+     * IPv4 address) listens AF_INET as before; an IPv6 literal listens
+     * AF_INET6, "::" dual-stack (hub_listen_v6only).  An empty or invalid
+     * bind_ip falls back to 0.0.0.0 as before. */
+    struct sockaddr_storage addr;
+    socklen_t addr_len = 0;
+    int listen_fam = 0;
     if (state.bind_ip[0] && strcmp(state.bind_ip, "0.0.0.0") != 0) {
-        if (inet_pton(AF_INET, state.bind_ip, &addr.sin_addr) != 1) {
+        listen_fam = hub_sockaddr_from_ip(state.bind_ip, state.port, &addr, &addr_len);
+        char hp[HUB_HOSTPORT_MAX];
+        hub_hostport_format(hp, sizeof(hp), state.bind_ip, state.port);
+        if (!listen_fam)
             hub_log_warning("[HUB] Invalid bind_ip: %s, using 0.0.0.0\n", state.bind_ip);
-            addr.sin_addr.s_addr = INADDR_ANY;
-        } else {
-            hub_log_info("[HUB] Binding to %s:%d\n", state.bind_ip, state.port);
-        }
+        else if (hub_ip_is_wild(state.bind_ip))
+            hub_log_info("[HUB] Binding to %s (all interfaces, IPv4 and IPv6)\n", hp);
+        else
+            hub_log_info("[HUB] Binding to %s\n", hp);
     } else {
-        addr.sin_addr.s_addr = INADDR_ANY;
         hub_log_info("[HUB] Binding to 0.0.0.0:%d (all interfaces)\n", state.port);
     }
-    
+    if (!listen_fam)
+        listen_fam = hub_sockaddr_from_ip("0.0.0.0", state.port, &addr, &addr_len);
+
     int opt = 1;
-    setsockopt(state.listen_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-    
-    if (bind(state.listen_fd, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
+    state.listen_fd = socket(listen_fam, SOCK_STREAM, 0);
+    int bind_err = 0;
+    if (state.listen_fd >= 0) {
+        setsockopt(state.listen_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+        if (!hub_listen_v6only(state.listen_fd, listen_fam, state.bind_ip))
+            hub_log_warning("[HUB] Cannot set IPV6_V6ONLY on the listener: %s\n",
+                            strerror(errno));
+        if (bind(state.listen_fd, (struct sockaddr*)&addr, addr_len) < 0) bind_err = errno;
+    } else {
+        bind_err = errno;
+    }
+    /* 2.5.5 H4: "::" on a host with IPv6 turned off (no AF_INET6, or no IPv6
+     * address at all) listens on every IPv4 address instead, as 0.0.0.0. */
+    if (bind_err && listen_fam == AF_INET6 && hub_ip_is_wild(state.bind_ip) &&
+        (bind_err == EAFNOSUPPORT || bind_err == EADDRNOTAVAIL)) {
+        hub_log_warning("[HUB] IPv6 is off on this host (%s): listening on 0.0.0.0:%d, IPv4 "
+                        "only\n", strerror(bind_err), state.port);
+        if (state.listen_fd >= 0) close(state.listen_fd);
+        listen_fam = hub_sockaddr_from_ip("0.0.0.0", state.port, &addr, &addr_len);
+        state.listen_fd = socket(listen_fam, SOCK_STREAM, 0);
+        bind_err = state.listen_fd < 0 ? errno : 0;
+        if (state.listen_fd >= 0) {
+            setsockopt(state.listen_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+            if (bind(state.listen_fd, (struct sockaddr*)&addr, addr_len) < 0) bind_err = errno;
+        }
+    }
+    if (state.listen_fd < 0) {
+        hub_log_error("[HUB] Cannot open the listening socket: %s\n", strerror(bind_err));
+        return 1;
+    }
+    if (bind_err) {
         hub_log_error("[HUB] Bind failed\n");
         return 1;
     }
-    
-    listen(state.listen_fd, 10);
-    inet_ntop(AF_INET, &addr.sin_addr, state.listen_ip, sizeof(state.listen_ip));
+
+    /* As the Rust hub: a listen() that fails is a bind that failed (2.5.5). */
+    if (listen(state.listen_fd, 10) < 0) {
+        hub_log_error("[HUB] Bind failed\n");
+        return 1;
+    }
+    {
+        /* the address actually bound, in canonical text (listen_ip) */
+        uint8_t la[16] = {0};
+        if (listen_fam == AF_INET)
+            memcpy(la, &((const struct sockaddr_in *)(const void *)&addr)->sin_addr, 4);
+        else
+            memcpy(la, &((const struct sockaddr_in6 *)(const void *)&addr)->sin6_addr, 16);
+        if (hub_ip_format(listen_fam, la, state.listen_ip, sizeof(state.listen_ip)) < 0)
+            state.listen_ip[0] = '\0';
+    }
     state.listen_port = state.port;
+
+    /* 2.5.5 H4: bind_ip6 = a second listener, IPv6 only, beside an IPv4
+     * bind_ip (one IPv4 and one IPv6 address of a host with several).  It is
+     * an extra: a failure is logged and the hub runs on bind_ip alone. */
+    state.listen_fd6 = -1;
+    state.listen_ip6[0] = '\0';
+    if (state.bind_ip6[0] && listen_fam != AF_INET) {
+        hub_log_warning("[HUB] bind_ip6 %s ignored: bind_ip is IPv6 already\n", state.bind_ip6);
+    } else if (state.bind_ip6[0]) {
+        struct sockaddr_storage a6;
+        socklen_t l6 = 0;
+        char hp6[HUB_HOSTPORT_MAX];
+        hub_hostport_format(hp6, sizeof(hp6), state.bind_ip6, state.port);
+        int fd6 = hub_sockaddr_from_ip(state.bind_ip6, state.port, &a6, &l6) == AF_INET6
+                      ? socket(AF_INET6, SOCK_STREAM, 0) : -1;
+        int only = 1;
+        if (fd6 >= 0 &&
+            (setsockopt(fd6, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) < 0 ||
+             setsockopt(fd6, IPPROTO_IPV6, IPV6_V6ONLY, &only, sizeof(only)) < 0 ||
+             bind(fd6, (struct sockaddr *)&a6, l6) < 0 || listen(fd6, 10) < 0)) {
+            hub_log_warning("[HUB] Cannot listen on %s too: %s (IPv4 only)\n", hp6,
+                            strerror(errno));
+            close(fd6);
+            fd6 = -1;
+        } else if (fd6 < 0) {
+            hub_log_warning("[HUB] Cannot listen on %s too: not an IPv6 address of this host "
+                            "(IPv4 only)\n", hp6);
+        }
+        if (fd6 >= 0) {
+            state.listen_fd6 = fd6;
+            uint8_t la6[16];
+            memcpy(la6, &((const struct sockaddr_in6 *)(const void *)&a6)->sin6_addr, 16);
+            if (hub_ip_format(AF_INET6, la6, state.listen_ip6, sizeof(state.listen_ip6)) < 0)
+                state.listen_ip6[0] = '\0';
+            hub_log_info("[HUB] Also listening on %s (IPv6)\n", hp6);
+        }
+    }
 
     /* The SSH admin console (docs/console.md) shares this port: its thread
      * starts before the first accept.  A hub whose console cannot start
@@ -1818,6 +1930,10 @@ int main(int argc, char *argv[]) {
         FD_ZERO(&write_fds);
         FD_SET(state.listen_fd, &read_fds);
         int max_fd = state.listen_fd;
+        if (state.listen_fd6 >= 0) {
+            FD_SET(state.listen_fd6, &read_fds);
+            if (state.listen_fd6 > max_fd) max_fd = state.listen_fd6;
+        }
         if (state.console_ctl_fd >= 0) {
             FD_SET(state.console_ctl_fd, &read_fds);
             if (state.console_ctl_fd > max_fd) max_fd = state.console_ctl_fd;
@@ -1884,17 +2000,27 @@ int main(int argc, char *argv[]) {
             }
         }
 
-        if (fd_isset(state.listen_fd, &read_fds)) {
-            struct sockaddr_in ca;
+        for (int li = 0; li < 2; li++) {
+          int lfd = li ? state.listen_fd6 : state.listen_fd;
+          if (lfd < 0 || !fd_isset(lfd, &read_fds)) continue;
+            /* 2.5.5 H4: either family; a v4-mapped client is IPv4 from here
+             * on (ACLs, rate limits, logs, roster ip). */
+            struct sockaddr_storage ca;
             socklen_t len = sizeof(ca);
-            int new_fd = accept(state.listen_fd, (struct sockaddr*)&ca, &len);
+            memset(&ca, 0, sizeof(ca));
+            int new_fd = accept(lfd, (struct sockaddr*)&ca, &len);
 
             if (new_fd >= 0) {
                 char incoming_ip[64];
-                snprintf(incoming_ip, sizeof(incoming_ip), "%s", inet_ntoa(ca.sin_addr));
+                bool have_ip = hub_sockaddr_ip(&ca, incoming_ip, sizeof(incoming_ip)) != 0;
 
-                // Check access lists first
-                if (!check_ip_access_lists(&state, incoming_ip)) {
+                if (!have_ip) {
+                    /* not AF_INET / AF_INET6: nothing to match or limit by */
+                    hub_log_warning("[HUB] Connection with an unknown address family %d "
+                                    "rejected\n", (int)ca.ss_family);
+                    close(new_fd);
+                } else if (!check_ip_access_lists(&state, incoming_ip)) {
+                    // Check access lists first
                     hub_log_warning("[HUB] Connection from %s rejected (access control)\n", incoming_ip);
                     close(new_fd);
                 } else if (!hub_startup_admit(&state, incoming_ip)) {
@@ -2028,6 +2154,10 @@ int main(int argc, char *argv[]) {
      * unlinked while still locked, then the lock is released.  Dropping it
      * first let an immediate restart find the port still bound. */
     hub_log_info("[HUB] Shutting down (signal %d).\n", (int)g_hub_stop_signal);
+    if (state.listen_fd6 >= 0) {
+        close(state.listen_fd6);
+        state.listen_fd6 = -1;
+    }
     if (state.listen_fd >= 0) {
         close(state.listen_fd);
         state.listen_fd = -1;

@@ -686,10 +686,12 @@ static void sess_flush(csess_t *x) {
 static int count_preauth(const char *ip, int *per_ip) {
   int n = 0;
   *per_ip = 0;
+  char kb[HUB_IP_TEXT_MAX + 4], xb[HUB_IP_TEXT_MAX + 4];
+  const char *k = hub_limit_key(ip, kb, sizeof(kb)); /* IPv6: per /64 (H4) */
   for (csess_t *x = g_sessions; x; x = x->next) {
     if (x->shell || x->drop) continue;   /* a dropped one is about to go */
     n++;
-    if (!strcmp(x->ip, ip)) (*per_ip)++;
+    if (!strcmp(hub_limit_key(x->ip, xb, sizeof(xb)), k)) (*per_ip)++;
   }
   return n;
 }

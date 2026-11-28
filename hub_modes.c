@@ -1,3 +1,4 @@
+#include "field_codec.h"
 #include "hub.h"
 #include "glob_overlap.h"
 
@@ -493,11 +494,17 @@ hub_modes_status_t hub_ban_protected(const hub_state_t *state, const char *mask,
                                      char *who, size_t who_cap) {
   if (who && who_cap) who[0] = '\0';
   if (!mask || !mask[0]) return HUB_MODES_BAD_MASK;
+  /* Masks and hosts are stored escaped (plan H3): match them raw, so a '?'
+   * covers a '|' as it does on IRC. */
+  char rawmask[BAN_MASK_MAX + MAX_MASK_LEN + 1];
+  if (!field_unescape(mask, rawmask, sizeof(rawmask))) return HUB_MODES_BAD_MASK;
+  mask = rawmask;
   /* Trusted bots: the hostmask each one reported. */
   for (int i = 0; i < state->bot_count; i++) {
     const bot_config_t *b = &state->bots[i];
     char h[MAX_MASK_LEN], n[MAX_NICK];
     if (!b->is_active || !bot_entry_value(b, "h", h, sizeof(h)) || !h[0]) continue;
+    field_unescape_inplace(h);
     if (!glob_match(mask, h)) continue;  /* h is a literal host, not a pattern */
     if (who && who_cap) {
       bot_entry_value(b, "n", n, sizeof(n));
@@ -515,7 +522,10 @@ hub_modes_status_t hub_ban_protected(const hub_state_t *state, const char *mask,
         u = &state->user_records[k];
         break;
       }
-    if (!u || !u->is_active || !hostmask_overlap(mask, m->mask)) continue;
+    char um[sizeof(m->mask)];
+    snprintf(um, sizeof(um), "%s", m->mask);
+    field_unescape_inplace(um);
+    if (!u || !u->is_active || !hostmask_overlap(mask, um)) continue;
     if (who && who_cap) snprintf(who, who_cap, "user %s", u->name);
     return HUB_MODES_PROTECTED;
   }

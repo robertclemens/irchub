@@ -283,6 +283,7 @@ void hub_config_write(hub_state_t *state) {
 
   SAFE_WRITE("port|%d\n", state->port);
   SAFE_WRITE("bind_ip|%s\n", state->bind_ip[0] ? state->bind_ip : "127.0.0.1");
+  if (state->bind_ip6[0]) SAFE_WRITE("bind_ip6|%s\n", state->bind_ip6);
   if (state->public_ip[0])
     SAFE_WRITE("public|%s|%lld\n", state->public_ip, (long long)state->public_ip_at);
   SAFE_WRITE("uuid|%s\n", state->hub_uuid[0] ? state->hub_uuid : "");
@@ -653,7 +654,7 @@ static bool load_ip_acl_line(hub_state_t *state, char list, char *v, bool consol
   }
   hub_ip_acl_t e;
   if (!hub_ip_acl_parse(v, &e)) {
-    hub_log_warning("[CONFIG] Dropping invalid %s entry '%.40s' (not an IPv4 address "
+    hub_log_warning("[CONFIG] Dropping invalid %s entry '%.50s' (not an IP address "
             "or CIDR)\n", name, v);
     return false;
   }
@@ -796,6 +797,8 @@ static bool config_load(hub_state_t *state, const char *password) {
         state->port = atoi(v);
       } else if (strcmp(k, "bind_ip") == 0) {
         snprintf(state->bind_ip, sizeof(state->bind_ip), "%s", v);
+      } else if (strcmp(k, "bind_ip6") == 0) {
+        snprintf(state->bind_ip6, sizeof(state->bind_ip6), "%s", v);
       } else if (strcmp(k, "uuid") == 0) {
         snprintf(state->hub_uuid, sizeof(state->hub_uuid), "%s", v);
       } else if (strcmp(k, "public") == 0) {

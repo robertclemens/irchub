@@ -177,7 +177,8 @@ static void strike_forward(hub_state_t *state, int from_fd, const char *bot, con
   if (n <= 0 || n >= (int)sizeof(fw)) return;
   for (int i = 0; i < state->client_count; i++) {
     hub_client_t *c = state->clients[i];
-    if (c->type != CLIENT_HUB || !c->authenticated || c->fd == from_fd || !hub_peer_takes_pool(state, c))
+    if (c->type != CLIENT_HUB || !c->authenticated || c->fd == from_fd ||
+        hub_peer_version_level(state, c) != 2)
       continue;
     queued_msg_t *m = queued_msg_new(CMD_SERVER_REPORT, LANE_DELTA, (const unsigned char *)fw, n);
     if (m && !peer_enqueue(c, m)) hub_log_warning("[POOL] Could not queue a report to %s\n", c->ip);
@@ -260,14 +261,19 @@ static bool report_shape_ok(const char *uuid, const char *network, const char *s
 }
 
 void hub_pool_server_report(hub_state_t *state, hub_client_t *client, const char *payload) {
-  if (client->type != CLIENT_BOT || !client->authenticated ||
-      !hub_bot_version_takes_pool(client->bot_version))
+  if (client->type != CLIENT_BOT || !client->authenticated)
     return;
   char buf[POOL_UUID_LEN + POOL_NET_NAME_MAX + 320];
   char *f[4];
   if (!report_fields(payload, buf, sizeof(buf), f, 4) || !report_shape_ok(f[0], f[2], f[3])) {
-    hub_log_warning("[POOL] Ignored a malformed server report from %s\n",
+    /* Once a link: a server name with a '|' in it (2.5.5 A3) would repeat. */
+    if (!client->pool_report_bad_noted)
+      hub_log_warning("[POOL] Ignored a malformed server report from %s\n",
+                      hub_who_client(state, client));
+    else
+      hub_log_debug("[POOL] Ignored a malformed server report from %s\n",
                     hub_who_client(state, client));
+    client->pool_report_bad_noted = true;
     return;
   }
   g_hub_stats.pool_reports++;
@@ -298,10 +304,26 @@ bool hub_pool_link_word_ok(const char *w) {
          strcmp(w, "idle") == 0;
 }
 
+/* A local bot up on pool entry `ent` whose server says NETWORK=`net`: the
+ * first one names a network not learned yet, as an `ok` report does (plan
+ * D6; 2.5.5 A2: a bot already on IRC when the pool arrives never sends one). */
+static void learn_from_link(hub_state_t *state, const hub_client_t *client, const char *ent,
+                            const char *net) {
+  pool_srv_t s;
+  if (!hub_pool_srv_get(state, ent, &s) || s.deleted) return;
+  pool_net_t n;
+  time_t nts;
+  net_get(state, s.net_id, &n, &nts);
+  if (n.name[0]) return;
+  snprintf(n.name, sizeof(n.name), "%s", net);
+  n.deleted = false;
+  if (hub_pool_net_put(state, &n))
+    hub_log_info("[POOL] Network %s learned as %s (from %s on %s)\n", n.net_id, net,
+                 hub_who_client(state, client), client->bot_server[0] ? client->bot_server : s.host);
+}
+
 bool hub_pool_irc_link(hub_state_t *state, hub_client_t *client, const char *payload) {
-  (void)state;
-  if (client->type != CLIENT_BOT || !client->authenticated ||
-      !hub_bot_version_takes_pool(client->bot_version) || !payload)
+  if (client->type != CLIENT_BOT || !client->authenticated || !payload)
     return false;
   char buf[POOL_NET_ID_MAX + POOL_UUID_LEN + POOL_LINK_WORD_MAX + 1100];
   if (strlen(payload) >= sizeof(buf)) return false;
@@ -326,6 +348,7 @@ bool hub_pool_irc_link(hub_state_t *state, hub_client_t *client, const char *pay
   snprintf(client->bot_irc_entry, sizeof(client->bot_irc_entry), "%s", ent);
   snprintf(client->bot_irc_link, sizeof(client->bot_irc_link), "%s", f[2]);
   snprintf(client->bot_irc_network, sizeof(client->bot_irc_network), "%s", net);
+  if (changed && ent[0] && net[0] && strcmp(f[2], "up") == 0) learn_from_link(state, client, ent, net);
   return changed;
 }
 
@@ -879,6 +902,33 @@ const char *hub_pool_order_line(const hub_state_t *state, const char *bot_uuid) 
 
 int hub_pool_view_text(hub_state_t *state, char *out, size_t cap) {
   return view_build(state, out, cap);
+}
+
+/* Bots up on IRC (local, then roster rows not already counted) into *up, and
+ * of those the ones whose link maps to a pool entry into *on_pool (network
+ * show: why no name was learned yet). */
+void hub_pool_link_counts(const hub_state_t *state, int *up, int *on_pool) {
+  static char seen[MAX_BOT_ROSTER + MAX_BOTS][64];
+  int ns = 0;
+  *up = *on_pool = 0;
+  for (int i = 0; i < state->client_count; i++) {
+    const hub_client_t *c = state->clients[i];
+    if (c->type != CLIENT_BOT || !c->authenticated || c->retiring) continue;
+    if (ns < (int)(sizeof(seen) / sizeof(seen[0]))) snprintf(seen[ns++], sizeof(seen[0]), "%s", c->id);
+    if (strcmp(c->bot_irc_link, "up") != 0) continue;
+    (*up)++;
+    *on_pool += c->bot_irc_entry[0] != '\0';
+  }
+  for (int i = 0; i < state->roster_count; i++) {
+    const bot_roster_t *r = &state->roster[i];
+    bool dup = false;
+    for (int k = 0; k < ns && !dup; k++) dup = strcmp(seen[k], r->bot_uuid) == 0;
+    if (dup) continue;
+    if (ns < (int)(sizeof(seen) / sizeof(seen[0]))) snprintf(seen[ns++], sizeof(seen[0]), "%s", r->bot_uuid);
+    if (strcmp(r->irc_link, "up") != 0) continue;
+    (*up)++;
+    *on_pool += r->irc_entry[0] != '\0';
+  }
 }
 
 int hub_pool_idle_bots(const hub_state_t *state) {
