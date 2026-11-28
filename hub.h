@@ -647,6 +647,7 @@ static inline bool fd_isset(int fd, const fd_set *set) {
  * `bot kick`; CMD_ADMIN_DISCONNECT_BOT 0x21 is retired and reserved). */
 #define CMD_BOT_MOVE_REQ       0x9D  /* Hub <-> Hub flood                        */
 #define CMD_BOT_MOVE_ANS       0x9E  /* Hub <-> Hub flood back to the origin     */
+#define CMD_ADMIN_ACL_UNBLOCK  0x9F  /* console: acl unblock <ip> (2.5.5)        */
 #define BOT_MOVE_MIN_HUB       "2.5.5"
 #define BOT_MOVE_WAIT          15    /* s the console waits for the home hub     */
 #define BOT_MOVE_SLOTS         8     /* remote moves in flight on one hub        */
@@ -1612,6 +1613,13 @@ typedef struct {
   time_t first_seen;         // For cleanup of old entries
   time_t churn_window_start; // D1: start of current connect-rate window
   int    churn_count;        // D1: new connections counted in current window
+  /* 2.5.5: the block on show in acl list, and its escalation memory */
+  time_t block_start;        // start of the current (or latest) block
+  time_t last_block;         // start of the latest strike block (escalation memory)
+  int    level;              // strike blocks in a row within SSH_BLOCK_MEMORY
+  int    strikes;            // strikes that started the current block
+  int    dropped;            // connects refused during the current block
+  char   reason[48];         // why the current block started
 } ip_rate_limit_t;
 
 /* Per-hub connection limits (hub_connlimits.c).  `hub set ssh ...` (the SSH
@@ -1668,6 +1676,9 @@ typedef struct {
   int    level;          /* blocks in a row within SSH_BLOCK_MEMORY */
   time_t last_seen;
   time_t last_success;   /* latest successful console auth (0 = never) */
+  int    dropped;        /* 2.5.5: SSH connects refused during the current block */
+  int    strikes;        /* what started the current block (logins or connects) */
+  char   reason[48];
 } ssh_ip_t;
 
 /* IP allow/deny list entry (the admin console 0x38-0x3D).  The lists are local to
@@ -2735,6 +2746,12 @@ bool hub_client_promote_buffers(hub_client_t *c);
 void increment_active_connections(hub_state_t *state, const char *ip);
 void decrement_active_connections(hub_state_t *state, const char *ip);
 void cleanup_old_ip_limits(hub_state_t *state);
+/* 2.5.5: end the blocks whose time is up (one log line each, with the number
+ * of connects refused during it).  Main thread, every few seconds. */
+void hub_ip_blocks_tick(hub_state_t *state, time_t now);
+/* A strike against a connection that never logged in (garbage before the
+ * handshake, a failed login); 3 in the authfail window block the address. */
+void hub_ip_strike(hub_state_t *state, const char *ip, const char *why);
 /* Accept-time allow/deny decision; logs a refusal. */
 bool check_ip_access_lists(hub_state_t *state, const char *ip);
 /* Same decision, silent: deny wins; a non-empty allowlist must match; an

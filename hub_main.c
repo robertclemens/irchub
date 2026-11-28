@@ -614,6 +614,8 @@ static void hub_maintenance(hub_state_t *state) {
         }
     }
 
+    hub_ip_blocks_tick(state, now);   /* 2.5.5: end expired blocks (logged) */
+
     /* IP rate-limit cleanup: every 5 minutes */
     if (now - state->last_ip_cleanup > 300) {
         cleanup_old_ip_limits(state);
@@ -2026,8 +2028,7 @@ int main(int argc, char *argv[]) {
                 } else if (!hub_startup_admit(&state, incoming_ip)) {
                     close(new_fd);   /* logged inside, at most once a minute */
                 } else if (!is_ip_allowed(&state, incoming_ip)) {
-                    hub_log_warning("[HUB] Connection from %s rejected (rate limit)\n", incoming_ip);
-                    close(new_fd);
+                    close(new_fd);   /* logged inside (a block: at its start and end) */
                 } else if (state.client_count < MAX_CLIENTS) {
                     hub_client_t *c = calloc(1, sizeof(hub_client_t));
                     /* D2: unauthenticated clients get a small buffer; it is

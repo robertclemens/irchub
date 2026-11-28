@@ -861,6 +861,7 @@ static int ip_limit_slot(const hub_state_t *state, const char *ip, time_t now, b
         time_t last = e->first_seen;
         if (e->last_failed_auth > last) last = e->last_failed_auth;
         if (e->churn_window_start > last) last = e->churn_window_start;
+        if (e->last_block > last) last = e->last_block;
         if (slot < 0 || last < oldest) { slot = i; oldest = last; }
     }
     return slot;
@@ -1026,6 +1027,88 @@ bool hub_client_promote_buffers(hub_client_t *c) {
     return true;
 }
 
+/* 2.5.5: start a block on `entry`.  A strike block (garbage before login, a
+ * failed login) of an address this hub has no reason to trust doubles each
+ * time within SSH_BLOCK_MEMORY, capped at SSH_BLOCK_MAX, as SSH blocks do; a
+ * known bot or peer address, and a churn block, keep the flat length. */
+static int ip_block_start(hub_state_t *state, ip_rate_limit_t *entry, time_t now, int base,
+                          bool strike, const char *why, int strikes) {
+    long long secs = base;
+    if (strike) {
+        if (entry->last_block > 0 && now - entry->last_block < SSH_BLOCK_MEMORY) {
+            if (entry->level < 30) entry->level++;
+        } else {
+            entry->level = 0;
+        }
+        entry->last_block = now;
+        if (!ip_known(state, entry->ip, now))
+            for (int i = 0; i < entry->level && secs < SSH_BLOCK_MAX; i++) secs *= 2;
+        if (secs > SSH_BLOCK_MAX) secs = SSH_BLOCK_MAX;
+    }
+    entry->blocked_until = now + (time_t)secs;
+    entry->block_start = now;
+    entry->dropped = 0;
+    entry->strikes = strikes;
+    snprintf(entry->reason, sizeof(entry->reason), "%s", why);
+    return (int)secs;
+}
+
+/* The block on `entry` is over.  quiet: counted into the tick's summary
+ * instead of a line of its own. */
+static void ip_block_end(ip_rate_limit_t *entry, time_t now, bool quiet) {
+    if (!quiet)
+        hub_log_info("[RATE_LIMIT] IP %s block ended after %llds (%s): %d connect%s refused "
+                     "during it\n", entry->ip, (long long)(now - entry->block_start),
+                     entry->reason, entry->dropped, entry->dropped == 1 ? "" : "s");
+    entry->blocked_until = 0;
+    entry->failed_auth_count = 0;
+    entry->dropped = 0;
+}
+
+/* At most this many block ends get a line each per tick; the rest are one
+ * summary line (a flood from many addresses ends many blocks at once). */
+#define BLOCK_END_LINES 5
+
+void hub_ip_blocks_tick(hub_state_t *state, time_t now) {
+    static time_t last;
+    if (now - last < 2) return;
+    last = now;
+    int lines = 0, more = 0;
+    long long more_refused = 0;
+    for (int i = 0; i < state->ip_limits_count; i++) {
+        ip_rate_limit_t *e = &state->ip_limits[i];
+        if (e->blocked_until <= 0 || now < e->blocked_until) continue;
+        bool quiet = lines >= BLOCK_END_LINES;
+        if (quiet) {
+            more++;
+            more_refused += e->dropped;
+        } else {
+            lines++;
+        }
+        ip_block_end(e, now, quiet);
+    }
+    for (int i = 0; i < state->ssh_ip_count; i++) {
+        ssh_ip_t *e = &state->ssh_ips[i];
+        if (e->blocked_until <= 0 || now < e->blocked_until) continue;
+        if (lines >= BLOCK_END_LINES) {
+            more++;
+            more_refused += e->dropped;
+        } else {
+            lines++;
+            hub_log_info("[RATE_LIMIT] SSH from %s block ended after %llds (%s): %d connect%s "
+                         "refused during it\n", e->ip, (long long)(now - e->last_block),
+                         e->reason, e->dropped, e->dropped == 1 ? "" : "s");
+        }
+        e->blocked_until = 0;
+        e->conn_n = 0;
+        e->fail_n = 0;
+        e->dropped = 0;
+    }
+    if (more > 0)
+        hub_log_info("[RATE_LIMIT] %d more block%s ended: %lld connect%s refused during them\n",
+                     more, more == 1 ? "" : "s", more_refused, more_refused == 1 ? "" : "s");
+}
+
 bool is_ip_allowed(hub_state_t *state, const char *ip) {
     /* D3: loopback is exempt only when explicitly trusted. Default is to treat
      * 127.0.0.1/::1 like any other IP, so a local/SSRF/co-tenant source cannot
@@ -1038,18 +1121,13 @@ bool is_ip_allowed(hub_state_t *state, const char *ip) {
 
     time_t now = time(NULL);
 
-    // Check if temporarily blocked
+    /* Blocked: refused quietly (the start and the end of a block are logged,
+     * not each attempt; acl list shows the count). */
     if (entry->blocked_until > 0 && now < entry->blocked_until) {
-        hub_log_warning("[RATE_LIMIT] IP %s is blocked until %ld\n",
-                ip, (long)entry->blocked_until);
+        if (entry->dropped < INT_MAX) entry->dropped++;
         return false;
     }
-
-    // Reset block if expired
-    if (entry->blocked_until > 0 && now >= entry->blocked_until) {
-        entry->blocked_until = 0;
-        entry->failed_auth_count = 0;
-    }
+    if (entry->blocked_until > 0) ip_block_end(entry, now, false);
 
     /* D1: churn-based throttle. is_ip_allowed() is the single per-accept gate,
      * so each call is exactly one new connection attempt. Count attempts in a
@@ -1059,18 +1137,22 @@ bool is_ip_allowed(hub_state_t *state, const char *ip) {
     /* An address with a console login in the last 24 h is not held to the churn
      * limit (a tightened limit must not lock its admin out); the block above
      * (authfail, or a churn block from before) still applies. */
-    if (hub_ssh_table_recent_ok(state->ssh_ips, state->ssh_ip_count, ip, now))
-        return entry->active_connections < cc->perip;
+    if (hub_ssh_table_recent_ok(state->ssh_ips, state->ssh_ip_count, ip, now)) {
+        if (entry->active_connections < cc->perip) return true;
+        hub_log_warning("[RATE_LIMIT] IP %s exceeded connection limit (%d/%d)\n",
+                ip, entry->active_connections, cc->perip);
+        return false;
+    }
     if (now - entry->churn_window_start >= cc->churn_s) {
         entry->churn_window_start = now;
         entry->churn_count = 0;
     }
     entry->churn_count++;
     if (entry->churn_count > cc->churn_n) {
-        entry->blocked_until = now + cc->churn_block;
+        int secs = ip_block_start(state, entry, now, cc->churn_block, false, "connection churn",
+                                  entry->churn_count);
         hub_log_warning("[RATE_LIMIT] IP %s connection churn flood (%d conns/%ds) — "
-                "blocked %ds\n", ip, entry->churn_count, cc->churn_s,
-                cc->churn_block);
+                "blocked %ds\n", ip, entry->churn_count, cc->churn_s, secs);
         return false;
     }
 
@@ -1104,7 +1186,7 @@ void decrement_active_connections(hub_state_t *state, const char *ip) {
     }
 }
 
-static void record_failed_auth(hub_state_t *state, const char *ip) {
+static void record_failed_auth(hub_state_t *state, const char *ip, const char *why) {
     /* D3: only skip failed-auth tracking for loopback when it is trusted. */
     if (state->trust_loopback &&
         (strcmp(ip, "127.0.0.1") == 0 || strcmp(ip, "::1") == 0)) return;
@@ -1119,18 +1201,27 @@ static void record_failed_auth(hub_state_t *state, const char *ip) {
         entry->failed_auth_count = 0;
     }
 
+    if (entry->blocked_until > now) return;  /* already blocked: nothing to add */
     entry->failed_auth_count++;
     entry->last_failed_auth = now;
 
-    hub_log_warning("[AUTH_FAIL] IP %s failed auth (attempt %d/%d)\n",
-            ip, entry->failed_auth_count, cc->fail_n);
+    hub_log_warning("[AUTH_FAIL] IP %s failed auth (attempt %d/%d): %s\n",
+            ip, entry->failed_auth_count, cc->fail_n, why);
 
-    // Block if exceeded max attempts
     if (entry->failed_auth_count >= cc->fail_n) {
-        entry->blocked_until = now + cc->fail_block;
-        hub_log_warning("[AUTH_BLOCK] IP %s blocked for %d seconds (too many failed attempts)\n",
-                ip, cc->fail_block);
+        int n = entry->failed_auth_count;
+        int secs = ip_block_start(state, entry, now, cc->fail_block, true, why, n);
+        char rep_[48] = "";
+        if (entry->level > 0)
+            snprintf(rep_, sizeof(rep_), ", block %d within 24 h", entry->level + 1);
+        hub_log_warning("[AUTH_BLOCK] IP %s blocked for %d seconds: %d strike%s (%s)%s\n",
+                ip, secs, n, n == 1 ? "" : "s", why, rep_);
+        entry->failed_auth_count = 0;
     }
+}
+
+void hub_ip_strike(hub_state_t *state, const char *ip, const char *why) {
+    record_failed_auth(state, ip, why);
 }
 
 void cleanup_old_ip_limits(hub_state_t *state) {
@@ -1143,7 +1234,8 @@ void cleanup_old_ip_limits(hub_state_t *state) {
         // Remove if no active connections and not blocked and old (1 hour+)
         if (entry->active_connections == 0 &&
             entry->blocked_until == 0 &&
-            now - entry->first_seen > 3600) {
+            now - entry->first_seen > 3600 &&
+            (entry->last_block == 0 || now - entry->last_block >= SSH_BLOCK_MEMORY)) {
 
             // Swap with last and decrement count
             state->ip_limits[i] = state->ip_limits[--state->ip_limits_count];
@@ -1395,7 +1487,7 @@ bool handle_bot_authentication(hub_state_t *state, hub_client_t *client,
 
     if (!authorized) {
       hub_log_warning("[HUB] Unauthorized bot UUID: %s from %s\n", uuid, client->ip);
-      record_failed_auth(state, client->ip);
+      record_failed_auth(state, client->ip, "unknown bot");
       return false;
     }
     if (client->quarantine)
@@ -1524,7 +1616,7 @@ bool handle_bot_authentication(hub_state_t *state, hub_client_t *client,
 
       if (!sig_ok) {
         hub_log_warning("[HUB] Invalid signature from %s\n", hub_who_client(state, client));
-        record_failed_auth(state, client->ip);
+        record_failed_auth(state, client->ip, "bad bot signature");
         secure_wipe(bot_combined, 64);
         return false;
       }
@@ -6893,12 +6985,89 @@ static bool admin_ip_acl_change(hub_state_t *state, hub_client_t *client,
   return send_reply(state, client, &r);
 }
 
+/* acl unblock <ip>: lift the temporary blocks on an address now (both the
+ * hub-wide one and the console's), and forget its repeats, so a next block
+ * starts from the base length again.  IPv6: any address of the /64, or the
+ * /64 as acl list shows it. */
+static bool admin_acl_unblock(hub_state_t *state, hub_client_t *client, const char *payload,
+                              int payload_len) {
+  char in[IP_ACL_INPUT_MAX], msg[160];
+  if (!payload || payload_len <= 0 || payload_len >= (int)sizeof(in))
+    return admin_err(state, client, "acl.usage", "say which address", "acl unblock <ip>");
+  memcpy(in, payload, (size_t)payload_len);
+  in[payload_len] = '\0';
+  char *sl = strchr(in, '/');
+  uint8_t a[16];
+  int fam = 0;
+  if (!sl || strcmp(sl, "/64") == 0) {
+    if (sl) *sl = '\0';
+    fam = hub_ip_parse(in, a);
+    if (sl && fam != AF_INET6) fam = 0;
+  }
+  char canon[HUB_IP_TEXT_MAX], key[sizeof(state->ip_limits[0].ip)];
+  if (!fam || hub_ip_format(fam, a, canon, sizeof(canon)) < 0) {
+    snprintf(msg, sizeof(msg), "%s is not an address", in);
+    return admin_err(state, client, "acl.bad_ip", msg, "acl unblock <ip> (acl list shows the blocks)");
+  }
+  const char *k = hub_limit_key(canon, key, sizeof(key));
+  time_t now = time(NULL);
+  bool on_hub = false, on_ssh = false;
+  long long refused = 0;
+  char reason[48] = "";
+  for (int i = 0; i < state->ip_limits_count; i++) {
+    ip_rate_limit_t *e = &state->ip_limits[i];
+    if (strcmp(e->ip, k) != 0 || e->blocked_until <= now) continue;
+    on_hub = true;
+    refused += e->dropped;
+    snprintf(reason, sizeof(reason), "%s", e->reason);
+    e->blocked_until = 0;
+    e->failed_auth_count = 0;
+    e->churn_count = 0;
+    e->dropped = 0;
+    e->level = 0;
+    e->last_block = 0;
+  }
+  for (int i = 0; i < state->ssh_ip_count; i++) {
+    ssh_ip_t *e = &state->ssh_ips[i];
+    if (strcmp(e->ip, k) != 0 || e->blocked_until <= now) continue;
+    on_ssh = true;
+    refused += e->dropped;
+    if (!reason[0]) snprintf(reason, sizeof(reason), "%s", e->reason);
+    e->blocked_until = 0;
+    e->conn_n = 0;
+    e->fail_n = 0;
+    e->dropped = 0;
+    e->level = 0;
+    e->last_block = 0;
+  }
+  if (!on_hub && !on_ssh) {
+    snprintf(msg, sizeof(msg), "%s is not blocked", k);
+    return admin_err(state, client, "acl.not_blocked", msg, "acl list");
+  }
+  const char *scope = on_hub && on_ssh ? "all+console" : on_hub ? "all" : "console";
+  hub_log_info("[ACCESS_CONTROL] block on %s (%s) lifted by %s: %lld connect%s refused during "
+               "it\n", k, reason, hub_who_client(state, client), refused, refused == 1 ? "" : "s");
+  reply_t r;
+  reply_init(&r);
+  reply_ok(&r, "acl.unblocked");
+  reply_kv(&r, "ip", k);
+  reply_kv(&r, "scope", scope);
+  reply_kv(&r, "reason", reason[0] ? reason : "-");
+  reply_kvi(&r, "dropped", refused);
+  return send_reply(state, client, &r);
+}
+
 static bool admin_list_acl(hub_state_t *state, hub_client_t *client) {
   reply_t r;
   reply_init(&r);
   reply_ok(&r, "acl.list");
   reply_kvi(&r, "allow", state->ip_allow_count);
   reply_kvi(&r, "deny", state->ip_deny_count);
+  time_t now = time(NULL);
+  int nb = 0;
+  for (int i = 0; i < state->ip_limits_count; i++) nb += state->ip_limits[i].blocked_until > now;
+  for (int i = 0; i < state->ssh_ip_count; i++) nb += state->ssh_ips[i].blocked_until > now;
+  reply_kvi(&r, "blocked", nb);
   reply_kv(&r, "self_ip", client->ip);
   reply_kv(&r, "self",
            !state->ip_allow_count && !state->ip_deny_count ? "open"
@@ -6917,6 +7086,34 @@ static bool admin_list_acl(hub_state_t *state, hub_client_t *client) {
       if (l[i].console) reply_kv(&r, "scope", "console");
       if (l[i].added > 0) reply_kvi(&r, "ts", (long long)l[i].added);
     }
+  }
+  /* 2.5.5: the temporary blocks in force (rate limits and strikes; never
+   * written to the lists above, lifted when they expire) */
+  for (int i = 0; i < state->ip_limits_count; i++) {
+    const ip_rate_limit_t *e = &state->ip_limits[i];
+    if (e->blocked_until <= now) continue;
+    reply_rec(&r, "blk");
+    reply_kv(&r, "ip", e->ip);
+    reply_kv(&r, "on", "hub");
+    reply_kv(&r, "reason", e->reason[0] ? e->reason : "-");
+    reply_kvi(&r, "strikes", e->strikes);
+    reply_kvi(&r, "start", (long long)e->block_start);
+    reply_kvi(&r, "until", (long long)e->blocked_until);
+    reply_kvi(&r, "dropped", e->dropped);
+    if (e->level > 0) reply_kvi(&r, "repeat", e->level + 1);
+  }
+  for (int i = 0; i < state->ssh_ip_count; i++) {
+    const ssh_ip_t *e = &state->ssh_ips[i];
+    if (e->blocked_until <= now) continue;
+    reply_rec(&r, "blk");
+    reply_kv(&r, "ip", e->ip);
+    reply_kv(&r, "on", "ssh");
+    reply_kv(&r, "reason", e->reason[0] ? e->reason : "-");
+    reply_kvi(&r, "strikes", e->strikes);
+    reply_kvi(&r, "start", (long long)e->last_block);
+    reply_kvi(&r, "until", (long long)e->blocked_until);
+    reply_kvi(&r, "dropped", e->dropped);
+    if (e->level > 0) reply_kvi(&r, "repeat", e->level + 1);
   }
   return send_reply(state, client, &r);
 }
@@ -8248,6 +8445,7 @@ static char admin_flag_needed(hub_state_t *state, const hub_user_record_t *me, i
   case CMD_ADMIN_SET_PURGE_DAYS:
   case CMD_ADMIN_ADD_ALLOWLIST:   case CMD_ADMIN_DEL_ALLOWLIST:
   case CMD_ADMIN_ADD_DENYLIST:    case CMD_ADMIN_DEL_DENYLIST:
+  case CMD_ADMIN_ACL_UNBLOCK:
     return 'h';
   case CMD_ADMIN_SET_SSH:
     /* "" and "conn" show the tables; a name and a value change one */
@@ -9738,6 +9936,8 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
     return admin_ip_acl_change(state, client, 'x', true, payload);
   case CMD_ADMIN_DEL_DENYLIST:
     return admin_ip_acl_change(state, client, 'x', false, payload);
+  case CMD_ADMIN_ACL_UNBLOCK:
+    return admin_acl_unblock(state, client, payload, payload_len);
 
   case CMD_ADMIN_SET_LOG_LEVEL: {
     /* 1 byte: the file level.  2 bytes: <target><level>, target 0 = the log
@@ -12208,6 +12408,7 @@ static bool console_admin_op(int cmd) {
   case CMD_ADMIN_LIST_ALLOWLIST:  case CMD_ADMIN_ADD_ALLOWLIST:
   case CMD_ADMIN_DEL_ALLOWLIST:   case CMD_ADMIN_LIST_DENYLIST:
   case CMD_ADMIN_ADD_DENYLIST:    case CMD_ADMIN_DEL_DENYLIST:
+  case CMD_ADMIN_ACL_UNBLOCK:
   case CMD_ADMIN_GET_OPT_FLAGS:   case CMD_ADMIN_SET_OPT_FLAGS:
   case CMD_ADMIN_LIST_ADMINS:     case CMD_ADMIN_ADD_ADMIN:
   case CMD_ADMIN_DEL_ADMIN:       case CMD_ADMIN_LIST_OPERS_V2:
@@ -17612,6 +17813,10 @@ bool hub_handle_client_data(hub_state_t *state, hub_client_t *client) {
     if (packet_len < 0 || packet_len > (client->recv_cap - 4)) {
       hub_log_warning("[HUB] Invalid packet length %d from %s (cap %d)\n", packet_len,
               client->ip, client->recv_cap);
+      /* 2.5.5: garbage before the handshake (a port scanner's probe) is a
+       * strike, like a failed login */
+      if (client->inbound && !client->authenticated)
+        record_failed_auth(state, client->ip, "bad frame before login");
       hub_disconnect_client(state, client);
       return false;
     }
@@ -17751,7 +17956,7 @@ bool hub_handle_client_data(hub_state_t *state, hub_client_t *client) {
               hub_log_warning("[HUB] v3 peer auth: no pubkey on file for %s "
                       "(from %s) — add the peer with its 88-char pubkey.\n",
                       hub_who(state, 'h', peer_uuid), client->ip);
-              record_failed_auth(state, client->ip);
+              record_failed_auth(state, client->ip, "unknown hub");
               secure_wipe(plain, sizeof(plain));
               hub_disconnect_client(state, client);
               return false;
@@ -17775,7 +17980,7 @@ bool hub_handle_client_data(hub_state_t *state, hub_client_t *client) {
             if (!sig || sig_len != ED25519_SIG_LEN) {
               hub_log_warning("[HUB] v3 peer auth: bad signature length %d\n", sig_len);
               if (sig) { secure_wipe(sig, (size_t)sig_len); free(sig); }
-              record_failed_auth(state, client->ip);
+              record_failed_auth(state, client->ip, "bad hub signature");
               secure_wipe(plain, sizeof(plain));
               hub_disconnect_client(state, client);
               return false;
@@ -17790,7 +17995,7 @@ bool hub_handle_client_data(hub_state_t *state, hub_client_t *client) {
             if (!sig_ok) {
               hub_log_warning("[HUB] v3 peer auth: signature verify FAILED for %s "
                       "(from %s)\n", hub_who(state, 'h', peer_uuid), client->ip);
-              record_failed_auth(state, client->ip);
+              record_failed_auth(state, client->ip, "bad hub signature");
               secure_wipe(plain, sizeof(plain));
               hub_disconnect_client(state, client);
               return false;
@@ -17805,7 +18010,7 @@ bool hub_handle_client_data(hub_state_t *state, hub_client_t *client) {
             if (llabs(skew) > 60) {
               hub_log_warning("[HUB] v3 peer auth: timestamp skew %llds (max 60) for %s\n",
                       skew, hub_who(state, 'h', peer_uuid));
-              record_failed_auth(state, client->ip);
+              record_failed_auth(state, client->ip, "hub clock skew");
               secure_wipe(plain, sizeof(plain));
               hub_disconnect_client(state, client);
               return false;
@@ -18180,8 +18385,7 @@ bool hub_console_ssh_admit(hub_state_t *state, const char *ip) {
   if (blk > 0)
     hub_log_warning("[RATE_LIMIT] SSH from %s connecting too fast; blocked for %d "
                     "seconds\n", ip, blk);
-  else
-    hub_log_info("[RATE_LIMIT] SSH from %s refused (blocked)\n", ip);
+  /* else: refused quietly during a block (its end is logged with the count) */
   return false;
 }
 

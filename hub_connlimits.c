@@ -11,6 +11,7 @@
  * on its own copies. */
 #include "hub.h"
 #include <stddef.h>
+#include <limits.h>
 
 typedef enum { K_INT, K_RATE, K_RATE3 } ck_t;
 
@@ -258,7 +259,8 @@ static ssh_ip_t *ssh_find(ssh_ip_t *tab, int *count, const char *ip, time_t now)
 
 /* Block length for the next block of this address: the base, doubled for each
  * block already served within SSH_BLOCK_MEMORY, capped at SSH_BLOCK_MAX. */
-static int start_block(ssh_ip_t *e, const hub_conn_cfg_t *cfg, time_t now) {
+static int start_block(ssh_ip_t *e, const hub_conn_cfg_t *cfg, time_t now, const char *why,
+                       int strikes) {
   if (e->last_block > 0 && now - e->last_block < SSH_BLOCK_MEMORY) {
     if (e->level < 30) e->level++;
   } else {
@@ -271,6 +273,9 @@ static int start_block(ssh_ip_t *e, const hub_conn_cfg_t *cfg, time_t now) {
   e->last_block = now;
   e->conn_n = 0;
   e->fail_n = 0;
+  e->dropped = 0;
+  e->strikes = strikes;
+  snprintf(e->reason, sizeof(e->reason), "%s", why);
   return (int)secs;
 }
 
@@ -280,7 +285,10 @@ bool hub_ssh_table_connect(ssh_ip_t *tab, int *count, const hub_conn_cfg_t *cfg,
                            const char *ip, time_t now, int *new_block) {
   *new_block = 0;
   ssh_ip_t *e = ssh_find(tab, count, ip, now);
-  if (e->blocked_until > now) return false;
+  if (e->blocked_until > now) {
+    if (e->dropped < INT_MAX) e->dropped++;
+    return false;
+  }
   if (e->blocked_until > 0) {            /* expired: a fresh start */
     e->blocked_until = 0;
     e->conn_n = 0;
@@ -296,7 +304,7 @@ bool hub_ssh_table_connect(ssh_ip_t *tab, int *count, const hub_conn_cfg_t *cfg,
   }
   e->conn_n++;
   if (e->conn_n > cfg->connect_n) {
-    *new_block = start_block(e, cfg, now);
+    *new_block = start_block(e, cfg, now, "SSH connects too fast", e->conn_n);
     return false;
   }
   return true;
@@ -334,7 +342,8 @@ void hub_ssh_table_failed(ssh_ip_t *tab, int *count, const hub_conn_cfg_t *cfg,
   if (e->fail_last > 0 && now - e->fail_last > cfg->authfail_s) e->fail_n = 0;
   e->fail_n++;
   e->fail_last = now;
-  if (e->fail_n >= cfg->authfail_n) *new_block = start_block(e, cfg, now);
+  if (e->fail_n >= cfg->authfail_n)
+    *new_block = start_block(e, cfg, now, "refused SSH logins", e->fail_n);
 }
 
 /* ==========================================================================

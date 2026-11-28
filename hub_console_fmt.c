@@ -2194,7 +2194,7 @@ static const char *const OPNAME[256] = {
  [0x37] = "CMD_ADMIN_SET_BIND_IP", [0x38] = "CMD_ADMIN_LIST_ALLOWLIST",
  [0x39] = "CMD_ADMIN_ADD_ALLOWLIST", [0x3A] = "CMD_ADMIN_DEL_ALLOWLIST",
  [0x3B] = "CMD_ADMIN_LIST_DENYLIST", [0x3C] = "CMD_ADMIN_ADD_DENYLIST",
- [0x3D] = "CMD_ADMIN_DEL_DENYLIST", [0x3E] = "CMD_ADMIN_SET_HUB_NAME",
+ [0x3D] = "CMD_ADMIN_DEL_DENYLIST", [0x9F] = "CMD_ADMIN_ACL_UNBLOCK", [0x3E] = "CMD_ADMIN_SET_HUB_NAME",
  [0x3F] = "CMD_ADMIN_SET_BIND_PORT", [0x40] = "CMD_BOT_KEY_UPDATE",
  [0x41] = "CMD_ADMIN_SET_PURGE_DAYS", [0x42] = "CMD_PEER_REKEY_BOT",
  [0x43] = "CMD_ADMIN_SET_LOG_LEVEL", [0x44] = "CMD_ADMIN_SET_LOG_SIZE", [0x45] = "CMD_BOT_DELTA",
@@ -2891,8 +2891,9 @@ static void render_acl_list(const fmt_ctx_t *ctx, const creply_t *rep, flines_t 
   const crec_t *r = &rep->res;
   const char *self = rv(r, "self") ? rv(r, "self") : "?";
   char right[160];
-  snprintf(right, sizeof(right), "allow %lld %s deny %lld %s you: %s %s %s", rvi(r, "allow", 0),
-           GL(G_DOT), rvi(r, "deny", 0), GL(G_DOT), rv(r, "self_ip") ? rv(r, "self_ip") : "?",
+  snprintf(right, sizeof(right), "allow %lld %s deny %lld %s blocked %lld %s you: %s %s %s",
+           rvi(r, "allow", 0), GL(G_DOT), rvi(r, "deny", 0), GL(G_DOT), rvi(r, "blocked", 0),
+           GL(G_DOT), rv(r, "self_ip") ? rv(r, "self_ip") : "?",
            !strcmp(self, "denied") ? GL(G_ERR) : GL(G_ON), self);
   fmt_title(ctx, out, "Access lists", right);
   for (int pass = 0; pass < 2; pass++) {
@@ -2922,6 +2923,38 @@ static void render_acl_list(const fmt_ctx_t *ctx, const creply_t *rep, flines_t 
     else line(out, RL_DIM, "  (empty)");
     tbl_free(&t);
   }
+  /* 2.5.5: temporary blocks (rate limits and strikes), never in the lists */
+  fmt_title(ctx, out, "Blocked", "temporary: lifted when the time is up");
+  static const col_t bcols[] = {{"ADDRESS", 'L', 1}, {"SCOPE", 'L', 1}, {"REASON", 'L', 1},
+                                {"STRIKES", 'R', 1}, {"SINCE", 'L', 1}, {"ENDS", 'L', 1},
+                                {"REFUSED", 'R', 1}};
+  tbl_t b;
+  tbl_init(&b, bcols, 7, -1, 1, 1);
+  for (int i = 0; i < rep->n; i++) {
+    const crec_t *x = &rep->r[i];
+    if (strcmp(x->type, "blk")) continue;
+    char why[96], strikes[16], since[32], ends[64], w[32], s[32], refused[16];
+    long long repeat = rvi(x, "repeat", 0);
+    if (repeat > 1)
+      snprintf(why, sizeof(why), "%.48s (block %lld in 24 h)", rv(x, "reason") ? rv(x, "reason") : "?",
+               repeat);
+    else
+      snprintf(why, sizeof(why), "%.48s", rv(x, "reason") ? rv(x, "reason") : "?");
+    snprintf(strikes, sizeof(strikes), "%lld", rvi(x, "strikes", 0));
+    span_since(ctx, rvi(x, "start", 0), since, sizeof(since));
+    long long until = rvi(x, "until", 0);
+    fmt_when(until, ctx->now, w, sizeof(w));
+    fmt_span(until > ctx->now ? until - ctx->now : 0, s, sizeof(s));
+    if (snprintf(ends, sizeof(ends), "%s %s in %s", w, GL(G_DOT), s) < 0) ends[0] = '\0';
+    snprintf(refused, sizeof(refused), "%lld", rvi(x, "dropped", 0));
+    const char *on = rv(x, "on");
+    const char *cells[7] = {rv(x, "ip"), on && !strcmp(on, "ssh") ? "console" : "all", why, strikes,
+                            since, ends, refused};
+    tbl_row(ctx, &b, RL_NORMAL, NULL, cells);
+  }
+  if (b.nr) tbl_render(ctx, out, &b);
+  else line(out, RL_DIM, "  (none)");
+  tbl_free(&b);
 }
 
 static void render_acl_change(const fmt_ctx_t *ctx, const creply_t *rep, flines_t *out) {
@@ -2951,6 +2984,22 @@ static void render_acl_change(const fmt_ctx_t *ctx, const creply_t *rep, flines_
              closing == 1 ? "" : "s");
     effect(ctx, out, p);
   }
+}
+
+static void render_acl_unblock(const fmt_ctx_t *ctx, const creply_t *rep, flines_t *out) {
+  const crec_t *r = &rep->res;
+  const char *scope = rv(r, "scope") ? rv(r, "scope") : "all";
+  char subj[160], p[128];
+  snprintf(subj, sizeof(subj), "lifted   %s  (%s)", rv(r, "ip") ? rv(r, "ip") : "?",
+           rv(r, "reason") ? rv(r, "reason") : "?");
+  fmt_ok(ctx, "Block", subj, out);
+  long long n = rvi(r, "dropped", 0);
+  snprintf(p, sizeof(p), "%lld connect%s refused during it", n, n == 1 ? " was" : "s were");
+  effect(ctx, out, p);
+  effect(ctx, out, !strcmp(scope, "console") ? "the console accepts it again"
+                   : !strcmp(scope, "all") ? "it may connect again"
+                                           : "it may connect again, the console too");
+  effect(ctx, out, "its repeats are forgotten: a next block starts from the base length");
 }
 
 /* ==========================================================================
@@ -5155,6 +5204,7 @@ void fmt_reply(const fmt_ctx_t *ctx, const creply_t *rep, const char *words, fli
   else if (!strcmp(c, "log.set")) render_log_set(ctx, rep, out);
   else if (!strcmp(c, "acl.list")) render_acl_list(ctx, rep, out);
   else if (!strcmp(c, "acl.added") || !strcmp(c, "acl.removed")) render_acl_change(ctx, rep, out);
+  else if (!strcmp(c, "acl.unblocked")) render_acl_unblock(ctx, rep, out);
   else if (!strcmp(c, "option.list")) render_option_list(ctx, rep, out);
   else if (!strcmp(c, "option.set")) render_option_set(ctx, rep, out);
   else if (!strcmp(c, "user.list")) render_user_list(ctx, rep, out);

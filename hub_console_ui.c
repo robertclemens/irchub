@@ -623,9 +623,10 @@ static const cmd_def_t CMDS[] = {
   {"log", "on", 0, B_LOCAL, 0, 1, CF_NONE, 0, NULL, "log on [level]", "line mode: stream hub log lines", NULL},
   {"log", "off", 0, B_LOCAL, 0, 0, CF_NONE, 0, NULL, "log off", "line mode: stop the log lines", NULL},
   {"log", "filter", 0, B_LOCAL, 1, 64, CF_NONE, 0, NULL, "log filter <text|clear>", "full screen: log view lines containing <text>", NULL},
-  {"acl", "list", CMD_ADMIN_LIST_ALLOWLIST, B_NONE, 0, 0, CF_NONE, 0, NULL, "acl list", "the allow and deny lists", NULL},
+  {"acl", "list", CMD_ADMIN_LIST_ALLOWLIST, B_NONE, 0, 0, CF_NONE, 0, NULL, "acl list", "the allow and deny lists, and the temporary blocks in force", NULL},
   {"acl", "add", 0, B_ACL, 2, 1, CF_NONE, 0, NULL, "acl add allow|deny <ip[/n]> [console]", "add an address or network (console: applies only to SSH logins)", NULL},
   {"acl", "del", 0, B_ACL, 2, 1, CF_YN, 0, NULL, "acl del allow|deny <ip[/n]> [console]", "remove an address or network (asks y/N)", NULL},
+  {"acl", "unblock", CMD_ADMIN_ACL_UNBLOCK, B_ARG, 1, 0, CF_NONE, 0, NULL, "acl unblock <ip>", "lift a temporary block now and forget its repeats", "acl list shows the blocks"},
   {"option", "list", CMD_ADMIN_GET_OPT_FLAGS, B_NONE, 0, 0, CF_NONE, 0, NULL, "option list", "the network option flags", NULL},
   {"option", "set", CMD_ADMIN_SET_OPT_FLAGS, B_OPT_SET, 1, 0, CF_YN, PRE_OPT, NULL, "option set <flags|->", "set the network option flags (- clears)", NULL},
   {"user", "list", 0, B_USER_LIST, 0, 1, CF_NONE, 0, NULL, "user list [admin|oper]", "every user (or one role): key, last seen, masks", NULL},
@@ -706,6 +707,7 @@ static const struct {
   {"hub", "add", "h"},     {"hub", "del", "h"},       {"hub", "set", "h"},
   {"hub", "sync", "h"},    {"hub", "rekey", "h"},     {"hub", "purge", "h"},
   {"log", "set", "h"},     {"acl", "add", "h"},       {"acl", "del", "h"},
+  {"acl", "unblock", "h"},
   {"option", "set", "a"},
   {"user", "add", "a/o"},  {"user", "del", "a/o"},    {"user", "set", "a/o"},
   {"user", "mask", "a/o"}, {"user", "chan", "o"},
@@ -902,6 +904,11 @@ static const struct {
    "ip[/n]\tthe entry exactly as acl list shows it\n"
    "console\tgive it for an entry that was added with it (asks y/N)",
    "acl del deny 198.51.100.9\nacl del allow 203.0.113.7 console"},
+  {"acl", "unblock",
+   "ip\tthe address as acl list shows it under Blocked (IPv6: any address of the /64, or "
+   "the /64 itself); lifts its block on everything and on the console, and its next block "
+   "starts from the base length again",
+   "acl unblock 198.51.100.9\nacl unblock 2001:db8:1:2::/64"},
   {"option", "list", NULL, "option list"},
   {"option", "set", "flags|-\tthe whole new set of flag letters (it replaces the old "
    "set; option list explains each); - clears them all (asks y/N)",
