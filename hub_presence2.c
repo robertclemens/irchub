@@ -84,6 +84,21 @@ static int p2_split(char *s, char sep, char **f, int max) {
   return n;
 }
 
+/* Split in place into at most max fields, the last taking the rest. */
+static int p2_splitn(char *s, char sep, char **f, int max) {
+  int n = 0;
+  char *c = s;
+  while (n < max - 1) {
+    f[n++] = c;
+    char *q = strchr(c, sep);
+    if (!q) return n;
+    *q = '\0';
+    c = q + 1;
+  }
+  f[n++] = c;
+  return n;
+}
+
 static bool p2_es_sane(uint64_t e, uint64_t s) { return e <= P2_EPOCH_MAX && s <= P2_SEQ_MAX; }
 
 /* ---------- epoch file ---------- */
@@ -152,6 +167,8 @@ static p2_rec_t *p2_rec_get(p2_state_t *p, const char *o) {
         r = &p->recs[i];
     if (!r) return NULL;
     free(r->bots);
+    hub_p2_items_clear(&r->d.items);
+    hub_p2_items_clear(&r->d.sn);
   }
   memset(r, 0, sizeof(*r));
   snprintf(r->origin, sizeof(r->origin), "%s", o);
@@ -291,9 +308,11 @@ static void p2_send_digest(hub_state_t *state, hub_client_t *c, char kind) {
   free(buf);
 }
 
-/* FNV-1a 64 over "origin:epoch:seq;" for us and every record with epoch > 0,
- * sorted by origin; *count = entries. */
-static uint64_t p2_hash(const p2_state_t *p, int *count) {
+/* FNV-1a 64 over "origin:epoch:seq;" (with_iseq, the K form:
+ * "origin:epoch:seq:iseq;") for us and every record with epoch > 0, sorted by
+ * origin; *count = entries. */
+static uint64_t p2_rec_iseq(const p2_state_t *p, const p2_rec_t *r);
+static uint64_t p2_hash(const p2_state_t *p, int *count, bool with_iseq) {
   const p2_rec_t *v[MAX_MESH_HUBS + 1];
   int n = 0;
   v[n++] = &p->self;
@@ -307,9 +326,11 @@ static uint64_t p2_hash(const p2_state_t *p, int *count) {
     }
   uint64_t h = 0xcbf29ce484222325ULL;
   for (int i = 0; i < n; i++) {
-    char ent[P2_ID_MAX + 48];
-    int w = snprintf(ent, sizeof(ent), "%s:%" PRIu64 ":%" PRIu64 ";", v[i]->origin, v[i]->epoch,
-                     v[i]->seq);
+    char ent[P2_ID_MAX + 72];
+    int w = with_iseq ? snprintf(ent, sizeof(ent), "%s:%" PRIu64 ":%" PRIu64 ":%" PRIu64 ";",
+                                 v[i]->origin, v[i]->epoch, v[i]->seq, p2_rec_iseq(p, v[i]))
+                      : snprintf(ent, sizeof(ent), "%s:%" PRIu64 ":%" PRIu64 ";", v[i]->origin,
+                                 v[i]->epoch, v[i]->seq);
     for (int k = 0; k < w && k < (int)sizeof(ent) - 1; k++) {
       h ^= (unsigned char)ent[k];
       h *= 0x100000001b3ULL;
@@ -321,7 +342,7 @@ static uint64_t p2_hash(const p2_state_t *p, int *count) {
 
 static void p2_send_hash(hub_state_t *state, hub_client_t *c) {
   int n = 0;
-  uint64_t h = p2_hash(state->p2, &n);
+  uint64_t h = p2_hash(state->p2, &n, false);
   char buf[48];
   snprintf(buf, sizeof(buf), "H|%d|%016" PRIx64, n, h);
   p2_tx(state, c, buf);
@@ -337,7 +358,735 @@ static void p2_pull(hub_state_t *state, p2_rec_t *r, hub_client_t *c) {
   state->p2->c_pulls++;
 }
 
-/* ---------- own record ---------- */
+/* ---------- detail (G1): items ---------- */
+
+static bool p2_caps_has_d(const char *caps) {
+  for (const char *p = caps;;) {
+    const char *q = strchr(p, ',');
+    size_t n = q ? (size_t)(q - p) : strlen(p);
+    if (n == 1 && p[0] == 'd') return true;
+    if (!q) return false;
+    p = q + 1;
+  }
+}
+
+/* One body field: 1..P2_BODY_MAX bytes, no control byte (the N part splits
+ * items on '\n'), never '|' (the frame splits on it). */
+static bool p2_field_ok(const char *s) {
+  size_t n = strnlen(s, P2_BODY_MAX + 1);
+  if (n < 1 || n > P2_BODY_MAX) return false;
+  for (size_t i = 0; i < n; i++) {
+    unsigned char c = (unsigned char)s[i];
+    if (c < 0x20 || c == 0x7f || c == '|') return false;
+  }
+  return true;
+}
+
+/* Fields f[0..n) joined with '|' into out (P2_BODY_MAX + 1). */
+static bool p2_body_join(char **f, int n, char *out) {
+  if (n < 1 || n > P2_BODY_FIELDS_MAX) return false;
+  size_t o = 0;
+  for (int i = 0; i < n; i++) {
+    if (!p2_field_ok(f[i])) return false;
+    size_t l = strlen(f[i]);
+    if (o + (i ? 1 : 0) + l > P2_BODY_MAX) return false;
+    if (i) out[o++] = '|';
+    memcpy(out + o, f[i], l);
+    o += l;
+  }
+  out[o] = '\0';
+  return true;
+}
+
+/* "h" "l" "b" "i" "j" set an item; "l-" "b-" "i-" "j-" remove (b- takes the
+ * bot's i and j with it).  h is never removed. */
+static bool p2_op_parse(const char *s, char *op, bool *del) {
+  if (!s[0] || !strchr("hlbij", s[0])) return false;
+  if (s[1] == '\0') {
+    *op = s[0];
+    *del = false;
+    return true;
+  }
+  if (s[1] == '-' && s[2] == '\0' && s[0] != 'h') {
+    *op = s[0];
+    *del = true;
+    return true;
+  }
+  return false;
+}
+
+static int p2_item_cmp(char op, const char *id, const p2_item_t *it) {
+  if (op != it->op) return (unsigned char)op < (unsigned char)it->op ? -1 : 1;
+  return strcmp(id, it->id);
+}
+
+/* Index of (op, id), or where it would go (the list is sorted). */
+static int p2_items_find(const p2_items_t *l, char op, const char *id, bool *found) {
+  int lo = 0, hi = l->n;
+  while (lo < hi) {
+    int mid = lo + (hi - lo) / 2;
+    int c = p2_item_cmp(op, id, &l->v[mid]);
+    if (c == 0) {
+      *found = true;
+      return mid;
+    }
+    if (c < 0)
+      hi = mid;
+    else
+      lo = mid + 1;
+  }
+  *found = false;
+  return lo;
+}
+
+void hub_p2_items_clear(p2_items_t *l) {
+  for (int i = 0; i < l->n; i++) free(l->v[i].body);
+  free(l->v);
+  l->v = NULL;
+  l->n = l->cap = 0;
+}
+
+static int p2_items_remove(p2_items_t *l, char op, const char *id) {
+  bool found;
+  int i = p2_items_find(l, op, id, &found);
+  if (!found) return 0;
+  free(l->v[i].body);
+  memmove(&l->v[i], &l->v[i + 1], sizeof(p2_item_t) * (size_t)(l->n - i - 1));
+  l->n--;
+  return 1;
+}
+
+/* 1 changed, 0 no change, -1 full (P2_MAX_ITEMS) or out of memory. */
+static int p2_items_apply(p2_items_t *l, char op, bool del, const char *id, const char *body) {
+  if (del) {
+    if (op == 'b') {
+      int r = p2_items_remove(l, 'b', id);
+      r |= p2_items_remove(l, 'i', id);
+      r |= p2_items_remove(l, 'j', id);
+      return r;
+    }
+    return p2_items_remove(l, op, id);
+  }
+  bool found;
+  int i = p2_items_find(l, op, id, &found);
+  size_t bl = strlen(body);
+  if (found) {
+    if (strcmp(l->v[i].body, body) == 0) return 0;
+    char *nb = malloc(bl + 1);
+    if (!nb) return -1;
+    memcpy(nb, body, bl + 1);
+    free(l->v[i].body);
+    l->v[i].body = nb;
+    return 1;
+  }
+  if (l->n >= P2_MAX_ITEMS) return -1;
+  if (l->n == l->cap) {
+    int nc = l->cap ? l->cap * 2 : 16;
+    if (nc > P2_MAX_ITEMS) nc = P2_MAX_ITEMS;
+    p2_item_t *nv = realloc(l->v, sizeof(p2_item_t) * (size_t)nc);
+    if (!nv) return -1;
+    l->v = nv;
+    l->cap = nc;
+  }
+  char *nb = malloc(bl + 1);
+  if (!nb) return -1;
+  memcpy(nb, body, bl + 1);
+  memmove(&l->v[i + 1], &l->v[i], sizeof(p2_item_t) * (size_t)(l->n - i));
+  l->v[i].op = op;
+  snprintf(l->v[i].id, sizeof(l->v[i].id), "%s", id);
+  l->v[i].body = nb;
+  l->n++;
+  return 1;
+}
+
+/* A whole body: 1..P2_BODY_FIELDS_MAX fields joined by '|', each one
+ * p2_field_ok (never empty), at most P2_BODY_MAX bytes. */
+static bool p2_body_ok(const char *body) {
+  size_t n = strnlen(body, P2_BODY_MAX + 1);
+  if (n < 1 || n > P2_BODY_MAX || body[0] == '|' || body[n - 1] == '|') return false;
+  int fields = 1;
+  for (size_t i = 0; i < n; i++) {
+    unsigned char c = (unsigned char)body[i];
+    if (c < 0x20 || c == 0x7f) return false;
+    if (c == '|' && (body[i + 1] == '|' || ++fields > P2_BODY_FIELDS_MAX)) return false;
+  }
+  return true;
+}
+
+/* For the view builder (hub_logic.c): set one item. */
+int hub_p2_items_set(p2_items_t *l, char op, const char *id, const char *body) {
+  if (!p2_id_ok(id) || !p2_body_ok(body)) return -1;
+  return p2_items_apply(l, op, false, id, body);
+}
+
+static uint64_t p2_fnv_str(uint64_t h, const char *s) {
+  for (const char *c = s; *c; c++) {
+    h ^= (unsigned char)*c;
+    h *= 0x100000001b3ULL;
+  }
+  return h;
+}
+
+/* FNV-1a 64 over "op|id|body\n" in list order. */
+static uint64_t p2_items_fnv(const p2_items_t *l) {
+  uint64_t h = 0xcbf29ce484222325ULL;
+  char hd[P2_ID_MAX + 8];
+  for (int i = 0; i < l->n; i++) {
+    snprintf(hd, sizeof(hd), "%c|%s|", l->v[i].op, l->v[i].id);
+    h = p2_fnv_str(h, hd);
+    h = p2_fnv_str(h, l->v[i].body);
+    h = p2_fnv_str(h, "\n");
+  }
+  return h;
+}
+
+static bool p2_hex16(const char *s) {
+  if (strlen(s) != 16) return false;
+  for (const char *c = s; *c; c++)
+    if (!((*c >= '0' && *c <= '9') || (*c >= 'a' && *c <= 'f'))) return false;
+  return true;
+}
+
+/* True when (e, s) is new in d's P2_SEEN_WINDOW-wide I window. */
+static bool p2_dseen_new(p2_dst_t *d, uint64_t e, uint64_t s) {
+  if (e != d->seen_epoch) {
+    if (e < d->seen_epoch) return false;
+    d->seen_epoch = e;
+    d->seen_hi = s;
+    d->seen_mask = 1;
+    return true;
+  }
+  if (s > d->seen_hi) {
+    uint64_t sh = s - d->seen_hi;
+    d->seen_mask = sh >= P2_SEEN_WINDOW ? 0 : d->seen_mask << sh;
+    d->seen_mask |= 1;
+    d->seen_hi = s;
+    return true;
+  }
+  uint64_t df = d->seen_hi - s;
+  if (df >= P2_SEEN_WINDOW || (d->seen_mask & (1ULL << df))) return false;
+  d->seen_mask |= 1ULL << df;
+  return true;
+}
+
+/* To every linked d-peer but the sender, the origin and its listed links. */
+static void p2_relay_d(hub_state_t *state, const char *frame, const hub_client_t *from,
+                       const p2_rec_t *r) {
+  hub_client_t *cl[MAX_PEERS];
+  const char *ids[MAX_PEERS];
+  int n = p2_linked(state, cl, ids, MAX_PEERS);
+  for (int i = 0; i < n; i++) {
+    if (!cl[i]->p2_d || cl[i] == from || strcmp(ids[i], r->origin) == 0 ||
+        p2_link_idx(r, ids[i]) >= 0)
+      continue;
+    p2_tx(state, cl[i], frame);
+    state->p2->c_drelays++;
+  }
+}
+
+static size_t p2_item_len(const p2_item_t *it) { return 3 + strlen(it->id) + 1 + strlen(it->body); }
+
+/* An origin's items as N parts, to `only`, or (NULL) to every linked d-peer. */
+static void p2_dsnap_send(hub_state_t *state, hub_client_t *only, const char *origin, uint64_t e,
+                          uint64_t is, const p2_items_t *l, int ttl) {
+  p2_state_t *p = state->p2;
+  const size_t area = P2_DFRAME_BUDGET - P2_DHDR_MAX;
+  int parts = 1;
+  size_t used = 0;
+  for (int i = 0; i < l->n; i++) {
+    size_t len = p2_item_len(&l->v[i]);
+    if (used && used + 1 + len > area) {
+      parts++;
+      used = len;
+    } else {
+      used += (used ? 1 : 0) + len;
+    }
+  }
+  if (parts > P2_DPARTS_MAX) {
+    p->c_dbad++;
+    return;
+  }
+  hub_client_t *cl[MAX_PEERS];
+  const char *ids[MAX_PEERS];
+  int n = only ? 0 : p2_linked(state, cl, ids, MAX_PEERS);
+  char *buf = malloc(P2_DFRAME_BUDGET + 1);
+  if (!buf) return;
+  int idx = 0;
+  for (int part = 0; part < parts; part++) {
+    int w = snprintf(buf, P2_DFRAME_BUDGET + 1, "N|%s|%" PRIu64 "|%" PRIu64 "|%d|%d|%d|", origin,
+                     e, is, ttl, part, parts);
+    if (w < 0 || w >= (int)P2_DHDR_MAX) break;
+    size_t o = (size_t)w, start = o;
+    bool any = false;
+    while (idx < l->n) {
+      const p2_item_t *it = &l->v[idx];
+      size_t len = p2_item_len(it);
+      if (any && (o - start) + 1 + len > area) break;
+      if (any) buf[o++] = '\n';
+      w = snprintf(buf + o, P2_DFRAME_BUDGET + 1 - o, "%c|%s|%s", it->op, it->id, it->body);
+      if (w < 0 || (size_t)w >= P2_DFRAME_BUDGET + 1 - o) {
+        free(buf);
+        return;
+      }
+      o += (size_t)w;
+      any = true;
+      idx++;
+    }
+    if (!any) buf[o++] = '-';
+    buf[o] = '\0';
+    if (only) {
+      p2_tx(state, only, buf);
+    } else {
+      for (int k = 0; k < n; k++)
+        if (cl[k]->p2_d) p2_tx(state, cl[k], buf);
+    }
+  }
+  free(buf);
+  p->c_dsnaps++;
+}
+
+static void p2_dflood_self(hub_state_t *state) {
+  p2_state_t *p = state->p2;
+  p2_dsnap_send(state, NULL, p->self.origin, p->self.epoch, p->iseq, &p->own, P2_TTL_HOPS);
+}
+
+static void p2_dpull(hub_state_t *state, p2_rec_t *r, hub_client_t *c) {
+  int64_t now = p2_now_ms();
+  if (now < r->d.pull_next_ms) return;
+  r->d.pull_next_ms = now + P2_PULL_RETRY_MS;
+  char buf[P2_ID_MAX + 8];
+  snprintf(buf, sizeof(buf), "Y|%s", r->origin);
+  p2_tx(state, c, buf);
+  state->p2->c_dpulls++;
+}
+
+static void p2_dbucket_refill(p2_state_t *p, int64_t now) {
+  if (now > p->dbucket_ms) {
+    p->dtokens_milli += (now - p->dbucket_ms) * P2_DBUCKET_RATE;
+    if (p->dtokens_milli > (int64_t)P2_DBUCKET_BURST * 1000)
+      p->dtokens_milli = (int64_t)P2_DBUCKET_BURST * 1000;
+  }
+  p->dbucket_ms = now;
+}
+
+/* One own item change: apply, iseq++, one I (ttl 16) to every linked d-peer,
+ * or the detail storm when the bucket is empty. */
+static void p2_d_emit(hub_state_t *state, char op, bool del, const char *id, const char *body) {
+  p2_state_t *p = state->p2;
+  int rc = p2_items_apply(&p->own, op, del, id, body);
+  if (rc < 0) {
+    p->c_dbad++;
+    return;
+  }
+  if (rc == 0) return;
+  p->iseq++;
+  int64_t now = p2_now_ms();
+  p2_dbucket_refill(p, now);
+  if (p->dstorm || p->dtokens_milli < 1000) {
+    p->dstorm = true;
+    return;
+  }
+  p->dtokens_milli -= 1000;
+  char *buf = malloc(P2_ITEM_FRAME_MAX);
+  if (!buf) return;
+  int w = snprintf(buf, P2_ITEM_FRAME_MAX, "I|%s|%" PRIu64 "|%" PRIu64 "|%d|%c%s|%s|%s",
+                   p->self.origin, p->self.epoch, p->iseq, P2_TTL_HOPS, op, del ? "-" : "", id,
+                   del ? "-" : body);
+  if (w > 0 && w < (int)P2_ITEM_FRAME_MAX) {
+    hub_client_t *cl[MAX_PEERS];
+    const char *ids[MAX_PEERS];
+    int n = p2_linked(state, cl, ids, MAX_PEERS);
+    for (int i = 0; i < n; i++)
+      if (cl[i]->p2_d) p2_tx(state, cl[i], buf);
+    p->c_items++;
+  }
+  free(buf);
+}
+
+/* Our own items, rebuilt from live state (hub_roster_p2_own) and published
+ * as the differences: bot removals first (b- takes i and j along), then the
+ * other removals, then every set in list order. */
+static void p2_detail_refresh_self(hub_state_t *state) {
+  p2_state_t *p = state->p2;
+  p2_items_t want = {0, 0, NULL};
+  if (!hub_roster_p2_own(state, &want)) {
+    hub_p2_items_clear(&want);
+    return;
+  }
+  bool found;
+  for (int pass = 0; pass < 2; pass++)
+    for (int i = 0; i < p->own.n;) {
+      const p2_item_t *it = &p->own.v[i];
+      p2_items_find(&want, it->op, it->id, &found);
+      if (found || (pass == 0) != (it->op == 'b')) {
+        i++;
+        continue;
+      }
+      char op = it->op, id[P2_ID_MAX + 1];
+      snprintf(id, sizeof(id), "%s", it->id);
+      int before = p->own.n;
+      p2_d_emit(state, op, true, id, "-");
+      if (p->own.n == before) i++; /* nothing removed (out of memory): move on */
+    }
+  for (int i = 0; i < want.n; i++)
+    p2_d_emit(state, want.v[i].op, false, want.v[i].id, want.v[i].body);
+  hub_p2_items_clear(&want);
+}
+
+/* A detail claim about ourselves (I, N, U/V entry). */
+static void p2_self_claim(hub_state_t *state, uint64_t e, uint64_t s);
+static void p2_dself_claim(hub_state_t *state, uint64_t e, uint64_t is) {
+  p2_state_t *p = state->p2;
+  if (e >= P2_EPOCH_MAX || is >= P2_SEQ_MAX / 2) return;
+  if (e > p->self.epoch) {
+    p2_self_claim(state, e, 0);
+    return;
+  }
+  if (e == p->self.epoch && is > p->iseq) {
+    p->iseq = is;
+    p->dstorm = true;
+    p->c_dheals++;
+  }
+}
+
+static bool p2_jump_lapsed(const p2_rec_t *r, uint64_t e, uint64_t s) {
+  return p2_now_ms() - r->heard_ms >= P2_JUMP_TRUST_MS && e < P2_EPOCH_MAX / 2 &&
+         s < P2_SEQ_MAX / 2;
+}
+
+/* As p2_jump_refused, but the epoch part is anchored on the S record (its own
+ * guard already judged a restart; the detail follows it) and the iseq part on
+ * the held detail. */
+static bool p2_djump_refused(hub_state_t *state, const hub_client_t *from, const p2_rec_t *r,
+                             uint64_t e, uint64_t is) {
+  if (strcmp(p2_peer_uuid(state, from), r->origin) == 0 || !r->reach || r->epoch == 0 ||
+      p2_jump_lapsed(r, e, is))
+    return false;
+  if (e > r->epoch + P2_EPOCH_JUMP ||
+      (r->d.d_epoch > 0 && e == r->d.d_epoch && is > r->d.d_iseq + P2_SEQ_JUMP)) {
+    state->p2->c_jumps++;
+    return true;
+  }
+  return false;
+}
+
+/* The origin's items changed: the direct peer's header is read at once (its
+ * version gates the sync), the view is rewritten on the next tick. */
+static void p2_detail_changed(hub_state_t *state, hub_client_t *from, p2_rec_t *r) {
+  r->d.overlay_due = true;
+  if (strcmp(p2_peer_uuid(state, from), r->origin) != 0) return;
+  bool found;
+  int i = p2_items_find(&r->d.items, 'h', r->origin, &found);
+  if (found) hub_roster_p2_peer_header(state, from, r->d.items.v[i].body);
+}
+
+/* I|origin|epoch|iseq|ttl|op|id|body... (in order, like D) */
+static void p2_rx_item(hub_state_t *state, hub_client_t *from, char **f, int n) {
+  p2_state_t *p = state->p2;
+  uint64_t e, is, ttl;
+  char op = 0;
+  bool del = false;
+  if (n < 8 || !p2_id_ok(f[1]) || !p2_num_ok(f[2], &e) || !p2_num_ok(f[3], &is) ||
+      !p2_num_ok(f[4], &ttl) || ttl < 1 || ttl > P2_TTL_HOPS || !p2_es_sane(e, is) || e == 0 ||
+      is == 0 || !p2_op_parse(f[5], &op, &del) || !p2_id_ok(f[6]) ||
+      (op == 'h' && strcmp(f[6], f[1]) != 0)) {
+    p->c_rx_bad++;
+    return;
+  }
+  char *body = malloc(P2_BODY_MAX + 1);
+  if (!body) return;
+  if (del) {
+    if (n != 8 || strcmp(f[7], "-") != 0) {
+      p->c_rx_bad++;
+      free(body);
+      return;
+    }
+    snprintf(body, P2_BODY_MAX + 1, "-");
+  } else if (!p2_body_join(f + 7, n - 7, body)) {
+    p->c_rx_bad++;
+    free(body);
+    return;
+  }
+  if (strcmp(f[1], p->self.origin) == 0) {
+    p2_dself_claim(state, e, is);
+    free(body);
+    return;
+  }
+  p2_rec_t *r = p2_rec_get(p, f[1]);
+  if (!r) {
+    free(body);
+    return;
+  }
+  p2_dst_t *d = &r->d;
+  if (!p2_dseen_new(d, e, is)) {
+    p->c_ddups++;
+    free(body);
+    return;
+  }
+  if (e < d->d_epoch) {
+    p->c_dstale++;
+    free(body);
+    return;
+  }
+  if (p2_djump_refused(state, from, r, e, is)) {
+    free(body);
+    return;
+  }
+  bool changed = false;
+  if (e == d->d_epoch && is == d->d_iseq + 1) {
+    int rc = p2_items_apply(&d->items, op, del, f[6], body);
+    if (rc < 0) {
+      p->c_dbad++;
+    } else {
+      d->d_iseq = is;
+      p->c_dapplied++;
+      changed = rc > 0;
+    }
+  } else if (e > d->d_epoch && is == 1) {
+    hub_p2_items_clear(&d->items);
+    d->d_epoch = e;
+    d->d_iseq = 0;
+    changed = true;
+    if (p2_items_apply(&d->items, op, del, f[6], body) < 0) {
+      p->c_dbad++;
+    } else {
+      d->d_iseq = 1;
+      p->c_dapplied++;
+    }
+  } else if (!(e == d->d_epoch && is <= d->d_iseq)) {
+    p2_dpull(state, r, from); /* a gap: fetch the origin's items */
+  }
+  if (changed) p2_detail_changed(state, from, r);
+  if (ttl > 1) {
+    char *buf = malloc(P2_ITEM_FRAME_MAX);
+    if (buf) {
+      int w = snprintf(buf, P2_ITEM_FRAME_MAX, "I|%s|%s|%s|%" PRIu64 "|%s|%s|%s", f[1], f[2], f[3],
+                       ttl - 1, f[5], f[6], body);
+      if (w > 0 && w < (int)P2_ITEM_FRAME_MAX) p2_relay_d(state, buf, from, r);
+      free(buf);
+    }
+  }
+  free(body);
+}
+
+/* N|origin|epoch|iseq|ttl|part|parts|items: validated whole before use. */
+static void p2_rx_dsnap(hub_state_t *state, hub_client_t *from, char **f) {
+  p2_state_t *p = state->p2;
+  uint64_t e, is, ttl, part, parts;
+  if (!p2_id_ok(f[1]) || !p2_num_ok(f[2], &e) || !p2_num_ok(f[3], &is) || !p2_num_ok(f[4], &ttl) ||
+      !p2_num_ok(f[5], &part) || !p2_num_ok(f[6], &parts) || ttl > P2_TTL_HOPS ||
+      !p2_es_sane(e, is) || e == 0 || parts < 1 || parts > P2_DPARTS_MAX || part >= parts ||
+      strlen(f[7]) > P2_DFRAME_BUDGET) {
+    p->c_rx_bad++;
+    return;
+  }
+  size_t tl = strlen(f[7]);
+  char *work = malloc(tl + 1);
+  p2_items_t tmp = {0, 0, NULL};
+  char *body = malloc(P2_BODY_MAX + 1);
+  char **it = malloc(sizeof(char *) * P2_MAX_ITEMS);
+  bool ok = work && body && it;
+  if (ok) memcpy(work, f[7], tl + 1);
+  if (ok && strcmp(work, "-") != 0) {
+    int ni = p2_split(work, '\n', it, P2_MAX_ITEMS);
+    ok = ni > 0;
+    for (int k = 0; ok && k < ni; k++) {
+      char *fl[2 + P2_BODY_FIELDS_MAX];
+      char op = 0;
+      bool del = false, found = false;
+      int nf = p2_split(it[k], '|', fl, 2 + P2_BODY_FIELDS_MAX);
+      ok = nf >= 3 && p2_op_parse(fl[0], &op, &del) && !del && p2_id_ok(fl[1]) &&
+           !(op == 'h' && strcmp(fl[1], f[1]) != 0) && p2_body_join(fl + 2, nf - 2, body);
+      if (ok) p2_items_find(&tmp, op, fl[1], &found);
+      ok = ok && !found && p2_items_apply(&tmp, op, false, fl[1], body) > 0;
+    }
+    if (!ok) p->c_rx_bad++;
+  }
+  free(it);
+  free(body);
+  free(work);
+  if (!ok) {
+    hub_p2_items_clear(&tmp);
+    return;
+  }
+  if (strcmp(f[1], p->self.origin) == 0) {
+    hub_p2_items_clear(&tmp);
+    p2_dself_claim(state, e, is);
+    return;
+  }
+  p2_rec_t *r = p2_rec_get(p, f[1]);
+  if (!r) {
+    hub_p2_items_clear(&tmp);
+    return;
+  }
+  p2_dst_t *d = &r->d;
+  bool drop = false;
+  if (!(e > d->d_epoch || (e == d->d_epoch && is > d->d_iseq))) {
+    p->c_dstale++;
+    drop = true;
+  } else if (p2_djump_refused(state, from, r, e, is)) {
+    drop = true;
+  } else if (d->sn_on && d->sn_epoch == e && d->sn_iseq == is) {
+    if (d->sn_parts != (int)parts) {
+      p->c_rx_bad++;
+      drop = true;
+    }
+  } else if (d->sn_on && (e < d->sn_epoch || (e == d->sn_epoch && is < d->sn_iseq))) {
+    p->c_dstale++;
+    drop = true;
+  } else {
+    hub_p2_items_clear(&d->sn);
+    d->sn_on = true;
+    d->sn_epoch = e;
+    d->sn_iseq = is;
+    d->sn_parts = (int)parts;
+    d->sn_mask = 0;
+  }
+  if (!drop && (d->sn_mask & (1ULL << part))) {
+    p->c_ddups++;
+    drop = true;
+  }
+  if (drop) {
+    hub_p2_items_clear(&tmp);
+    return;
+  }
+  bool clash = d->sn.n + tmp.n > P2_MAX_ITEMS;
+  for (int k = 0; k < tmp.n && !clash; k++) {
+    bool found;
+    p2_items_find(&d->sn, tmp.v[k].op, tmp.v[k].id, &found);
+    clash = found;
+  }
+  for (int k = 0; k < tmp.n && !clash; k++)
+    clash = p2_items_apply(&d->sn, tmp.v[k].op, false, tmp.v[k].id, tmp.v[k].body) < 0;
+  hub_p2_items_clear(&tmp);
+  if (clash) { /* items repeated across parts, or too many: the snapshot is bad */
+    hub_p2_items_clear(&d->sn);
+    d->sn_on = false;
+    p->c_dbad++;
+    return;
+  }
+  d->sn_mask |= 1ULL << part;
+  uint64_t out_ttl = ttl == 0 ? P2_TTL_HOPS - 1 : ttl - 1;
+  if (out_ttl > 0) {
+    char *buf = malloc(P2_MAX_FRAME + 1);
+    if (buf) {
+      int w = snprintf(buf, P2_MAX_FRAME + 1, "N|%s|%s|%s|%" PRIu64 "|%s|%s|%s", f[1], f[2], f[3],
+                       out_ttl, f[5], f[6], f[7]);
+      if (w > 0 && w <= P2_MAX_FRAME) p2_relay_d(state, buf, from, r);
+      free(buf);
+    }
+  }
+  uint64_t full = parts == 64 ? ~0ULL : (1ULL << parts) - 1;
+  if (d->sn_mask == full) {
+    hub_p2_items_clear(&d->items);
+    d->items = d->sn;
+    d->sn.n = d->sn.cap = 0;
+    d->sn.v = NULL;
+    d->sn_on = false;
+    d->d_epoch = e;
+    d->d_iseq = is;
+    d->seen_epoch = e; /* a forged far-ahead I cannot keep later ones out */
+    d->seen_hi = is;
+    d->seen_mask = 1;
+    p->c_dsnap_ok++;
+    p2_detail_changed(state, from, r);
+  }
+}
+
+/* The detail iseq the K digest pairs with a record: held only for its
+ * current epoch. */
+static uint64_t p2_rec_iseq(const p2_state_t *p, const p2_rec_t *r) {
+  if (r == &p->self) return p->iseq;
+  return r->d.d_epoch == r->epoch ? r->d.d_iseq : 0;
+}
+
+/* kind 'V': our detail digest, asking for theirs ('U') back. */
+static void p2_send_ddigest(hub_state_t *state, hub_client_t *c, char kind) {
+  p2_state_t *p = state->p2;
+  char *buf = malloc(P2_MAX_FRAME);
+  if (!buf) return;
+  int w = snprintf(buf, P2_MAX_FRAME, "%c|%s:%" PRIu64 ":%" PRIu64, kind, p->self.origin,
+                   p->self.epoch, p->iseq);
+  bool ok = w > 0 && w < P2_MAX_FRAME;
+  size_t o = ok ? (size_t)w : 0;
+  for (int i = 0; ok && i < p->nrecs; i++) {
+    const p2_dst_t *d = &p->recs[i].d;
+    if (d->d_epoch == 0) continue;
+    w = snprintf(buf + o, P2_MAX_FRAME - o, ",%s:%" PRIu64 ":%" PRIu64, p->recs[i].origin,
+                 d->d_epoch, d->d_iseq);
+    ok = w > 0 && (size_t)w < P2_MAX_FRAME - o;
+    if (ok) o += (size_t)w;
+  }
+  if (ok) {
+    p2_tx(state, c, buf);
+    p->c_ddigests++;
+  }
+  free(buf);
+}
+
+/* U / V: pull every origin the sender holds newer detail of.  All entries are
+ * checked before any is acted on. */
+static bool p2_rx_ddigest(hub_state_t *state, hub_client_t *from, char *list) {
+  p2_state_t *p = state->p2;
+  char *ent[MAX_MESH_HUBS + 1];
+  int n = p2_split(list, ',', ent, MAX_MESH_HUBS + 1);
+  if (n < 0) {
+    p->c_rx_bad++;
+    return false;
+  }
+  uint64_t es[MAX_MESH_HUBS + 1], is[MAX_MESH_HUBS + 1];
+  char *os[MAX_MESH_HUBS + 1];
+  for (int i = 0; i < n; i++) {
+    char *kv[3] = {NULL, NULL, NULL};
+    if (p2_split(ent[i], ':', kv, 3) != 3 || !p2_id_ok(kv[0]) || !p2_num_ok(kv[1], &es[i]) ||
+        !p2_num_ok(kv[2], &is[i]) || !p2_es_sane(es[i], is[i])) {
+      p->c_rx_bad++;
+      return false;
+    }
+    os[i] = kv[0];
+  }
+  for (int i = 0; i < n; i++) {
+    if (strcmp(os[i], p->self.origin) == 0) {
+      p2_dself_claim(state, es[i], is[i]);
+      continue;
+    }
+    p2_rec_t *r = p2_rec_get(p, os[i]);
+    if (!r) continue;
+    if ((es[i] > r->d.d_epoch || (es[i] == r->d.d_epoch && is[i] > r->d.d_iseq)) &&
+        !p2_djump_refused(state, from, r, es[i], is[i]))
+      p2_dpull(state, r, from);
+  }
+  return true;
+}
+
+/* Y|origin: that origin's items, to this peer alone (ttl 0). */
+static void p2_rx_dpull(hub_state_t *state, hub_client_t *from, const char *o) {
+  p2_state_t *p = state->p2;
+  if (!p2_id_ok(o)) {
+    p->c_rx_bad++;
+    return;
+  }
+  if (strcmp(o, p->self.origin) == 0) {
+    p2_dsnap_send(state, from, p->self.origin, p->self.epoch, p->iseq, &p->own, 0);
+    return;
+  }
+  const p2_rec_t *r = p2_rec_find(p, o);
+  if (r && r->d.d_epoch > 0 && r->d.d_iseq > 0)
+    p2_dsnap_send(state, from, o, r->d.d_epoch, r->d.d_iseq, &r->d.items, 0);
+}
+
+/* The direct peer's own S says caps d: from now on it gets detail, and both
+ * sides send their own items and a detail digest once per link. */
+static void p2_dhandshake(hub_state_t *state, hub_client_t *from, const char *origin,
+                          const char *caps) {
+  p2_state_t *p = state->p2;
+  if (from->p2_dsent || strcmp(origin, p2_peer_uuid(state, from)) != 0 || !p2_caps_has_d(caps))
+    return;
+  from->p2_d = true;
+  from->p2_dsent = true;
+  p2_dsnap_send(state, from, p->self.origin, p->self.epoch, p->iseq, &p->own, 0);
+  p2_send_ddigest(state, from, 'V');
+}
 
 /* ---------- own record: entities, deltas, storm cap ---------- */
 
@@ -507,6 +1256,8 @@ static void p2_self_claim(hub_state_t *state, uint64_t e, uint64_t s) {
   if (e > p->self.epoch) {
     p->self.epoch = e + 1;
     p->self.seq = 0;
+    p->iseq = 0; /* the detail restarts at the new epoch: flood it */
+    p->dstorm = true;
     p2_epoch_write(p->self.epoch);
     hub_log_warning("[PRESENCE] a peer holds our record at epoch %" PRIu64
                     ": boot counter moved to %" PRIu64 "\n", e, p->self.epoch);
@@ -524,11 +1275,14 @@ static void p2_self_claim(hub_state_t *state, uint64_t e, uint64_t s) {
  * seq by a few thousand at most between our hearing from it.  A relayed claim
  * far above that is a bug or a forgery that would freeze the origin at the
  * ceiling, so it is refused.  The origin on its own link, an unreachable
- * origin (it may have rebooted many times while cut off) and a first sighting
- * pass. */
+ * origin (it may have rebooted many times while cut off), a first sighting,
+ * and a record not heard for P2_JUMP_TRUST_MS pass (a stale record can look
+ * reachable through a neighbour's links and would otherwise refuse a real
+ * restart for good). */
 static bool p2_jump_refused(hub_state_t *state, const hub_client_t *from, const p2_rec_t *r,
                             uint64_t e, uint64_t s) {
-  if (strcmp(p2_peer_uuid(state, from), r->origin) == 0 || !r->reach || r->epoch == 0)
+  if (strcmp(p2_peer_uuid(state, from), r->origin) == 0 || !r->reach || r->epoch == 0 ||
+      p2_jump_lapsed(r, e, s))
     return false;
   if (e > r->epoch + P2_EPOCH_JUMP || (e == r->epoch && s > r->seq + P2_SEQ_JUMP)) {
     state->p2->c_jumps++;
@@ -596,6 +1350,7 @@ static void p2_rx_snap(hub_state_t *state, hub_client_t *from, char **f) {
       bots[nb++].since = (long long)since;
     }
   }
+  p2_dhandshake(state, from, f[1], strcmp(f[5], "-") ? f[5] : "");
   if (strcmp(f[1], p->self.origin) == 0) {
     free(bots);
     p2_self_claim(state, e, s);
@@ -617,6 +1372,8 @@ static void p2_rx_snap(hub_state_t *state, hub_client_t *from, char **f) {
   r->nbots = nb;
   r->stamp = ++p->stamp_ctr;
   r->rdirty = true;
+  r->heard_ms = p2_now_ms();
+  r->d.overlay_due = true;
   /* A pulled (ttl 0) record is news to our other peers too: pass it on, so a
    * repair spreads at once instead of one exchange per hop. */
   uint64_t out_ttl = ttl == 0 ? P2_TTL_HOPS - 1 : ttl - 1;
@@ -723,9 +1480,11 @@ static void p2_rx_delta(hub_state_t *state, hub_client_t *from, char **f) {
     r->seq = s;
     r->stamp = ++p->stamp_ctr;
     r->rdirty = true;
+    r->d.overlay_due = true;
   } else {
     p2_pull(state, r, from); /* a gap (or a full list): fetch the record */
   }
+  if (e == r->epoch) r->heard_ms = p2_now_ms();
   if (ttl > 1) {
     char buf[P2_ID_MAX * 2 + 96];
     snprintf(buf, sizeof(buf), "D|%s|%" PRIu64 "|%" PRIu64 "|%d|%s|%s|%" PRIu64, f[1], e, s,
@@ -752,7 +1511,7 @@ static void p2_rx_hash(hub_state_t *state, hub_client_t *from, char **f) {
   }
   int n = 0;
   char mine[17];
-  snprintf(mine, sizeof(mine), "%016" PRIx64, p2_hash(p, &n));
+  snprintf(mine, sizeof(mine), "%016" PRIx64, p2_hash(p, &n, false));
   if ((uint64_t)n == cnt && strcmp(mine, f[2]) == 0) return;
   p->c_digest_miss++;
   p2_send_digest(state, from, 'W');
@@ -793,6 +1552,41 @@ static bool p2_rx_digest(hub_state_t *state, hub_client_t *from, char *list) {
   return true;
 }
 
+static void p2_send_k(hub_state_t *state, hub_client_t *c) {
+  p2_state_t *p = state->p2;
+  int n = 0;
+  uint64_t h = p2_hash(p, &n, true);
+  char buf[64];
+  snprintf(buf, sizeof(buf), "K|%d|%016" PRIx64 "|%016" PRIx64, n, h, p2_items_fnv(&p->own));
+  p2_tx(state, c, buf);
+  p->c_keys++;
+}
+
+/* K|count|fnv64|ownfnv: versions differ -> both digests; versions agree ->
+ * our copy of the sender's own items is checked against its own hash. */
+static void p2_rx_k(hub_state_t *state, hub_client_t *from, char **f) {
+  p2_state_t *p = state->p2;
+  uint64_t cnt;
+  if (!p2_num_ok(f[1], &cnt) || cnt > MAX_MESH_HUBS + 1 || !p2_hex16(f[2]) || !p2_hex16(f[3])) {
+    p->c_rx_bad++;
+    return;
+  }
+  int n = 0;
+  char mine[17];
+  snprintf(mine, sizeof(mine), "%016" PRIx64, p2_hash(p, &n, true));
+  if ((uint64_t)n != cnt || strcmp(mine, f[2]) != 0) {
+    p->c_digest_miss++;
+    p2_send_digest(state, from, 'W');
+    p2_send_ddigest(state, from, 'V');
+    return;
+  }
+  p2_rec_t *r = p2_rec_find(p, p2_peer_uuid(state, from));
+  if (!r) return;
+  char theirs[17];
+  snprintf(theirs, sizeof(theirs), "%016" PRIx64, p2_items_fnv(&r->d.items));
+  if (strcmp(theirs, f[3]) != 0) p2_dpull(state, r, from);
+}
+
 void hub_p2_rx(hub_state_t *state, hub_client_t *from, const char *payload) {
   p2_state_t *p = state->p2;
   if (!p || !payload) return;
@@ -806,9 +1600,24 @@ void hub_p2_rx(hub_state_t *state, hub_client_t *from, const char *payload) {
   char *copy = malloc(len + 1);
   if (!copy) return;
   memcpy(copy, payload, len + 1);
-  char *f[9];
-  int n = p2_split(copy, '|', f, 9);
-  if (n == 8 && strcmp(f[0], "S") == 0) {
+  char *f[P2_SPLIT_MAX];
+  /* N keeps its items (which hold '|') whole in field 7 */
+  int n = (copy[0] == 'N' && copy[1] == '|') ? p2_splitn(copy, '|', f, 8)
+                                             : p2_split(copy, '|', f, P2_SPLIT_MAX);
+  bool d_ok = from->p2_d; /* detail only from a peer whose own S said caps d */
+  if (n >= 8 && strcmp(f[0], "I") == 0 && d_ok) {
+    p2_rx_item(state, from, f, n);
+  } else if (n == 8 && strcmp(f[0], "N") == 0 && d_ok) {
+    p2_rx_dsnap(state, from, f);
+  } else if (n == 4 && strcmp(f[0], "K") == 0 && d_ok) {
+    p2_rx_k(state, from, f);
+  } else if (n == 2 && strcmp(f[0], "V") == 0 && d_ok) {
+    if (p2_rx_ddigest(state, from, f[1])) p2_send_ddigest(state, from, 'U');
+  } else if (n == 2 && strcmp(f[0], "U") == 0 && d_ok) {
+    p2_rx_ddigest(state, from, f[1]);
+  } else if (n == 2 && strcmp(f[0], "Y") == 0 && d_ok) {
+    p2_rx_dpull(state, from, f[1]);
+  } else if (n == 8 && strcmp(f[0], "S") == 0) {
     from->p2_seen = true;
     p2_rx_snap(state, from, f);
   } else if (n == 8 && strcmp(f[0], "D") == 0) {
@@ -847,7 +1656,7 @@ void hub_p2_init(hub_state_t *state) {
   }
   p2_state_t *p = state->p2;
   snprintf(p->self.origin, sizeof(p->self.origin), "%s", state->hub_uuid);
-  p->self.caps[0] = '\0'; /* "-" on the wire: no capability is announced (2.5.5) */
+  snprintf(p->self.caps, sizeof(p->self.caps), "%s", P2_CAPS_SELF); /* G1 detail capable */
   p->self.epoch = p2_epoch_read() + 1;
   p2_epoch_write(p->self.epoch);
   int64_t now = p2_now_ms();
@@ -856,6 +1665,11 @@ void hub_p2_init(hub_state_t *state) {
   p->next_digest_ms = now + P2_DIGEST_MS;
   p->tokens_milli = (int64_t)P2_BUCKET_BURST * 1000;
   p->bucket_ms = now;
+  /* never on a digest or full-round tick */
+  p->next_dfull_ms = now + P2_DFULL_EVERY_MS + P2_DIGEST_MS / 3;
+  p->dtokens_milli = (int64_t)P2_DBUCKET_BURST * 1000;
+  p->dbucket_ms = now;
+  p->dstorm_last_ms = now - P2_STORM_GAP_MS;
 }
 
 /* A peer link just authenticated: our record (ttl 0, for it alone) and our
@@ -919,6 +1733,63 @@ static void p2_reach(hub_state_t *state, int64_t now) {
       r->reach = false;
     }
   }
+  /* Detail reach: over detail hubs only (a 2.5.4 hub in between carries
+   * none).  From our linked d-peers, then r -> q where both records say caps
+   * d and q's record lists r. */
+  bool dm[MAX_MESH_HUBS] = {0};
+  int dq[MAX_MESH_HUBS], dh = 0, dt = 0;
+  hub_client_t *cl[MAX_PEERS];
+  const char *ids[MAX_PEERS];
+  int nl = p2_linked(state, cl, ids, MAX_PEERS);
+  for (int i = 0; i < nl; i++) {
+    if (!cl[i]->p2_d) continue;
+    const p2_rec_t *r = p2_rec_find(p, ids[i]);
+    if (!r || !p2_caps_has_d(r->caps) || dm[r - p->recs]) continue;
+    dm[r - p->recs] = true;
+    dq[dt++] = (int)(r - p->recs);
+  }
+  while (dh < dt) {
+    const p2_rec_t *r = &p->recs[dq[dh++]];
+    for (int l = 0; l < r->nlinks; l++) {
+      if (strcmp(r->links[l], p->self.origin) == 0) continue;
+      const p2_rec_t *rq = p2_rec_find(p, r->links[l]);
+      if (!rq || !p2_caps_has_d(rq->caps) || p2_link_idx(rq, r->origin) < 0 || dm[rq - p->recs])
+        continue;
+      dm[rq - p->recs] = true;
+      dq[dt++] = (int)(rq - p->recs);
+    }
+  }
+  for (int i = 0; i < p->nrecs; i++) p->recs[i].d.dreach = dm[i] && mark[i];
+}
+
+static bool p2_rec_current(const p2_rec_t *r) {
+  return r->reach && r->d.dreach && r->epoch > 0 && r->d.d_epoch == r->epoch && r->d.d_iseq > 0;
+}
+
+/* The origin's detail is held, whole and current: the view is written from
+ * it, and the legacy round of that origin writes nothing (it is still
+ * relayed for 2.5.4 hubs). */
+bool hub_p2_detail_current(const hub_state_t *state, const char *origin) {
+  const p2_state_t *p = state->p2;
+  if (!p || !origin) return false;
+  const p2_rec_t *r = p2_rec_find_c(p, origin);
+  return r && p2_rec_current(r);
+}
+
+/* bot move (hub_logic.c bot_move_act): the target need not be a peer of the
+ * bot's hub, only reachable over the mesh now. */
+bool hub_p2_hub_reachable(const hub_state_t *state, const char *uuid) {
+  const p2_state_t *p = state->p2;
+  if (!p || !uuid || !uuid[0]) return false;
+  const p2_rec_t *r = p2_rec_find_c(p, uuid);
+  return r && r->epoch > 0 && r->reach;
+}
+
+const p2_items_t *hub_p2_detail_items(const hub_state_t *state, const char *origin) {
+  const p2_state_t *p = state->p2;
+  if (!p || !origin) return NULL;
+  const p2_rec_t *r = p2_rec_find_c(p, origin);
+  return r && p2_rec_current(r) ? &r->d.items : NULL;
 }
 
 /* Runs from every maintenance pass; the work below needs no finer clock than
@@ -930,6 +1801,22 @@ void hub_p2_tick(hub_state_t *state) {
   if (p->last_tick_ms && now - p->last_tick_ms < P2_TICK_MS) return;
   p->last_tick_ms = now;
   p2_refresh_self(state, NULL);
+  if (now >= p->next_drefresh_ms) {
+    p->next_drefresh_ms = now + P2_DREFRESH_MS;
+    p2_detail_refresh_self(state);
+  }
+  if (p->dstorm && now - p->dstorm_last_ms >= P2_STORM_GAP_MS) {
+    p->dstorm = false;
+    p->dstorm_last_ms = now;
+    p->iseq++;
+    p2_dflood_self(state);
+    p->c_dstorms++;
+  }
+  if (now >= p->next_dfull_ms) {
+    p->next_dfull_ms = now + P2_DFULL_EVERY_MS;
+    p->iseq++;
+    p2_dflood_self(state);
+  }
   if (now >= p->next_full_ms) {
     p->next_full_ms = now + P2_FULL_EVERY_MS;
     p->self.seq++;
@@ -944,7 +1831,12 @@ void hub_p2_tick(hub_state_t *state) {
     hub_client_t *cl[MAX_PEERS];
     const char *ids[MAX_PEERS];
     int n = p2_linked(state, cl, ids, MAX_PEERS);
-    for (int i = 0; i < n; i++) p2_send_hash(state, cl[i]);
+    for (int i = 0; i < n; i++) {
+      if (cl[i]->p2_d)
+        p2_send_k(state, cl[i]); /* K replaces H on a detail link */
+      else
+        p2_send_hash(state, cl[i]);
+    }
   }
   p2_reach(state, now);
   bool ready = p2_ready(state);
@@ -972,6 +1864,19 @@ void hub_p2_tick(hub_state_t *state) {
       }
       r->purged = true;
     }
+  }
+  /* The view from detail: on a change, on turning current, and every
+   * P2_DOVERLAY_MS (the TTL refresh the legacy round used to give). */
+  for (int i = 0; i < p->nrecs; i++) {
+    p2_rec_t *r = &p->recs[i];
+    bool cur = p2_rec_current(r);
+    if (cur && (r->d.overlay_due || !r->d.was_current || now - r->d.overlay_ms >= P2_DOVERLAY_MS)) {
+      r->d.overlay_due = false;
+      r->d.overlay_ms = now;
+      hub_roster_p2_detail(state, r);
+      p->c_dviews++;
+    }
+    r->d.was_current = cur;
   }
 }
 

@@ -1822,7 +1822,18 @@ static void render_peer_show(const fmt_ctx_t *ctx, const creply_t *rep, flines_t
   }
   fmt_card_line(ctx, out, L, "version", s.p, RL_NORMAL);
   sb_reset(&s);
+  /* the 88-character key on one unbroken line, as the self card (D10) */
+  if (rvs(r, "key")) fmt_card_line(ctx, out, L, "public key", rv(r, "key"), RL_NORMAL);
   fmt_card_line(ctx, out, L, "key", rvs(r, "fp") ? rv(r, "fp") : "(no key)", RL_NORMAL);
+  if (rvs(r, "net_id")) {
+    bool sealed = rvs(r, "net_state") && strcmp(rv(r, "net_state"), "sealed") == 0;
+    snprintf(v, sizeof(v), "%s %s %s", rv(r, "net_id"), GL(G_DOT),
+             sealed ? "sealed" : "provisional");
+    fmt_card_line(ctx, out, L, "network id", v, RL_NORMAL);
+  } else {
+    fmt_card_line(ctx, out, L, "network id", "not reported (it reports one on its link)",
+                  RL_DIM);
+  }
   long long since = rvi(r, "since", 0);
   if (rvb(r, "up")) {
     fmt_when(since, ctx->now, a, sizeof(a));
@@ -1863,7 +1874,8 @@ static void render_peer_show(const fmt_ctx_t *ctx, const creply_t *rep, flines_t
   sb_free(&s);
   static const char *const known[] = {"n", "uuid", "name", "ip", "port", "remote_ip", "up",
                                       "since", "base", "ver", "started", "bots", "fp",
-                                      "bots_list", "gossip", NULL};
+                                      "bots_list", "gossip", "key", "net_id", "net_state",
+                                      NULL};
   unknown_keys(ctx, out, r, known, L);
 }
 
@@ -1915,6 +1927,15 @@ static void render_hub_show(const fmt_ctx_t *ctx, const crec_t *h, flines_t *out
   fmt_card_line(ctx, out, L, "key", rvs(h, "fp") ? rv(h, "fp") : GL(G_DASH), RL_NORMAL);
   snprintf(v, sizeof(v), "ssh-ed25519 %s", rvs(h, "ssh_fp") ? rv(h, "ssh_fp") : "?");
   fmt_card_line(ctx, out, L, "ssh host key", v, RL_NORMAL);
+  if (rvs(h, "net_id")) { /* 2.5.5: sealed never changes; provisional waits on every hub */
+    bool sealed = rvs(h, "net_state") && strcmp(rv(h, "net_state"), "sealed") == 0;
+    snprintf(v, sizeof(v), "%s %s %s", rv(h, "net_id"), GL(G_DOT),
+             sealed ? "sealed" : "provisional (seals once every linked hub agrees)");
+    fmt_card_line(ctx, out, L, "network id", v, RL_NORMAL);
+  } else {
+    fmt_card_line(ctx, out, L, "network id", "none yet (set when the first bot or hub links)",
+                  RL_DIM);
+  }
   /* direct links (with the total only when some are down), then the mesh */
   const long long pu = rvi(h, "peers_up", 0), pt = rvi(h, "peers", 0);
   int vn = pu == pt ? snprintf(v, sizeof(v), "%lld linked", pu)
@@ -1926,6 +1947,11 @@ static void render_hub_show(const fmt_ctx_t *ctx, const crec_t *h, flines_t *out
   snprintf(v, sizeof(v), "%lld here %s %lld / %lld on the network", rvi(h, "bots_here", 0),
            GL(G_DOT), rvi(h, "bots_online", 0), rvi(h, "bots", 0));
   fmt_card_line(ctx, out, L, "bots", v, RL_NORMAL);
+  if (rvi(h, "bots_held", 0) > 0) {
+    snprintf(v, sizeof(v), "%lld here dial a hub this network does not know: config held",
+             rvi(h, "bots_held", 0));
+    fmt_card_line(ctx, out, L, "held", v, RL_NORMAL);
+  }
   long long ap = rvi(h, "autopurge", 0);
   if (ap > 0) snprintf(v, sizeof(v), "tombstones older than %lld days, daily", ap);
   else snprintf(v, sizeof(v), "off (hub purge clears tombstones by hand)");
@@ -1939,7 +1965,7 @@ static void render_hub_show(const fmt_ctx_t *ctx, const crec_t *h, flines_t *out
   fmt_card_line(ctx, out, L, "give to", v, RL_DIM);
   static const char *const known[] = {"name", "uuid", "ver", "base", "started", "bind_ip", "bind_ip6", "pending_bind_ip6", "port",
                                       "pending_bind_ip", "pending_port", "public", "public_at", "key", "fp", "ssh_fp",
-                                      "peers_up", "peers", "hubs_up", "hubs", "bots_here",
+                                      "net_id", "net_state", "bots_held", "peers_up", "peers", "hubs_up", "hubs", "bots_here",
                                       "bots_online", "bots", "autopurge", "log_file", "log_console", "log_size", NULL};
   unknown_keys(ctx, out, h, known, L);
 }
@@ -2194,7 +2220,7 @@ static const char *const OPNAME[256] = {
  [0x37] = "CMD_ADMIN_SET_BIND_IP", [0x38] = "CMD_ADMIN_LIST_ALLOWLIST",
  [0x39] = "CMD_ADMIN_ADD_ALLOWLIST", [0x3A] = "CMD_ADMIN_DEL_ALLOWLIST",
  [0x3B] = "CMD_ADMIN_LIST_DENYLIST", [0x3C] = "CMD_ADMIN_ADD_DENYLIST",
- [0x3D] = "CMD_ADMIN_DEL_DENYLIST", [0x9F] = "CMD_ADMIN_ACL_UNBLOCK", [0x3E] = "CMD_ADMIN_SET_HUB_NAME",
+ [0x3D] = "CMD_ADMIN_DEL_DENYLIST", [0x9F] = "CMD_ADMIN_ACL_UNBLOCK", [0xA3] = "CMD_ADMIN_NETWORK", [0x3E] = "CMD_ADMIN_SET_HUB_NAME",
  [0x3F] = "CMD_ADMIN_SET_BIND_PORT", [0x40] = "CMD_BOT_KEY_UPDATE",
  [0x41] = "CMD_ADMIN_SET_PURGE_DAYS", [0x42] = "CMD_PEER_REKEY_BOT",
  [0x43] = "CMD_ADMIN_SET_LOG_LEVEL", [0x44] = "CMD_ADMIN_SET_LOG_SIZE", [0x45] = "CMD_BOT_DELTA",
@@ -2224,6 +2250,8 @@ static const char *const OPNAME[256] = {
  [0x8F] = "CMD_BOT_TREE_DELTA", [0x90] = "CMD_BOT_TREE_PULL", [0x91] = "CMD_CONFIG_DELTA",
  [0x92] = "CMD_CFG_RESYNC", [0x93] = "CMD_ADMIN_BOT_RESYNC", [0x94] = "CMD_SYNC_DIGEST",
  [0x96] = "CMD_BOT_IRC_LINK", [0x97] = "CMD_ADMIN_POOL", [0x98] = "CMD_BOT_MOVE", [0x99] = "CMD_CHAN_ELECT_END", [0x9A] = "CMD_BOT_CHAN_STATE", [0x9B] = "CMD_BOT_HUB_MOVE", [0x9C] = "CMD_ADMIN_BOT_MOVE", [0x9D] = "CMD_BOT_MOVE_REQ", [0x9E] = "CMD_BOT_MOVE_ANS", [0x95] = "CMD_CHAN_WHO",
+    [0xA0] = "CMD_PEER_NETID", [0xA1] = "CMD_NET_ID", [0xA2] = "CMD_NET_HELD",
+    [0xA4] = "CMD_BOT_IRC_SRC",
 };
 
 /* The NAME cell for a stats "code" (0x%02X).  Every opcode a supported
@@ -2432,24 +2460,25 @@ static void render_stats(const fmt_ctx_t *ctx, const creply_t *rep, flines_t *ou
            GL(G_DOT), up);
   fmt_title(ctx, out, "Hub statistics", right);
   const crec_t *cfg = NULL, *sy = NULL, *ld = NULL, *p2 = NULL, *tr = NULL, *pl = NULL;
-  const crec_t *el = NULL;
+  const crec_t *el = NULL, *p2d = NULL;
   for (int i = 0; i < rep->n; i++) {
     if (!strcmp(rep->r[i].type, "elect")) el = &rep->r[i];
     if (!strcmp(rep->r[i].type, "cfg")) cfg = &rep->r[i];
     if (!strcmp(rep->r[i].type, "tree")) tr = &rep->r[i];
     if (!strcmp(rep->r[i].type, "sync")) sy = &rep->r[i];
     if (!strcmp(rep->r[i].type, "p2")) p2 = &rep->r[i];
+    if (!strcmp(rep->r[i].type, "p2d")) p2d = &rep->r[i];
     if (!strcmp(rep->r[i].type, "load")) ld = &rep->r[i];
     if (!strcmp(rep->r[i].type, "pool")) pl = &rep->r[i];
   }
   if (ctx->width >= STATS_GRID_MIN) {
-    ssec_t secs[7];
+    ssec_t secs[8];
     int ns = 0;
     memset(secs, 0, sizeof(secs));
     if (cfg) {
       ssec_t *s = &secs[ns++];
       snprintf(s->title, sizeof(s->title), "Config pushes to bots");
-      ssec_count(s, "full", rv(cfg, "full") ? rvu(cfg, "full") : rvu(cfg, "sent"));
+      ssec_count(s, "full", rvu(cfg, "full"));
       ssec_count(s, "delta", rvu(cfg, "delta"));
       ssec_count(s, "skipped", rvu(cfg, "same"));
       ssec_count(s, "lost", rvu(cfg, "lost"));
@@ -2496,6 +2525,22 @@ static void render_stats(const fmt_ctx_t *ctx, const creply_t *rep, flines_t *ou
       ssec_count(s, "bad", rvu(p2, "bad"));
       ssec_count(s, "drops", rvu(p2, "drops"));
     }
+    if (p2d) {
+      ssec_t *s = &secs[ns++];
+      snprintf(s->title, sizeof(s->title), "Presence v2 detail");
+      ssec_count(s, "items", rvu(p2d, "items"));
+      ssec_count(s, "applied", rvu(p2d, "applied"));
+      ssec_count(s, "relays", rvu(p2d, "relays"));
+      ssec_count(s, "snapshots", rvu(p2d, "snaps"));
+      ssec_count(s, "complete", rvu(p2d, "complete"));
+      ssec_count(s, "pulls", rvu(p2d, "pulls"));
+      ssec_count(s, "digests", rvu(p2d, "digests"));
+      ssec_count(s, "keys", rvu(p2d, "keys"));
+      ssec_count(s, "heals", rvu(p2d, "heals"));
+      ssec_count(s, "stale", rvu(p2d, "stale"));
+      ssec_count(s, "bad", rvu(p2d, "bad"));
+      ssec_count(s, "storms", rvu(p2d, "storms"));
+    }
     if (pl) {
       ssec_t *s = &secs[ns++];
       snprintf(s->title, sizeof(s->title), "Server pool");
@@ -2531,9 +2576,8 @@ static void render_stats(const fmt_ctx_t *ctx, const creply_t *rep, flines_t *ou
   } else {
   sb_t b = {0};
   if (cfg) {
-    /* A 2.5.3 hub answers sent= (all full) and no delta or pull. */
     line(out, RL_HEAD, " Config pushes to bots");
-    count_kv(&b, "  full", rv(cfg, "full") ? rvu(cfg, "full") : rvu(cfg, "sent"), 0);
+    count_kv(&b, "  full", rvu(cfg, "full"), 0);
     count_kv(&b, "delta", rvu(cfg, "delta"), 24);
     count_kv(&b, "skipped (unchanged)", rvu(cfg, "same"), 40);
     count_kv(&b, "lost", rvu(cfg, "lost"), 72);
@@ -2587,6 +2631,24 @@ static void render_stats(const fmt_ctx_t *ctx, const creply_t *rep, flines_t *ou
     count_kv(&b, "jumps", rvu(p2, "jumps"), 40);
     count_kv(&b, "bad", rvu(p2, "bad"), 60);
     count_kv(&b, "drops", rvu(p2, "drops"), 80);
+    sb_emit(&b, out, RL_NORMAL);
+  }
+  if (p2d) {
+    line(out, RL_HEAD, " Presence v2 detail");
+    count_kv(&b, "  items", rvu(p2d, "items"), 0);
+    count_kv(&b, "applied", rvu(p2d, "applied"), 24);
+    count_kv(&b, "relays", rvu(p2d, "relays"), 40);
+    count_kv(&b, "snapshots", rvu(p2d, "snaps"), 60);
+    count_kv(&b, "complete", rvu(p2d, "complete"), 80);
+    sb_emit(&b, out, RL_NORMAL);
+    count_kv(&b, "  pulls", rvu(p2d, "pulls"), 0);
+    count_kv(&b, "digests", rvu(p2d, "digests"), 24);
+    count_kv(&b, "keys", rvu(p2d, "keys"), 40);
+    count_kv(&b, "heals", rvu(p2d, "heals"), 60);
+    count_kv(&b, "stale", rvu(p2d, "stale"), 80);
+    sb_emit(&b, out, RL_NORMAL);
+    count_kv(&b, "  bad", rvu(p2d, "bad"), 0);
+    count_kv(&b, "storms", rvu(p2d, "storms"), 24);
     sb_emit(&b, out, RL_NORMAL);
   }
   if (pl) {
@@ -3871,9 +3933,13 @@ static void pool_state_text(const crec_t *c, char *out, size_t cap) {
 static void render_pool_list(const fmt_ctx_t *ctx, const creply_t *rep, flines_t *out) {
   const crec_t *r = &rep->res;
   long long count = rvi(r, "count", 0), usable = rvi(r, "usable", 0), idle = rvi(r, "idle", 0);
-  char right[160];
-  snprintf(right, sizeof(right), "%lld server%s %s %lld usable %s network %s", count,
-           count == 1 ? "" : "s", GL(G_DOT), usable, GL(G_DOT),
+  char right[200];
+  long long mph = rvi(r, "maxperhost", 0);
+  char mphs[32];
+  if (mph) snprintf(mphs, sizeof(mphs), "%lld", mph);
+  else snprintf(mphs, sizeof(mphs), "off");
+  snprintf(right, sizeof(right), "%lld server%s %s %lld usable %s maxperhost %s %s network %s",
+           count, count == 1 ? "" : "s", GL(G_DOT), usable, GL(G_DOT), mphs, GL(G_DOT),
            rvs(r, "name") ? rv(r, "name") : "(name not learned yet)");
   fmt_title(ctx, out, "Servers", right);
   const crec_t **rows = calloc((size_t)rep->n + 1, sizeof(*rows));
@@ -3887,11 +3953,11 @@ static void render_pool_list(const fmt_ctx_t *ctx, const creply_t *rep, flines_t
     return;
   }
   qsort(rows, (size_t)nr, sizeof(*rows), pool_row_cmp);
-  static const col_t cols[] = {{"HOST", 'L', 1},   {"PORT", 'R', 1},   {"STATE", 'L', 1},
-                               {"BOTS", 'R', 1},   {"FIRST", 'R', 1},  {"WEIGHT", 'R', 2},
-                               {"MAX", 'R', 2},    {"ADDED", 'L', 2}};
+  static const col_t cols[] = {{"HOST", 'L', 1},     {"PORT", 'R', 1},  {"NETWORK", 'L', 1},
+                               {"STATE", 'L', 1},    {"BOTS", 'R', 1},  {"ASSIGNED", 'R', 1},
+                               {"WEIGHT", 'R', 2},   {"MAX", 'R', 2},   {"ADDED", 'L', 2}};
   tbl_t t;
-  tbl_init(&t, cols, 8, -1, 1, 1);
+  tbl_init(&t, cols, 9, -1, 1, 1);
   for (int i = 0; i < nr; i++) {
     const crec_t *c = rows[i];
     char port[16], st[96], bots[32], first[16], wt[16], mx[16], when[64];
@@ -3905,15 +3971,39 @@ static void render_pool_list(const fmt_ctx_t *ctx, const creply_t *rep, flines_t
     if (rvi(c, "max", 0)) snprintf(mx, sizeof(mx), "%lld", rvi(c, "max", 0));
     else snprintf(mx, sizeof(mx), "%s", GL(G_DASH));
     when_ago(ctx, rvi(c, "ts", 0), when, sizeof(when));
-    const char *cells[8] = {rv(c, "host"), port, st, bots, first, wt, mx, when};
+    const char *netn = rvs(c, "network") ? rv(c, "network") : GL(G_DASH);
+    const char *cells[9] = {rv(c, "host"), port, netn, st, bots, first, wt, mx, when};
     bool bad = rv(c, "state") && strcmp(rv(c, "state"), "ok") != 0;
-    tbl_row(ctx, &t, bad ? RL_WARN : RL_NORMAL, NULL, cells);
+    bool over = rvi(c, "max", 0) > 0 && rvi(c, "assigned", 0) > rvi(c, "max", 0);
+    tbl_row(ctx, &t, bad || over ? RL_WARN : RL_NORMAL, NULL, cells);
   }
   tbl_render(ctx, out, &t);
   tbl_free(&t);
   free(rows);
   if (usable == 0)
     warn(ctx, out, "no usable server: bots that disconnect cannot reconnect");
+  /* the caps (plan §12) */
+  if (rvi(r, "over", 0) > 0) {
+    char w[160];
+    snprintf(w, sizeof(w), "over capacity: %lld bots, room for %lld (%lld past a server's max)",
+             rvi(r, "orderbots", 0), rvi(r, "room", 0), rvi(r, "over", 0));
+    warn(ctx, out, w);
+  }
+  for (int i = 0; i < rep->n; i++) {
+    const crec_t *h = &rep->r[i];
+    if (strcmp(h->type, "host")) continue;
+    char w[400];
+    long long hb = rvi(h, "bots", 0), hs = rvi(h, "servers", 0), hu = rvi(h, "unplaced", 0);
+    if (hu)
+      snprintf(w, sizeof(w), "host %s: %lld of %lld bots unplaced (maxperhost %lld on every "
+               "server)", rv(h, "origin") ? rv(h, "origin") : "?", hu, hb, mph);
+    else
+      snprintf(w, sizeof(w), "host %s: %lld bots, %lld server%s", rv(h, "origin") ? rv(h, "origin") : "?",
+               hb, hs, hs == 1 ? "" : "s");
+    warn(ctx, out, w);
+  }
+  if (rvi(r, "unplaced", 0) > 0)
+    hint(out, "server add <host[:port]>   or   server network set maxperhost=<n>");
   if (idle > 0) {
     char w[96];
     snprintf(w, sizeof(w), "%lld bot%s waiting for a usable server", idle, idle == 1 ? "" : "s");
@@ -3923,8 +4013,8 @@ static void render_pool_list(const fmt_ctx_t *ctx, const creply_t *rep, flines_t
 
 static void render_pool_net(const fmt_ctx_t *ctx, const creply_t *rep, flines_t *out) {
   const crec_t *r = &rep->res;
-  fmt_title(ctx, out, "Network", rv(r, "net") ? rv(r, "net") : "main");
-  const int L = 9;
+  fmt_title(ctx, out, "IRC network", rv(r, "net") ? rv(r, "net") : "main");
+  const int L = 10;
   long long ircup = rvi(r, "ircup", 0), onpool = rvi(r, "onpool", 0);
   char nm[128];
   if (rvs(r, "name"))
@@ -3944,11 +4034,93 @@ static void render_pool_net(const fmt_ctx_t *ctx, const creply_t *rep, flines_t 
   else
     snprintf(v, sizeof(v), "off");
   fmt_card_line(ctx, out, L, "pace", v, RL_NORMAL);
+  {
+    long long mph = rvi(r, "maxperhost", 0);
+    if (mph)
+      snprintf(v, sizeof(v), "%lld bot%s of one host per server%s", mph, mph == 1 ? "" : "s",
+               rvb(r, "mph_set") ? "" : " (not set yet: what places every bot)");
+    else
+      snprintf(v, sizeof(v), "off");
+    fmt_card_line(ctx, out, L, "maxperhost", v, RL_NORMAL);
+  }
   long long usable = rvi(r, "usable", 0), idle = rvi(r, "idle", 0);
   snprintf(v, sizeof(v), "%lld usable", usable);
   fmt_card_line(ctx, out, L, "servers", v, usable ? RL_NORMAL : RL_WARN);
   snprintf(v, sizeof(v), "%lld waiting for a server", idle);
   fmt_card_line(ctx, out, L, "idle", v, idle ? RL_WARN : RL_NORMAL);
+}
+
+/* network show (2.5.5): this hub's network id, the known-hub set, held bots. */
+static void render_network_show(const fmt_ctx_t *ctx, const creply_t *rep, flines_t *out) {
+  const crec_t *r = &rep->res;
+  const char *st = rv(r, "state") ? rv(r, "state") : "none";
+  fmt_title(ctx, out, "Network", st);
+  const int L = 10;
+  char v[256], when[64];
+  if (rvs(r, "id")) {
+    fmt_card_line(ctx, out, L, "network id", rv(r, "id"), RL_NORMAL);
+    when_ago(ctx, rvi(r, "id_ts", 0), when, sizeof(when));
+    if (!strcmp(st, "sealed"))
+      snprintf(v, sizeof(v), "sealed: it never changes (since %s)", when);
+    else
+      snprintf(v, sizeof(v), "provisional: it seals once every hub this one links to agrees");
+    fmt_card_line(ctx, out, L, "state", v, RL_NORMAL);
+  } else if (rvs(r, "join")) {
+    when_ago(ctx, rvi(r, "join_ts", 0), when, sizeof(when));
+    snprintf(v, sizeof(v), "%s: taken on the first link to one of its hubs (since %s)",
+             rv(r, "join"), when);
+    fmt_card_line(ctx, out, L, "joining", v, RL_WARN);
+  } else {
+    fmt_card_line(ctx, out, L, "network id", "none yet (set when the first bot or hub links)",
+                  RL_DIM);
+  }
+  long long peers = rvi(r, "peers", 0), bots = rvi(r, "bots", 0), held = rvi(r, "held", 0);
+  /* peers = the other hubs this one is configured with, bots = every bot in the
+   * network's store: the hub count includes this hub */
+  const long long hubs = peers + 1;
+  snprintf(v, sizeof(v), "%lld hub%s, %lld bot%s", hubs, hubs == 1 ? "" : "s", bots,
+           bots == 1 ? "" : "s");
+  fmt_card_line(ctx, out, L, "links", v, RL_NORMAL);
+  if (!peers && !bots && !rvi(r, "revoked", 0))
+    fmt_card_line(ctx, out, L, "", "empty: network join <netid> ... can move it", RL_DIM);
+  snprintf(v, sizeof(v), "%lld bot%s held", held, held == 1 ? "" : "s");
+  fmt_card_line(ctx, out, L, "held", v, held ? RL_WARN : RL_NORMAL);
+  int nk = 0;
+  for (int i = 0; i < rep->n; i++) nk += !strcmp(rep->r[i].type, "hub");
+  if (nk) {
+    static const col_t cols[] = {{"HUB", 'L', 1}, {"KEY", 'L', 1}, {"UUID", 'L', 2},
+                                 {"ANNOUNCED", 'L', 2}};
+    tbl_t t;
+    tbl_init(&t, cols, 4, -1, 1, 1);
+    for (int i = 0; i < rep->n; i++) {
+      const crec_t *c = &rep->r[i];
+      if (strcmp(c->type, "hub")) continue;
+      char nm[96];
+      snprintf(nm, sizeof(nm), "%s%s", rvs(c, "name") ? rv(c, "name") : "?",
+               rvb(c, "self") ? " (this hub)" : "");
+      when_ago(ctx, rvi(c, "ts", 0), when, sizeof(when));
+      const char *cells[4] = {nm, rv(c, "fp"), rvs(c, "uuid") ? rv(c, "uuid") : GL(G_DASH), when};
+      tbl_row(ctx, &t, RL_NORMAL, NULL, cells);
+    }
+    tbl_render(ctx, out, &t);
+    tbl_free(&t);
+  }
+  for (int i = 0; i < rep->n; i++) {
+    const crec_t *c = &rep->r[i];
+    if (strcmp(c->type, "held")) continue;
+    snprintf(v, sizeof(v), "%s: %s", rv(c, "who") ? rv(c, "who") : "?",
+             rv(c, "why") ? rv(c, "why") : "?");
+    warn(ctx, out, v);
+  }
+}
+
+static void render_network_join(const fmt_ctx_t *ctx, const creply_t *rep, flines_t *out) {
+  const crec_t *r = &rep->res;
+  char subj[160];
+  snprintf(subj, sizeof(subj), "%.8s through %s", rv(r, "id") ? rv(r, "id") : "?",
+           rv(r, "via") ? rv(r, "via") : "?");
+  fmt_ok(ctx, "Joining network", subj, out);
+  effect(ctx, out, "synced config dropped; the network's arrives on the first link");
 }
 
 /* server order: one row per bot, its first server and where it is now. */
@@ -3981,7 +4153,9 @@ static void render_pool_order(const fmt_ctx_t *ctx, const creply_t *rep, flines_
     const crec_t *c = &rep->r[i];
     if (strcmp(c->type, "order")) continue;
     char first[300], slot[32], on[300];
-    if (rvs(c, "first"))
+    if (rvb(c, "unplaced"))
+      snprintf(first, sizeof(first), "unplaced");
+    else if (rvs(c, "first"))
       snprintf(first, sizeof(first), "%s:%lld", rv(c, "first"), rvi(c, "first_port", 0));
     else
       snprintf(first, sizeof(first), "%s", GL(G_DASH));
@@ -3996,7 +4170,7 @@ static void render_pool_order(const fmt_ctx_t *ctx, const creply_t *rep, flines_
       snprintf(on, sizeof(on), "%s", link[0] ? link : "not linked here");
     const char *cells[5] = {rvs(c, "nick") ? rv(c, "nick") : GL(G_DASH), first, slot, on,
                             rv(c, "uuid")};
-    tbl_row(ctx, &t, rvb(c, "off") ? RL_WARN : RL_NORMAL, NULL, cells);
+    tbl_row(ctx, &t, rvb(c, "off") || rvb(c, "unplaced") ? RL_WARN : RL_NORMAL, NULL, cells);
   }
   tbl_render(ctx, out, &t);
   tbl_free(&t);
@@ -4007,8 +4181,13 @@ static void render_pool_rebalance(const fmt_ctx_t *ctx, const creply_t *rep, fli
   const char *st = rv(r, "state") ? rv(r, "state") : "";
   long long off = rvi(r, "off", 0), bots = rvi(r, "bots", 0);
   char line[200];
-  snprintf(line, sizeof(line), "%lld of %lld bot%s off their first server", off, bots,
-           bots == 1 ? "" : "s");
+  long long leave = rvi(r, "leave", 0);
+  if (leave)
+    snprintf(line, sizeof(line), "%lld of %lld bot%s off their first server (%lld unplaced: "
+             "they leave IRC)", off, bots, bots == 1 ? "" : "s", leave);
+  else
+    snprintf(line, sizeof(line), "%lld of %lld bot%s off their first server", off, bots,
+             bots == 1 ? "" : "s");
   if (!strcmp(st, "started")) {
     fmt_ok(ctx, "Rebalance started", line, out);
     effect(ctx, out, "moving them in waves: at most 5 bots and a quarter of those up at once, "
@@ -4038,7 +4217,7 @@ static void render_pool_change(const fmt_ctx_t *ctx, const creply_t *rep, flines
   const crec_t *r = &rep->res;
   const char *code = rep->code;
   if (!strcmp(code, "pool.netset")) {
-    fmt_ok(ctx, "Network set", rvs(r, "name") ? rv(r, "name") : "(name not learned)", out);
+    fmt_ok(ctx, "IRC network set", rvs(r, "name") ? rv(r, "name") : "(name not learned)", out);
     if (rvs(r, "aliases")) {
       char a[600];
       snprintf(a, sizeof(a), "also accepted: %s", rv(r, "aliases"));
@@ -4050,6 +4229,10 @@ static void render_pool_change(const fmt_ctx_t *ctx, const creply_t *rep, flines
       snprintf(pc, sizeof(pc), "pace %lld s", pace);
     else
       snprintf(pc, sizeof(pc), "pace off");
+    effect(ctx, out, pc);
+    long long mph = rvi(r, "maxperhost", 0);
+    if (mph) snprintf(pc, sizeof(pc), "maxperhost %lld", mph);
+    else snprintf(pc, sizeof(pc), "maxperhost off");
     effect(ctx, out, pc);
     push_effects(ctx, r, out);
     return;
@@ -5232,6 +5415,8 @@ void fmt_reply(const fmt_ctx_t *ctx, const creply_t *rep, const char *words, fli
   else if (!strcmp(c, "upg.run")) render_upg_run(ctx, rep, out);
   else if (!strncmp(c, "upg.", 4)) render_upg_change(ctx, rep, out);
   else if (!strcmp(c, "network.tree")) render_network_tree(ctx, rep, out);
+  else if (!strcmp(c, "network.show")) render_network_show(ctx, rep, out);
+  else if (!strcmp(c, "network.join")) render_network_join(ctx, rep, out);
   else render_generic(ctx, rep, out);
   fmt_wrap(out, ctx->width);
 }

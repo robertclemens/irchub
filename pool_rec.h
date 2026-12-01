@@ -10,7 +10,9 @@
  *   R: <gen 8 hex>|<slot>|<slots>|<pace_gap s>|<uuid>,<uuid>,...
  *      slot (0-based) of slots = the bots of one origin with this first
  *      server; with slots > 1 a dial waits for a second t where
- *      t % (slots * pace_gap) == slot * pace_gap (one host, one clock)
+ *      t % (slots * pace_gap) == slot * pace_gap (one host, one clock);
+ *      no uuids (2.5.5) = unplaced: no server has room under maxperhost,
+ *      the bot stays off IRC until a new order
  *      a bot's server order, computed by the hubs (never stored on a hub,
  *      cached by the bot; server order plan 2026-11-24)
  *
@@ -83,7 +85,7 @@ typedef struct {
   int slot;                /* 0..slots-1                                 */
   int slots;               /* 1..POOL_ORDER_SLOTS_MAX                    */
   int gap;                 /* the network's pace gap                     */
-  int n;                   /* 1..POOL_ORDER_MAX                          */
+  int n;                   /* 0..POOL_ORDER_MAX (0 = unplaced)           */
   char ids[POOL_ORDER_MAX][POOL_UUID_LEN + 1];
 } pool_order_t;
 

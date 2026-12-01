@@ -13,6 +13,7 @@
 #include <sys/select.h>
 
 static void cfg_hold_release(hub_state_t *state, hub_client_t *client);
+static void hub_bot_foreign_check(hub_state_t *state, hub_client_t *client, const char *hl);
 static void send_config_to_bot(hub_state_t *state, hub_client_t *client,
                                bool force);
 static void hub_broadcast_config_to_bots(hub_state_t *state, const char *config_line);
@@ -46,6 +47,7 @@ typedef struct {
   char by[64];
   char done[MAX_BOTS][64]; /* moved once already: never again this run */
   int ndone;
+  bool leave_wave;         /* the wave took unplaced bots off IRC (plan §12) */
 } rebalance_t;
 static rebalance_t g_rebal;
 static bool rebalance_off_first(const hub_state_t *state, const char *uuid, char *cur, size_t ccap,
@@ -1245,6 +1247,104 @@ void cleanup_old_ip_limits(hub_state_t *state) {
     }
 }
 
+// ============ PEER ADD (console hub add, -setup) ============
+
+/* A 64-byte combined public key from its 88 base64 characters. */
+bool hub_peer_key_decode(const char *b64, unsigned char key[COMBINED_KEY_LEN]) {
+  if (!b64 || !b64[0]) return false;
+  int dec_len = 0;
+  unsigned char *dec = base64_decode(b64, &dec_len);
+  bool ok = dec && dec_len == COMBINED_KEY_LEN;
+  if (ok) memcpy(key, dec, COMBINED_KEY_LEN);
+  if (dec) {
+    secure_wipe(dec, (size_t)(dec_len > 0 ? dec_len : 0));
+    free(dec);
+  }
+  return ok;
+}
+
+/* Check one hub's fields and append it to the peer table: what the console's
+ * hub add and -setup's "a hub of that network" both write.  uuid and name may
+ * be empty.  false = refused: *code, msg and *hint say why (nothing added). */
+bool hub_peer_add(hub_state_t *state, const char *ip_in, int port, const char *uuid,
+                  const char *name, const char *key_b64, const char **code, char *msg,
+                  size_t cap, const char **hint) {
+  static const char usage[] = "hub add <ip> <port> <uuid> <name|-> <key>";
+  *hint = NULL;
+  /* An IP literal, v4 or v6, kept in canonical text: the dial never
+   * resolves names (it runs on the event loop). */
+  char ip[HUB_IP_TEXT_MAX];
+  if (!ip_in || !hub_ip_canon(ip_in, ip, sizeof(ip))) {
+    snprintf(msg, cap, "%.64s is not an IPv4 or IPv6 address", ip_in ? ip_in : "");
+    *code = "peer.bad_address";
+    *hint = usage;
+    return false;
+  }
+  if (port < 1 || port > 65535) {
+    snprintf(msg, cap, "port must be 1-65535");
+    *code = "peer.bad_port";
+    return false;
+  }
+  /* A duplicate is named as such even on a full table: "max peers" would
+   * send the admin looking for a slot the add never needed. */
+  for (int i = 0; uuid && uuid[0] && i < state->peer_count; i++)
+    if (state->peers[i].uuid[0] && strcmp(state->peers[i].uuid, uuid) == 0) {
+      snprintf(msg, cap, "a hub with that uuid is already linked (#%d %.63s)", i + 1,
+               state->peers[i].friendly_name[0] ? state->peers[i].friendly_name
+                                                : state->peers[i].ip);
+      *code = "peer.exists";
+      *hint = "hub list";
+      return false;
+    }
+  if (state->peer_count >= MAX_PEERS) {
+    snprintf(msg, cap, "hub table full (MAX_PEERS = %d)", MAX_PEERS);
+    *code = "peer.full";
+    *hint = "hub del to make room";
+    return false;
+  }
+  if (!key_b64 || !key_b64[0]) {
+    snprintf(msg, cap, "a hub needs its public key");
+    *code = "peer.no_key";
+    *hint = "the 88-character key from that hub's hub show";
+    return false;
+  }
+  unsigned char key[COMBINED_KEY_LEN];
+  if (!hub_peer_key_decode(key_b64, key)) {
+    snprintf(msg, cap, "the key must be 88 base64 characters of a 64-byte public key");
+    *code = "peer.bad_key";
+    *hint = "the key from that hub's hub show";
+    return false;
+  }
+  hub_peer_config_t *np = &state->peers[state->peer_count];
+  memset(np, 0, sizeof(*np));
+  snprintf(np->ip, sizeof(np->ip), "%.63s", ip);
+  np->port = port;
+  if (uuid && uuid[0]) snprintf(np->uuid, sizeof(np->uuid), "%s", uuid);
+  if (name && name[0]) snprintf(np->friendly_name, sizeof(np->friendly_name), "%s", name);
+  memcpy(np->ed_pub, key, ED25519_KEY_LEN);
+  memcpy(np->x25519_pub, key + ED25519_KEY_LEN, X25519_KEY_LEN);
+  np->has_pubkey = true;
+  np->connected = false;
+  np->fd = -1;
+  state->peer_count++;
+  state->config_dirty = true;
+  hub_netid_peers_changed(state);
+  return true;
+}
+
+/* 8-4-4-4-12 hex digits (a hub or bot uuid). */
+bool hub_uuid_valid(const char *s) {
+  if (!s || strlen(s) != 36) return false;
+  for (int i = 0; i < 36; i++) {
+    if (i == 8 || i == 13 || i == 18 || i == 23) {
+      if (s[i] != '-') return false;
+    } else if (!isxdigit((unsigned char)s[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
 // ============ IP ACCESS CONTROL FUNCTIONS ============
 
 bool hub_name_valid(const char *name) {
@@ -1689,6 +1789,14 @@ bool handle_bot_authentication(hub_state_t *state, hub_client_t *client,
     supersede_bot_sessions(state, client);
     hub_known_ip_note(state, client->ip);
     hub_link_offer(state, client, NULL);
+    /* 2.5.5: the network id goes ahead of any config; a stored hl| naming a
+     * hub this network never knew holds the bot from the start. */
+    hub_netid_send_bot(state, client);
+    {
+      bot_config_t *hb = bot_by_uuid(state, client->id);
+      const config_entry_t *hl = hb ? bot_entry_rec(hb, "hl") : NULL;
+      if (hl) hub_bot_foreign_check(state, client, hl->value);
+    }
 
     /* D2: grow buffers to full size now that the bot is authenticated. */
     if (!hub_client_promote_buffers(client)) {
@@ -2224,8 +2332,12 @@ static void roster_upsert(hub_state_t *state, const bot_roster_t *in) {
     /* Phase 4: a report with no counter (a p2 reconcile, which does not carry
      * it this release) must not wipe one the legacy gossip already learned. */
     uint64_t keep_ord = e->link_ord;
+    char keep_src[sizeof(e->src)];
+    memcpy(keep_src, e->src, sizeof(keep_src));
     *e = *in;
     if (in->link_ord == 0 && keep_ord > 0) e->link_ord = keep_ord;
+    /* 2.5.5: a legacy row has no IRC source; it keeps the one p2 brought */
+    if (!in->src_set) memcpy(e->src, keep_src, sizeof(e->src));
     e->p2_stamp = state->p2 ? ++state->p2->stamp_ctr : 0;
     hub_p2_roster_touched(state, in->hub_uuid);
     if (changed) state->tree_dirty = true;
@@ -2327,6 +2439,311 @@ int hub_roster_p2_reconcile(hub_state_t *state, const p2_rec_t *rec) {
   return n;
 }
 
+/* ---------- presence v2 detail (G1): items <-> the view ---------- */
+
+/* Item bodies: fields joined by '|', each cleaned like a legacy roster field,
+ * "-" for empty.  h name|started|version|variant|cron|key · l name|online|pos ·
+ * b nick|version|server|started|variant|link_since|ip|cron|link_ord ·
+ * i net|entry|link|network · j chans */
+static void p2_body_add(char *body, size_t cap, size_t *o, const char *field) {
+  char clean[P2_BODY_MAX + 1];
+  roster_clean(clean, sizeof(clean), field);
+  int w = snprintf(body + *o, cap - *o, "%s%s", *o ? "|" : "", clean[0] ? clean : "-");
+  if (w > 0 && (size_t)w < cap - *o) *o += (size_t)w;
+}
+
+static void p2_body_num(char *body, size_t cap, size_t *o, long long v) {
+  char n[24];
+  snprintf(n, sizeof(n), "%lld", v);
+  p2_body_add(body, cap, o, n);
+}
+
+/* Our own items, from the same live state roster_round reads. */
+bool hub_roster_p2_own(hub_state_t *state, p2_items_t *out) {
+  char *body = malloc(P2_BODY_MAX + 1);
+  if (!body) return false;
+  const size_t cap = P2_BODY_MAX + 1;
+  size_t o = 0;
+  body[0] = '\0';
+  p2_body_add(body, cap, &o, state->hub_friendly_name);
+  p2_body_num(body, cap, &o, (long long)state->hub_started);
+  p2_body_add(body, cap, &o, HUB_VERSION);
+  p2_body_add(body, cap, &o, HUB_UPDATE_VARIANT);
+  p2_body_add(body, cap, &o, hub_update_cron_status());
+  char kh[ED25519_KEY_LEN * 2 + 1]; /* our key: bot move to a hub no peer of the bot's hub */
+  for (int i = 0; i < ED25519_KEY_LEN; i++)
+    snprintf(kh + 2 * i, sizeof(kh) - (size_t)(2 * i), "%02x", state->hub_ed25519_pub[i]);
+  p2_body_add(body, cap, &o, kh);
+  bool ok = hub_p2_items_set(out, 'h', state->hub_uuid, body) >= 0;
+  for (int p = 0; ok && p < state->peer_count; p++) {
+    const hub_peer_config_t *peer = &state->peers[p];
+    if (!peer->uuid[0]) continue;
+    o = 0;
+    body[0] = '\0';
+    p2_body_add(body, cap, &o, peer->friendly_name[0] ? peer->friendly_name : peer->ip);
+    p2_body_num(body, cap, &o, peer_is_linked(state, peer) ? 1 : 0);
+    p2_body_num(body, cap, &o, p);
+    hub_p2_items_set(out, 'l', peer->uuid, body); /* a uuid no id passes: not carried */
+  }
+  for (int i = 0; ok && i < state->client_count; i++) {
+    const hub_client_t *c = state->clients[i];
+    if (c->type != CLIENT_BOT || !c->authenticated || c->retiring || c->superseded) continue;
+    char nick[MAX_NICK];
+    bot_nick_from_config(state, c->id, nick, sizeof(nick));
+    o = 0;
+    body[0] = '\0';
+    p2_body_add(body, cap, &o, nick);
+    p2_body_add(body, cap, &o, c->bot_version);
+    p2_body_add(body, cap, &o, c->bot_server);
+    p2_body_num(body, cap, &o, (long long)c->bot_started);
+    p2_body_add(body, cap, &o, c->bot_variant);
+    p2_body_num(body, cap, &o, (long long)c->connected_at);
+    p2_body_add(body, cap, &o, c->ip);
+    p2_body_add(body, cap, &o, c->bot_cron);
+    char ord[24];
+    snprintf(ord, sizeof(ord), "%llu", (unsigned long long)c->bot_link_ord);
+    p2_body_add(body, cap, &o, ord);
+    p2_body_add(body, cap, &o, c->bot_irc_src); /* 2.5.5: maxperhost source */
+    if (hub_p2_items_set(out, 'b', c->id, body) < 0) continue;
+    if (c->bot_irc_link[0]) {
+      o = 0;
+      body[0] = '\0';
+      p2_body_add(body, cap, &o, POOL_DEFAULT_NET);
+      p2_body_add(body, cap, &o, c->bot_irc_entry);
+      p2_body_add(body, cap, &o, c->bot_irc_link);
+      p2_body_add(body, cap, &o, c->bot_irc_network);
+      hub_p2_items_set(out, 'i', c->id, body);
+    }
+    if (c->bot_chan_state[0]) {
+      o = 0;
+      body[0] = '\0';
+      p2_body_add(body, cap, &o, c->bot_chan_state);
+      hub_p2_items_set(out, 'j', c->id, body);
+    }
+  }
+  free(body);
+  return ok;
+}
+
+/* A body split in place into fields, "-" read as empty; the field count. */
+static int p2_body_fields(char *body, char **f) {
+  int n = 0;
+  for (char *c = body;;) {
+    f[n++] = c;
+    char *q = strchr(c, '|');
+    if (q) *q = '\0';
+    if (strcmp(f[n - 1], "-") == 0) f[n - 1][0] = '\0';
+    if (!q || n == P2_BODY_FIELDS_MAX) break;
+    c = q + 1;
+  }
+  return n;
+}
+
+/* A decimal >= 0, or -1. */
+static long long p2_body_ll(const char *s) {
+  if (!s[0] || strlen(s) > 19 || strspn(s, "0123456789") != strlen(s)) return -1;
+  errno = 0;
+  unsigned long long v = strtoull(s, NULL, 10);
+  return errno || v > (unsigned long long)LLONG_MAX ? -1 : (long long)v;
+}
+
+static const p2_item_t *p2_item_of(const p2_items_t *l, char op, const char *id) {
+  for (int i = 0; i < l->n; i++)
+    if (l->v[i].op == op && strcmp(l->v[i].id, id) == 0) return &l->v[i];
+  return NULL;
+}
+
+/* The h fields of a hub: what a legacy h| v| c| header set. */
+typedef struct {
+  char name[64], version[ROSTER_VERSION_MAX + 1], variant[ROSTER_VARIANT_MAX + 1];
+  char cron[CRON_STATUS_MAX + 1];
+  long long started;
+} p2_hdr_t;
+
+static bool p2_hdr_parse(const char *body, p2_hdr_t *h) {
+  char work[P2_BODY_MAX + 1];
+  snprintf(work, sizeof(work), "%s", body);
+  char *f[P2_BODY_FIELDS_MAX];
+  if (p2_body_fields(work, f) < 5) return false;
+  roster_clean(h->name, sizeof(h->name), f[0]);
+  h->started = p2_body_ll(f[1]);
+  roster_clean(h->version, sizeof(h->version), f[2]);
+  roster_clean(h->variant, sizeof(h->variant), f[3]);
+  roster_clean(h->cron, sizeof(h->cron), f[4]);
+  return true;
+}
+
+/* A configured peer's remote_* from its header, as the legacy h| / v| did. */
+static void p2_peer_remote_note(hub_state_t *state, const char *uuid, const p2_hdr_t *h) {
+  bool sane_start = h->started > 0 && (time_t)h->started <= time(NULL);
+  for (int p = 0; p < state->peer_count; p++) {
+    hub_peer_config_t *pc = &state->peers[p];
+    if (!pc->uuid[0] || strcmp(pc->uuid, uuid) != 0) continue;
+    if (sane_start && pc->remote_started != (time_t)h->started) {
+      pc->remote_started = (time_t)h->started;
+      state->tree_dirty = true;
+    }
+    if (strcmp(pc->remote_version, h->version) != 0) {
+      snprintf(pc->remote_version, sizeof(pc->remote_version), "%s", h->version);
+      state->tree_dirty = true;
+    }
+    if (strcmp(pc->remote_variant, h->variant) != 0) {
+      snprintf(pc->remote_variant, sizeof(pc->remote_variant), "%s", h->variant);
+      state->tree_dirty = true;
+    }
+    break;
+  }
+}
+
+/* A direct peer's own h item, read when it arrives: its version gates the
+ * held sync, and the same refusals as its legacy header apply. */
+bool hub_roster_p2_peer_header(hub_state_t *state, hub_client_t *from, const char *body) {
+  p2_hdr_t h;
+  if (!p2_hdr_parse(body, &h)) return true;
+  const char *uuid = upgrade_peer_uuid(state, from);
+  if (!uuid[0]) return true;
+  p2_peer_remote_note(state, uuid, &h);
+  if (h.version[0] && hub_update_version_cmp(h.version, MESH_MIN_VERSION) < 0) {
+    hub_log_warning("[MESH] Peer %s (%s) runs %s: link refused; upgrade it by hand to %s\n",
+                    h.name, from->ip, h.version, MESH_MIN_VERSION);
+    from->refused = true;
+    return false;
+  }
+  if (h.version[0] && !from->link_offered) {
+    hub_log_warning("[MESH] Peer %s (%s) runs %s but never offered the sequenced link "
+                    "framing (a frame stripped on the way?): link dropped\n",
+                    h.name, from->ip, h.version);
+    from->refused = true;
+    return false;
+  }
+  return true;
+}
+
+static int p2_link_pos_cmp(const void *a, const void *b) {
+  const int *x = a, *y = b;
+  return x[0] != y[0] ? (x[0] < y[0] ? -1 : 1) : (x[1] < y[1] ? -1 : x[1] > y[1]);
+}
+
+/* Presence v2 detail: origin `rec` is current, so its items write the view
+ * the legacy round wrote (mesh map header and links, its bots' rows); the
+ * record still decides which bots it has (hub_roster_p2_reconcile). */
+void hub_roster_p2_detail(hub_state_t *state, const p2_rec_t *rec) {
+  if (state->hub_uuid[0] && strcmp(rec->origin, state->hub_uuid) == 0) return;
+  const p2_items_t *l = &rec->d.items;
+  time_t now = time(NULL);
+  mesh_hub_t *mh = mesh_hub_get(state, rec->origin);
+  const p2_item_t *hi = p2_item_of(l, 'h', rec->origin);
+  p2_hdr_t h;
+  if (hi && p2_hdr_parse(hi->body, &h)) {
+    bool sane_start = h.started > 0 && (time_t)h.started <= now;
+    if (mh) {
+      if (strcmp(mh->name, h.name) != 0 || strcmp(mh->version, h.version) != 0 ||
+          strcmp(mh->variant, h.variant) != 0 || strcmp(mh->cron, h.cron) != 0 ||
+          (sane_start && mh->started != (time_t)h.started))
+        state->tree_dirty = true;
+      snprintf(mh->name, sizeof(mh->name), "%s", h.name);
+      snprintf(mh->version, sizeof(mh->version), "%s", h.version);
+      snprintf(mh->variant, sizeof(mh->variant), "%s", h.variant);
+      snprintf(mh->cron, sizeof(mh->cron), "%s", h.cron);
+      if (sane_start) mh->started = (time_t)h.started;
+      mh->reported_at = now;
+    }
+    p2_peer_remote_note(state, rec->origin, &h);
+    hub_upgrade_note_presence(state, rec->origin, h.version, "");
+  }
+  /* Its peer links, in its configuration order (the l position field). */
+  int order[P2_MAX_ITEMS][2], nl = 0;
+  for (int i = 0; i < l->n && nl < P2_MAX_ITEMS; i++) {
+    if (l->v[i].op != 'l') continue;
+    char work[P2_BODY_MAX + 1];
+    snprintf(work, sizeof(work), "%s", l->v[i].body);
+    char *f[P2_BODY_FIELDS_MAX];
+    if (p2_body_fields(work, f) < 3) continue;
+    long long pos = p2_body_ll(f[2]);
+    if (pos < 0 || pos > INT_MAX) continue;
+    order[nl][0] = (int)pos;
+    order[nl][1] = i;
+    nl++;
+  }
+  if (mh && nl > 0) {
+    qsort(order, (size_t)nl, sizeof(order[0]), p2_link_pos_cmp);
+    mesh_link_t links[MAX_PEERS];
+    int n = 0;
+    for (int k = 0; k < nl && n < MAX_PEERS; k++) {
+      const p2_item_t *it = &l->v[order[k][1]];
+      char work[P2_BODY_MAX + 1];
+      snprintf(work, sizeof(work), "%s", it->body);
+      char *f[P2_BODY_FIELDS_MAX];
+      p2_body_fields(work, f);
+      mesh_link_t *L = &links[n];
+      roster_clean(L->uuid, sizeof(L->uuid), it->id);
+      roster_clean(L->name, sizeof(L->name), f[0]);
+      L->online = strcmp(f[1], "1") == 0;
+      n++;
+    }
+    if (!mesh_links_equal(mh->links, mh->have_links ? mh->link_count : -1, links, n))
+      state->tree_dirty = true;
+    memcpy(mh->links, links, sizeof(mesh_link_t) * (size_t)n);
+    mh->link_count = n;
+    mh->have_links = true;
+    mh->links_at = now;
+  }
+  /* Its bots: fields only, for the bots its record lists. */
+  for (int b = 0; b < rec->nbots; b++) {
+    const char *bu = rec->bots[b].id;
+    const p2_item_t *bi = p2_item_of(l, 'b', bu);
+    if (!bi) continue;
+    char work[P2_BODY_MAX + 1];
+    snprintf(work, sizeof(work), "%s", bi->body);
+    char *f[P2_BODY_FIELDS_MAX];
+    int nf = p2_body_fields(work, f);
+    if (nf < 9) continue;
+    bot_roster_t e;
+    memset(&e, 0, sizeof(e));
+    snprintf(e.hub_uuid, sizeof(e.hub_uuid), "%s", rec->origin);
+    snprintf(e.hub_name, sizeof(e.hub_name), "%s", mh && mh->name[0] ? mh->name : rec->origin);
+    snprintf(e.bot_uuid, sizeof(e.bot_uuid), "%s", bu);
+    roster_clean(e.nick, sizeof(e.nick), f[0]);
+    roster_clean(e.version, sizeof(e.version), f[1]);
+    roster_clean(e.server, sizeof(e.server), f[2]);
+    long long started = p2_body_ll(f[3]);
+    e.connected_at = (started > 0 && (time_t)started <= now) ? (time_t)started : 0;
+    roster_clean(e.variant, sizeof(e.variant), f[4]);
+    long long since = p2_body_ll(f[5]);
+    e.link_since = (since > 0 && (time_t)since <= now) ? (time_t)since : 0;
+    if (f[6][0] && strlen(f[6]) <= ROSTER_IP_MAX &&
+        strspn(f[6], "0123456789abcdefABCDEF:.") == strlen(f[6]))
+      snprintf(e.ip, sizeof(e.ip), "%s", f[6]);
+    roster_clean(e.cron, sizeof(e.cron), f[7]);
+    long long ord = p2_body_ll(f[8]);
+    e.link_ord = ord > 0 ? (uint64_t)ord : 0;
+    /* 10th field (2.5.5): the bot's IRC vhost, a literal or nothing */
+    if (nf >= 10) {
+      e.src_set = true;
+      if (f[9][0] && !hub_ip_canon(f[9], e.src, sizeof(e.src))) e.src[0] = '\0';
+    }
+    const p2_item_t *ii = p2_item_of(l, 'i', bu);
+    if (ii) {
+      char iw[P2_BODY_MAX + 1];
+      snprintf(iw, sizeof(iw), "%s", ii->body);
+      char *g[P2_BODY_FIELDS_MAX];
+      if (p2_body_fields(iw, g) >= 4 && hub_pool_link_word_ok(g[2]) &&
+          (!g[1][0] || strlen(g[1]) == POOL_UUID_LEN)) {
+        roster_clean(e.irc_entry, sizeof(e.irc_entry), g[1]);
+        snprintf(e.irc_link, sizeof(e.irc_link), "%s", g[2]);
+        if (g[3][0] && strlen(g[3]) <= POOL_NET_NAME_MAX && pool_net_name_ok(g[3]))
+          snprintf(e.irc_network, sizeof(e.irc_network), "%s", g[3]);
+      }
+    }
+    const p2_item_t *ji = p2_item_of(l, 'j', bu);
+    if (ji && strlen(ji->body) < CHAN_STATE_MAX && hub_chan_state_ok(ji->body))
+      snprintf(e.chan_state, sizeof(e.chan_state), "%s", ji->body);
+    e.reported_at = now;
+    e.gen = mh ? mh->gen : 0;
+    roster_upsert(state, &e);
+  }
+}
+
 /* This bot just told us what it is running.  Per connection and volatile. */
 static void process_bot_presence(hub_state_t *state, hub_client_t *client,
                                  const char *payload) {
@@ -2414,7 +2831,7 @@ static void process_bot_presence(hub_state_t *state, hub_client_t *client,
                  client->bot_link_ord != (uint64_t)link_ord;
   client->bot_link_ord = (uint64_t)link_ord;
   snprintf(client->bot_version, sizeof(client->bot_version), "%s", version);
-  if (held) cfg_hold_release(state, client);
+  if (held && client->hl_checked) cfg_hold_release(state, client);
   snprintf(client->bot_server, sizeof(client->bot_server), "%s", server);
   snprintf(client->bot_variant, sizeof(client->bot_variant), "%s", variant);
   if (strcmp(client->bot_cron, cron) != 0) {
@@ -2640,8 +3057,24 @@ static int roster_round(hub_state_t *state, long long gen, int total,
 
 /* Gossip the bots connected to THIS hub out to the peers, as one round: the
  * receivers drop this hub's bots the round no longer lists (see roster_round_done). */
+/* Test builds only: IRCHUB_TEST_LEGACY_ROSTER=off sends no legacy round, so a
+ * suite run proves presence v2 carries everything on its own (G1). */
+static bool roster_legacy_off(void) {
+#ifdef IRC_TEST_HOOKS
+  const char *v = getenv("IRCHUB_TEST_LEGACY_ROSTER");
+  return v && strcmp(v, "off") == 0;
+#else
+  return false;
+#endif
+}
+
 static void hub_gossip_bot_roster(hub_state_t *state) {
   if (state->peer_count == 0) return;
+  if (roster_legacy_off()) {
+    state->last_presence_gossip = time(NULL);
+    state->presence_event_due = false;
+    return;
+  }
   time_t now = time(NULL);
   /* Generations only ever grow, across restarts too (wall-clock based), so a
    * receiver can tell a new round from a late copy of an old one. */
@@ -2661,7 +3094,7 @@ static void hub_gossip_bot_roster(hub_state_t *state) {
  * BOT_PRESENCE_INTERVAL.  A fresh generation, so it relays and replaces like
  * any round; the other peers' damping clock is left alone. */
 void hub_roster_send_to_peer(hub_state_t *state, const hub_client_t *peer) {
-  if (!peer || peer->type != CLIENT_HUB || !peer->authenticated) return;
+  if (!peer || peer->type != CLIENT_HUB || !peer->authenticated || roster_legacy_off()) return;
   long long gen = (long long)time(NULL) * 1000;
   if (gen <= state->roster_gen) gen = state->roster_gen + 1;
   state->roster_gen = gen;
@@ -2773,6 +3206,10 @@ static void process_bot_roster(hub_state_t *state, hub_client_t *from,
       relay_len = roster_frame_rettl(payload, relay, ROSTER_FRAME_BUDGET + 64,
                                      gen, chunk, ttl - 1, last);
   }
+  /* G1: an origin whose v2 detail is current writes the view from its items
+   * (hub_roster_p2_detail); its legacy round is still relayed for 2.5.4 hubs
+   * and still refuses a direct peer below the floor, but writes nothing. */
+  bool v2 = hub_p2_detail_current(state, origin);
   bool links_reset = false;
   /* The link list this frame replaces: re-rendering every bot's tree is only
    * worth it when the list really changed, not on every gossip round. */
@@ -2801,7 +3238,7 @@ static void process_bot_roster(hub_state_t *state, hub_client_t *from,
       /* The header doubles as the remote hub's uptime and version beacon.
        * Clamp rather than trust: a peer's clock skew would render as a
        * negative uptime. */
-      if (mh && strcmp(mh->uuid, hub_uuid) == 0) {
+      if (!v2 && mh && strcmp(mh->uuid, hub_uuid) == 0) {
         if (strcmp(mh->name, hub_name) != 0 ||
             strcmp(mh->version, hub_ver) != 0 ||
             (sane_start && mh->started != (time_t)started))
@@ -2811,7 +3248,7 @@ static void process_bot_roster(hub_state_t *state, hub_client_t *from,
         if (sane_start) mh->started = (time_t)started;
         mh->reported_at = now;
       }
-      for (int p = 0; p < state->peer_count; p++) {
+      for (int p = 0; p < state->peer_count && !v2; p++) {
         if (!state->peers[p].uuid[0] ||
             strcmp(state->peers[p].uuid, hub_uuid) != 0)
           continue;
@@ -2865,7 +3302,7 @@ static void process_bot_roster(hub_state_t *state, hub_client_t *from,
     }
     if (strncmp(line, "v|", 2) == 0) {
       /* The code base of the hub whose h| header this frame opened with. */
-      if (!hub_uuid[0] || strcmp(hub_uuid, "-") == 0) continue;
+      if (v2 || !hub_uuid[0] || strcmp(hub_uuid, "-") == 0) continue;
       char hv[ROSTER_VARIANT_MAX + 1];
       roster_clean(hv, sizeof(hv), line + 2);
       if (mh && strcmp(mh->uuid, hub_uuid) == 0 && strcmp(mh->variant, hv) != 0) {
@@ -2887,7 +3324,7 @@ static void process_bot_roster(hub_state_t *state, hub_client_t *from,
     }
     if (strncmp(line, "c|", 2) == 0) {
       /* The production crontab line of the hub whose h| header opened it. */
-      if (!mh || strcmp(mh->uuid, hub_uuid) != 0) continue;
+      if (v2 || !mh || strcmp(mh->uuid, hub_uuid) != 0) continue;
       char hc[CRON_STATUS_MAX + 1];
       roster_clean(hc, sizeof(hc), line + 2);
       if (strcmp(mh->cron, hc) != 0) {
@@ -2899,7 +3336,7 @@ static void process_bot_roster(hub_state_t *state, hub_client_t *from,
     if (strncmp(line, "k|", 2) == 0) continue; /* capabilities: every hub answers a roll call */
     if (strncmp(line, "i|", 2) == 0) {
       /* Server pool: a bot's IRC link, right after its b| row (upserted above). */
-      if (!hub_uuid[0] || strcmp(hub_uuid, "-") == 0) continue;
+      if (v2 || !hub_uuid[0] || strcmp(hub_uuid, "-") == 0) continue;
       char bu[64] = "", ent[POOL_UUID_LEN + 2] = "", lk[POOL_LINK_WORD_MAX + 1] = "";
       if (!wire_field(line + 2, 0, bu, sizeof(bu)) || !wire_field(line + 2, 2, ent, sizeof(ent)) ||
           !wire_field(line + 2, 3, lk, sizeof(lk)))
@@ -2922,7 +3359,7 @@ static void process_bot_roster(hub_state_t *state, hub_client_t *from,
     }
     if (strncmp(line, "j|", 2) == 0) {
       /* bot show's channels line, right after its b| row */
-      if (!hub_uuid[0] || strcmp(hub_uuid, "-") == 0) continue;
+      if (v2 || !hub_uuid[0] || strcmp(hub_uuid, "-") == 0) continue;
       char bu[64] = "";
       char *list = malloc(CHAN_STATE_MAX + 2);
       if (!list) continue;
@@ -2941,7 +3378,7 @@ static void process_bot_roster(hub_state_t *state, hub_client_t *from,
     if (strncmp(line, "l|", 2) == 0) {
       /* The origin's peer links, first chunk of a round only: the list
        * replaces what we had, so a link it dropped disappears. */
-      if (!relayable || chunk != 0 || !mh || strcmp(mh->uuid, hub_uuid) != 0)
+      if (v2 || !relayable || chunk != 0 || !mh || strcmp(mh->uuid, hub_uuid) != 0)
         continue;
       if (!links_reset) {
         old_link_count = mh->have_links ? mh->link_count : -1;
@@ -2966,7 +3403,7 @@ static void process_bot_roster(hub_state_t *state, hub_client_t *from,
       mh->link_count++;
       continue;
     }
-    if (strncmp(line, "b|", 2) != 0) continue;
+    if (v2 || strncmp(line, "b|", 2) != 0) continue;
     /* A row before its header has no hub to hang off — ignore it rather than
      * guess, so a malformed frame cannot graft bots onto the wrong branch. */
     if (!hub_uuid[0] || strcmp(hub_uuid, "-") == 0) continue;
@@ -3026,7 +3463,7 @@ static void process_bot_roster(hub_state_t *state, hub_client_t *from,
     e.gen = relayable && mh && strcmp(hub_uuid, origin) == 0 ? gen : 0;
     roster_upsert(state, &e);
   }
-  if (relayable && mh && last) roster_round_done(state, mh, chunk);
+  if (!v2 && relayable && mh && last) roster_round_done(state, mh, chunk);
 
   if (links_reset && !mesh_links_equal(old_links, old_link_count, mh->links,
                                         mh->link_count))
@@ -3446,8 +3883,7 @@ static bool tree_frame_queued(const hub_client_t *c) {
  * has applied (plan §4.3a I5): a bot holding anything else pulls a full
  * config.  Each part is left out when there is nothing to vouch for: not a
  * bot, a frame of that kind still queued (pings jump the queue), or the bot
- * not current.  "" when both are out.  2.5.3 bots read t| alone and ignore a
- * payload that is anything more, so they never get c|. */
+ * not current.  "" when both are out. */
 void hub_bot_ping_payload(const hub_state_t *state, const hub_client_t *c, char *out,
                           size_t cap) {
   if (cap) out[0] = '\0';
@@ -4178,6 +4614,82 @@ static long push_proto(const char *payload) {
   return -1;
 }
 
+/* The value of a push's hl| line, copied out; false when it has none (or
+ * one too long to be valid). */
+static bool push_hl(const char *payload, char *out, size_t cap) {
+  for (const char *p = payload; p && *p; p = strchr(p, '\n'), p = p ? p + 1 : NULL) {
+    if (p[0] == 'h' && p[1] == 'l' && p[2] == '|') {
+      size_t n = strcspn(p + 3, "\n");
+      if (n >= cap) return false;
+      memcpy(out, p + 3, n);
+      out[n] = '\0';
+      return true;
+    }
+  }
+  return false;
+}
+
+/* Lines of a push that start with `pfx` (3 chars, "hl|" / "ni|"). */
+static int push_count(const char *payload, const char *pfx) {
+  int n = 0;
+  for (const char *p = payload; p && *p; p = strchr(p, '\n'), p = p ? p + 1 : NULL)
+    n += strncmp(p, pfx, 3) == 0;
+  return n;
+}
+
+/* Store a bot's hl| (when it changed) and pass it to the peers. */
+static void bot_hl_store(hub_state_t *state, hub_client_t *client, const char *v) {
+  /* opt 'F': the store holds still for a held bot too (only n| / h| move) */
+  if (hub_config_frozen(state)) return;
+  bot_config_t *b = bot_by_uuid(state, client->id);
+  const config_entry_t *cur = b ? bot_entry_rec(b, "hl") : NULL;
+  if (!b || !hub_hublist_valid(v) || (cur && strcmp(cur->value, v) == 0)) return;
+  long long ts = (long long)hub_lww_next_ts(cur ? cur->timestamp : 0);
+  if (!hub_storage_update_entry(state, client->id, "hl", v, "", "", (time_t)ts)) return;
+  char line[HK_LINE_MAX + 8];
+  int n = snprintf(line, sizeof(line), "b|%s|hl|%s|%lld\n", client->id, v, ts);
+  if (n > 0 && (size_t)n < sizeof(line)) hub_broadcast_sync_to_peers(state, line, client->fd);
+  state->config_dirty = true;
+}
+
+/* 2.5.5: hold a bot whose hl| names a hub key this network never knew
+ * (hub_netid_hl_unknown), lift the hold once it no longer does.  A held bot
+ * gives nothing to the store and gets no config. */
+static void hub_bot_foreign_check(hub_state_t *state, hub_client_t *client,
+                                  const char *hl) {
+  char bad[HL_VALUE_MAX + 1];
+  bool foreign = hub_netid_hl_unknown(state, hl, bad, sizeof(bad));
+  client->hl_checked = true;
+  if (foreign && !client->foreign_hold) {
+    client->foreign_hold = true;
+    if (!client->hold_logged) {
+      client->hold_logged = true;
+      hub_log_warning("[NET] %s dials hub %s, which this network does not know: "
+                      "its config is held (nothing taken from it, none sent)\n",
+                      hub_who_client(state, client), bad);
+    }
+    /* tell the bot which hubs, so its log says what to fix */
+    hub_client_send(state, client, CMD_NET_HELD, bad);
+  } else if (!foreign && client->foreign_hold) {
+    client->foreign_hold = false;
+    client->hold_logged = false;
+    hub_log_info("[NET] %s: every hub it dials is known now, config hold lifted\n",
+                 hub_who_client(state, client));
+    hub_client_send(state, client, CMD_NET_HELD, "");
+    send_config_to_bot(state, client, true);
+  }
+}
+
+void hub_bot_foreign_recheck(hub_state_t *state) {
+  for (int i = 0; i < state->client_count; i++) {
+    hub_client_t *c = state->clients[i];
+    if (c->type != CLIENT_BOT || !c->authenticated || c->retiring) continue;
+    bot_config_t *b = bot_by_uuid(state, c->id);
+    const config_entry_t *hl = b ? bot_entry_rec(b, "hl") : NULL;
+    if (hl) hub_bot_foreign_check(state, c, hl->value);
+  }
+}
+
 static void process_bot_config_push(hub_state_t *state, hub_client_t *client,
                                     char *payload) {
   if (client->type != CLIENT_BOT || !client->authenticated) {
@@ -4234,6 +4746,34 @@ static void process_bot_config_push(hub_state_t *state, hub_client_t *client,
                     BOT_PROTO_USER_FLAGS, MESH_MIN_VERSION);
     client->refused = true;
     return;
+  }
+
+  /* 2.5.5 network id: a bot sealed into another network is refused, and one
+   * whose hl| names a hub this network never knew is held -- only its hl|
+   * is taken (bot_hl_store), so the console can say why. */
+  if (client->net_mismatch) return;
+  /* A bot sends one ni| and one hl|; the hold and network checks read only
+   * the first, so a second (a clean one, then a foreign one) is refused. */
+  if (push_count(payload, "ni|") > 1 || push_count(payload, "hl|") > 1) {
+    hub_log_warning("[NET] %s pushed more than one ni|/hl| line: push ignored\n",
+                    hub_who_client(state, client));
+    return;
+  }
+  if (!hub_netid_bot_ok(state, client, payload)) {
+    client->net_mismatch = true;
+    hub_netid_send_bot(state, client); /* again: it drops the link on it */
+    return;
+  }
+  {
+    char hlv[HL_VALUE_MAX + 1];
+    bool has_hl = push_hl(payload, hlv, sizeof(hlv));
+    if (has_hl) hub_bot_foreign_check(state, client, hlv);
+    client->hl_checked = true;
+    if (client->foreign_hold) {
+      if (has_hl) bot_hl_store(state, client, hlv);
+      client->pushed = true;
+      return;
+    }
   }
 
   char work_buf[MAX_BUFFER];
@@ -5661,19 +6201,6 @@ static hub_client_t *local_bot_client(hub_state_t *state, const char *uuid) {
   return NULL;
 }
 
-/* 8-4-4-4-12 hex digits. */
-static bool uuid_valid(const char *s) {
-  if (!s || strlen(s) != 36) return false;
-  for (int i = 0; i < 36; i++) {
-    if (i == 8 || i == 13 || i == 18 || i == 23) {
-      if (s[i] != '-') return false;
-    } else if (!isxdigit((unsigned char)s[i])) {
-      return false;
-    }
-  }
-  return true;
-}
-
 static const char *hub_display_name(const hub_state_t *state) {
   return state->hub_friendly_name[0] ? state->hub_friendly_name : "hub";
 }
@@ -5968,6 +6495,22 @@ static void reply_peer(hub_state_t *state, reply_t *r, int i, bool detail) {
   if (detail) {
     if (list[0]) reply_kv(r, "bots_list", list);
     if (p->last_mesh_report > 0) reply_kvi(r, "gossip", (long long)p->last_mesh_report);
+    /* what a new hub's -setup asks for: the whole key, and the network id
+     * this peer reported on its link (volatile: absent until it does) */
+    if (p->has_pubkey) {
+      unsigned char k[ED25519_KEY_LEN + X25519_KEY_LEN];
+      memcpy(k, p->ed_pub, ED25519_KEY_LEN);
+      memcpy(k + ED25519_KEY_LEN, p->x25519_pub, X25519_KEY_LEN);
+      char *b64 = base64_encode(k, (int)sizeof(k));
+      if (b64) {
+        reply_kv(r, "key", b64);
+        free(b64);
+      }
+    }
+    if (p->net_id[0]) {
+      reply_kv(r, "net_id", p->net_id);
+      reply_kv(r, "net_state", p->net_flag == 'S' ? "sealed" : "provisional");
+    }
   }
 }
 
@@ -6054,10 +6597,55 @@ static int mf_field_count(const char *s);
 static hub_user_record_t *admin_of_client(hub_state_t *state, const hub_client_t *client);
 static const char *admin_flag_word(char f);
 
+/* bot move's target among every hub heard of, any hops: by uuid, or by
+ * name (case-insensitive).  The number of matches; uuid/name of the first. */
+static int move_hub_find(const hub_state_t *state, const char *to, char uuid[64], char name[64]) {
+  int n = 0;
+  for (int i = 0; i < state->mesh_hub_count; i++) {
+    const mesh_hub_t *m = &state->mesh_hubs[i];
+    bool by_uuid = strcmp(m->uuid, to) == 0;
+    if (!by_uuid && !(m->name[0] && strcasecmp(m->name, to) == 0)) continue;
+    if (by_uuid || n == 0) {
+      snprintf(uuid, 64, "%s", m->uuid);
+      snprintf(name, 64, "%s", m->name[0] ? m->name : m->uuid);
+    }
+    if (by_uuid) return 1;
+    n++;
+  }
+  return n;
+}
+
+/* bot move's target key: its configured peer entry, else the key its own
+ * h item carries (G1, 64 hex) while its detail is current.  Not trusted on
+ * its own: bot_hl_has matches it to the fingerprint the bot pinned, and the
+ * bot dials only a full key it pinned itself. */
+static bool move_hub_key(const hub_state_t *state, int pi, const char *uuid,
+                         unsigned char key[ED25519_KEY_LEN]) {
+  if (pi >= 0 && state->peers[pi].has_pubkey) {
+    memcpy(key, state->peers[pi].ed_pub, ED25519_KEY_LEN);
+    return true;
+  }
+  const p2_items_t *l = uuid[0] ? hub_p2_detail_items(state, uuid) : NULL;
+  const p2_item_t *it = l ? p2_item_of(l, 'h', uuid) : NULL;
+  if (!it) return false;
+  char work[P2_BODY_MAX + 1];
+  snprintf(work, sizeof(work), "%s", it->body);
+  char *f[P2_BODY_FIELDS_MAX];
+  if (p2_body_fields(work, f) < 6 || strlen(f[5]) != (size_t)ED25519_KEY_LEN * 2 ||
+      strspn(f[5], "0123456789abcdef") != (size_t)ED25519_KEY_LEN * 2)
+    return false;
+  for (int i = 0; i < ED25519_KEY_LEN; i++) {
+    char hx[3] = {f[5][2 * i], f[5][2 * i + 1], 0};
+    key[i] = (unsigned char)strtoul(hx, NULL, 16);
+  }
+  return true;
+}
+
 /* bot move <bot> hub [<hub>] | server <server>: payload bot|kind|to.  The
  * action runs on the bot's home hub; a console elsewhere asks it over the
  * mesh (CMD_BOT_MOVE_REQ, plan H2).  hub <hub>: the target must be in the
- * bot's own hl| list (a pinned key) and linked to the home hub; the bot is
+ * bot's own hl| list (a pinned key) and reachable from the home hub over any
+ * hops (move_hub_find / move_hub_key / hub_p2_hub_reachable); the bot is
  * sent that hub's Ed25519 key (CMD_BOT_HUB_MOVE) and dials it next, its IRC
  * link kept.  hub with no target: its hub link is dropped and it dials a hub
  * of its list (the old bot kick).  server: a usable pool entry; CMD_BOT_MOVE
@@ -6081,30 +6669,49 @@ static void bot_move_act(hub_state_t *state, const char *by, const bot_config_t 
     return;
   }
   if (strcmp(kind, "hub") == 0) {
-    int pi = peer_find(state, to);
     bool self = strcasecmp(to, hub_display_name(state)) == 0 || strcmp(to, state->hub_uuid) == 0;
     if (self) {
       snprintf(msg, sizeof(msg), "%.64s is already on %.64s", who, hub_display_name(state));
       reply_err(r, "bot.move_refused", msg, NULL);
       return;
     }
-    if (pi < 0) {
-      snprintf(msg, sizeof(msg), "no hub %.64s: none with that uuid or name", to);
-      reply_err(r, "peer.not_found", msg, "hub list");
-      return;
+    /* Any hub of the mesh: a configured peer, else one heard of over any
+     * hops.  It must be reachable now, not linked here: the bot dials it
+     * itself, with the key it pinned. */
+    char tu[64] = "", tn[64] = "";
+    int pi = peer_find(state, to);
+    if (pi >= 0) {
+      snprintf(tu, sizeof(tu), "%s", state->peers[pi].uuid);
+      snprintf(tn, sizeof(tn), "%s",
+               state->peers[pi].friendly_name[0] ? state->peers[pi].friendly_name : to);
+    } else {
+      int n = move_hub_find(state, to, tu, tn);
+      if (n == 0) {
+        snprintf(msg, sizeof(msg), "no hub %.64s anywhere in the mesh: none with that uuid or name",
+                 to);
+        reply_err(r, "peer.not_found", msg, "hub list");
+        return;
+      }
+      if (n > 1) {
+        snprintf(msg, sizeof(msg), "more than one hub is called %.64s", to);
+        reply_err(r, "bot.move_refused", msg, "bot move <bot> hub <uuid>");
+        return;
+      }
     }
-    hub_peer_config_t *p = &state->peers[pi];
-    const char *why = !p->has_pubkey              ? "its hub holds no key for it"
-                      : !bot_hl_has(b, p->ed_pub) ? "it is not in the bot's hub list"
-                      : !peer_client(state, p)    ? "it is not linked to the bot's hub"
-                                                  : NULL;
+    unsigned char key[ED25519_KEY_LEN];
+    bool linked = pi >= 0 && peer_client(state, &state->peers[pi]);
+    bool reach = linked || hub_p2_hub_reachable(state, tu);
+    bool have_key = move_hub_key(state, pi, tu, key);
+    const char *why = !reach      ? "it is not reachable from the bot's hub"
+                      : !have_key ? "the bot's hub holds no key for it (a hub before 2.5.5?)"
+                      : !bot_hl_has(b, key) ? "it is not in the bot's hub list"
+                                            : NULL;
     if (why) {
-      snprintf(msg, sizeof(msg), "%.64s cannot move to %.64s: %s", who,
-               p->friendly_name[0] ? p->friendly_name : to, why);
+      snprintf(msg, sizeof(msg), "%.64s cannot move to %.64s: %s", who, tn, why);
       reply_err(r, "bot.move_refused", msg, "hub list");
       return;
     }
-    char *k = base64_encode(p->ed_pub, ED25519_KEY_LEN);
+    char *k = base64_encode(key, ED25519_KEY_LEN);
     queued_msg_t *m = k ? queued_msg_new(CMD_BOT_HUB_MOVE, LANE_URGENT,
                                          (const unsigned char *)k, (int)strlen(k))
                         : NULL;
@@ -6114,13 +6721,12 @@ static void bot_move_act(hub_state_t *state, const char *by, const bot_config_t 
       reply_err(r, "bot.move_refused", "the bot's link is full", NULL);
       return;
     }
-    hub_log_info("[HUB] %s: moving bot %s to hub %s\n", by, who,
-                 p->friendly_name[0] ? p->friendly_name : p->uuid);
+    hub_log_info("[HUB] %s: moving bot %s to %s\n", by, who, hub_who(state, 'h', tu));
     reply_ok(r, "bot.moved");
     reply_kv(r, "bot", who);
     reply_kv(r, "kind", "hub");
     reply_kv(r, "from", hub_display_name(state));
-    reply_kv(r, "to", p->friendly_name[0] ? p->friendly_name : p->uuid);
+    reply_kv(r, "to", tn);
     return;
   }
   pool_srv_t s;
@@ -6138,6 +6744,15 @@ static void bot_move_act(hub_state_t *state, const char *by, const bot_config_t 
   if (strcmp(c->bot_irc_entry, s.uuid) == 0 && strcmp(c->bot_irc_link, "up") == 0) {
     snprintf(msg, sizeof(msg), "%.64s is already on %.64s", who, s.host);
     reply_err(r, "bot.move_refused", msg, NULL);
+    return;
+  }
+  /* maxperhost (plan §12): only a server its order names */
+  int place = 0, of = 0;
+  if (hub_pool_order_line(state, c->id, true) && !hub_pool_order_place(c->id, s.uuid, &place, &of)) {
+    bool set = false;
+    snprintf(msg, sizeof(msg), "%.64s cannot move to %.64s: that server has maxperhost (%d) bots "
+             "from its host", who, s.host, hub_pool_maxperhost(state, &set));
+    reply_err(r, "bot.move_refused", msg, "server order");
     return;
   }
   char pl[sizeof(c->id) + POOL_UUID_LEN + 2];
@@ -6245,7 +6860,9 @@ static bool admin_bot_move(hub_state_t *state, hub_client_t *client, const char 
     return admin_err(state, client, "bot.busy", "too many bot moves in flight",
                      "try again in a few seconds");
   }
-  char id[64], fwd[64 + 24 + 37 * 3 + 16 + sizeof(to) + 8];
+  char id[64];
+  char fwd[sizeof(id) + 24 + sizeof(state->hub_uuid) + sizeof(me->uuid) + sizeof(b->uuid) +
+           sizeof(kind) + sizeof(to) + 8];
   generate_request_id(id, sizeof(id));
   op_forward_seen_check_and_add(state, id);
   snprintf(fwd, sizeof(fwd), "%s|%lld|%s|%s|%s|%s|%s", id, (long long)time(NULL),
@@ -6282,8 +6899,8 @@ static void process_peer_bot_move_req(hub_state_t *state, hub_client_t *peer,
       !wire_field(payload, 1, ts, sizeof(ts)) || !wire_field(payload, 2, origin, sizeof(origin)) ||
       !wire_field(payload, 3, admin, sizeof(admin)) || !wire_field(payload, 4, bu, sizeof(bu)) ||
       !wire_field(payload, 5, kind, sizeof(kind)) || !wire_field(payload, 6, to, sizeof(to)) ||
-      !id[0] || !hub_upgrade_plan_field_ok(id) || !uuid_valid(origin) || !uuid_valid(admin) ||
-      !uuid_valid(bu) || !bot_move_kind_ok(kind, to)) {
+      !id[0] || !hub_upgrade_plan_field_ok(id) || !hub_uuid_valid(origin) || !hub_uuid_valid(admin) ||
+      !hub_uuid_valid(bu) || !bot_move_kind_ok(kind, to)) {
     hub_log_warning("[HUB] Malformed BOT_MOVE_REQ from peer %s\n", peer->ip);
     return;
   }
@@ -6361,7 +6978,7 @@ static void process_peer_bot_move_ans(hub_state_t *state, hub_client_t *peer,
   text = text ? strchr(text + 1, '|') : NULL;
   if (!text || !wire_field(payload, 0, id, sizeof(id)) ||
       !wire_field(payload, 1, origin, sizeof(origin)) || !id[0] ||
-      !hub_upgrade_plan_field_ok(id) || !uuid_valid(origin) ||
+      !hub_upgrade_plan_field_ok(id) || !hub_uuid_valid(origin) ||
       strlen(text + 1) > BOT_MOVE_ANS_MAX || !bot_move_ans_text_ok(text + 1)) {
     hub_log_warning("[HUB] Malformed BOT_MOVE_ANS from peer %s\n", peer->ip);
     return;
@@ -7165,6 +7782,18 @@ static bool admin_hub_show(hub_state_t *state, hub_client_t *client) {
   reply_kv(&r, "key", pub_b64);
   reply_kv(&r, "fp", fp);
   reply_kv(&r, "ssh_fp", ssh_fp);
+  if (state->net_id[0]) { /* 2.5.5 network id */
+    reply_kv(&r, "net_id", state->net_id);
+    reply_kv(&r, "net_state", state->net_sealed ? "sealed" : "provisional");
+  }
+  {
+    int held = 0;
+    for (int i = 0; i < state->client_count; i++)
+      if (state->clients[i]->type == CLIENT_BOT &&
+          (state->clients[i]->foreign_hold || state->clients[i]->net_mismatch))
+        held++;
+    if (held) reply_kvi(&r, "bots_held", held);
+  }
   reply_kvi(&r, "peers_up", peers_up);
   reply_kvi(&r, "peers", state->peer_count);
   if (hubs > 0) {
@@ -7919,6 +8548,167 @@ static bool pool_effects(hub_state_t *state, hub_client_t *client, reply_t *r) {
   return send_reply(state, client, r);
 }
 
+/* A hub add payload, IP:PORT:UUID:NAME:PUBKEY_B64 ("[v6]:PORT:..." for an
+ * IPv6 address); UUID and NAME may be empty.  false = no address or port.
+ * ip holds 256 bytes, uuid and name 64, pubkey_b64 128. */
+static bool peer_payload_parse(const char *payload, char *ip, int *port, char *uuid,
+                               char *name, char *pubkey_b64) {
+  int args = 0;
+  *port = 0;
+  ip[0] = uuid[0] = name[0] = pubkey_b64[0] = '\0';
+  const char *rest = NULL;   /* PORT:UUID:NAME:KEY */
+  if (payload && payload[0] == '[') {
+    const char *rb = strchr(payload, ']');
+    size_t il = rb ? (size_t)(rb - payload - 1) : 0;
+    if (rb && rb[1] == ':' && il > 0 && il < 256) {
+      memcpy(ip, payload + 1, il);
+      ip[il] = '\0';
+      rest = rb + 2;
+    }
+  } else if (payload) {
+    const char *c = strchr(payload, ':');
+    size_t il = c ? (size_t)(c - payload) : 0;
+    if (c && il > 0 && il < 256) {
+      memcpy(ip, payload, il);
+      ip[il] = '\0';
+      rest = c + 1;
+    }
+  }
+  if (rest) {
+    int n = sscanf(rest, "%d:%63[^:]:%63[^:]:%127s", port, uuid, name, pubkey_b64);
+    args = n > 0 ? 1 + n : 1;
+  }
+  if (args < 2) return false;
+  /* sscanf stops at an empty field: "ip:port::name:key" leaves the uuid
+   * unread, so a missing one is read again field by field */
+  if (args < 5) {
+    char f[4][256];
+    for (int k = 0; k < 4; k++) f[k][0] = '\0';
+    const char *fs = rest;
+    for (int k = 0; k < 4 && fs; k++) {
+      const char *c = k < 3 ? strchr(fs, ':') : NULL;
+      size_t l = c ? (size_t)(c - fs) : strlen(fs);
+      snprintf(f[k], sizeof(f[k]), "%.*s", (int)(l < 255 ? l : 255), fs);
+      fs = c ? c + 1 : NULL;
+    }
+    snprintf(uuid, 64, "%.63s", f[1]);
+    snprintf(name, 64, "%.63s", f[2]);
+    snprintf(pubkey_b64, 128, "%.127s", f[3]);
+  }
+  return true;
+}
+
+/* console `network show` / `network join` (CMD_ADMIN_NETWORK, 2.5.5 plan §6).
+ * show: this hub's network id and state, the known-hub set, the bots held on
+ * this hub.  join|<hex>|<hub add payload>: only a hub with no peers, no bots
+ * and no revoked bots; its synced store is dropped (admins, channels,
+ * servers, settings -- the network's arrive on the first full sync) and it
+ * waits for <hex> on the first link, as -setup's "not the first hub". */
+static bool admin_network(hub_state_t *state, hub_client_t *client, const char *payload) {
+  reply_t r;
+  if (!payload || !payload[0] || !strcmp(payload, "show")) {
+    reply_init(&r);
+    reply_ok(&r, "network.show");
+    reply_kv(&r, "id", state->net_id);
+    reply_kv(&r, "state", state->net_id[0] ? (state->net_sealed ? "sealed" : "provisional")
+                          : state->net_join[0] ? "joining" : "none");
+    reply_kvi(&r, "id_ts", (long long)state->net_id_ts);
+    if (state->net_join[0]) {
+      reply_kv(&r, "join", state->net_join);
+      reply_kvi(&r, "join_ts", (long long)state->net_join_ts);
+    }
+    reply_kvi(&r, "peers", state->peer_count);
+    reply_kvi(&r, "bots", state->bot_count);
+    reply_kvi(&r, "revoked", state->revoked_count);
+    reply_kvi(&r, "users", state->user_record_count);
+    int held = 0;
+    for (int i = 0; i < state->client_count; i++) {
+      const hub_client_t *c = state->clients[i];
+      held += c->type == CLIENT_BOT && c->authenticated && (c->foreign_hold || c->net_mismatch);
+    }
+    reply_kvi(&r, "held", held);
+    int live = 0;
+    for (int i = 0; i < state->known_hub_count; i++) live += !state->known_hubs[i].gone;
+    reply_kvi(&r, "known", live); /* before the records */
+    time_t now = time(NULL);
+    for (int i = 0; i < state->known_hub_count; i++) {
+      const known_hub_t *k = &state->known_hubs[i];
+      if (k->gone) continue; /* removed: hub del or a key change */
+      const char *word = NULL;
+      const char *nm = k->uuid[0] ? who_name(state, 'h', k->uuid, &word) : NULL;
+      reply_rec(&r, "hub");
+      reply_kv(&r, "fp", k->fp);
+      reply_kv(&r, "uuid", k->uuid);
+      if (nm) reply_kv(&r, "name", nm);
+      reply_kvb(&r, "self", !strcmp(k->uuid, state->hub_uuid));
+      reply_kvi(&r, "ts", (long long)k->ts);
+      reply_kvi(&r, "expires", (long long)(k->ts + KNOWN_HUB_TTL - now));
+    }
+    for (int i = 0; i < state->client_count; i++) {
+      const hub_client_t *c = state->clients[i];
+      if (c->type != CLIENT_BOT || !c->authenticated || !(c->foreign_hold || c->net_mismatch))
+        continue;
+      reply_rec(&r, "held");
+      reply_kv(&r, "who", hub_who_client(state, c));
+      reply_kv(&r, "why", c->net_mismatch ? "other network" : "unknown hub");
+    }
+    return send_reply(state, client, &r);
+  }
+  if (strncmp(payload, "join|", 5) != 0)
+    return admin_err(state, client, "network.usage", "network show or network join", "help network");
+  char hex[NETID_HEX_LEN + 2] = "";
+  const char *rest = payload + 5;
+  const char *bar = strchr(rest, '|');
+  if (!bar || bar - rest != NETID_HEX_LEN)
+    return admin_err(state, client, "network.bad_id", "a network id is 32 hex digits",
+                     "network show on a hub of that network");
+  memcpy(hex, rest, NETID_HEX_LEN);
+  hex[NETID_HEX_LEN] = '\0';
+  for (char *p = hex; *p; p++) *p = (char)tolower((unsigned char)*p);
+  if (!hub_netid_valid(hex))
+    return admin_err(state, client, "network.bad_id", "a network id is 32 hex digits",
+                     "network show on a hub of that network");
+  if (!strcmp(hex, state->net_id))
+    return admin_err(state, client, "network.same", "this hub is already in that network", NULL);
+  if (state->peer_count > 0 || state->bot_count > 0 || state->revoked_count > 0) {
+    char m[200];
+    snprintf(m, sizeof(m), "this hub has %d hub%s and %d bot%s (%d revoked): only an empty hub "
+             "joins; re-create it (-setup) to join another network",
+             state->peer_count, state->peer_count == 1 ? "" : "s", state->bot_count,
+             state->bot_count == 1 ? "" : "s", state->revoked_count);
+    return admin_err(state, client, "network.not_empty", m, "network show");
+  }
+  char ip[256], uuid[64], name[64], key[128], msg[256];
+  int port = 0;
+  if (!peer_payload_parse(bar + 1, ip, &port, uuid, name, key))
+    return admin_err(state, client, "peer.usage", "network join needs a hub's address and port",
+                     "network join <netid> <ip> <port> <uuid> <name|-> <key>");
+  const char *code = NULL, *hint = NULL;
+  if (!hub_peer_add(state, ip, port, uuid, name, key, &code, msg, sizeof(msg), &hint))
+    return admin_err(state, client, code, msg, hint);
+  /* the synced store goes: what the network holds replaces it on the first
+   * full sync, and nothing made here leaks into it */
+  state->global_entry_count = 0;
+  hub_global_reindex(state);
+  state->chan_learned_count = 0;
+  state->user_record_count = 0;
+  state->mask_record_count = 0;
+  state->uflag_record_count = 0;
+  state->uchan_record_count = 0;
+  state->cron_rec_count = 0;
+  state->opt_flags[0] = '\0';
+  state->opt_flags_ts = 0;
+  state->bot_cron_ts = state->hub_cron_ts = 0;
+  hub_netid_join_reset(state, hex);
+  hub_config_write(state);
+  reply_init(&r);
+  reply_ok(&r, "network.join");
+  reply_kv(&r, "id", hex);
+  reply_kv(&r, "via", name[0] ? name : ip);
+  reply_kvi(&r, "port", port);
+  return send_reply(state, client, &r);
+}
+
 static bool admin_pool(hub_state_t *state, hub_client_t *client, const char *payload) {
   char sub[16] = "", what[POOL_HOST_MAX + 16] = "", kv[256] = "";
   if (!payload || !wire_field(payload, 0, sub, sizeof(sub)))
@@ -7946,7 +8736,28 @@ static bool admin_pool(hub_state_t *state, hub_client_t *client, const char *pay
       const config_entry_t *e = &state->global_entries[i];
       count += e->key[0] == 'S' && !e->key[1] && pool_srv_parse(e->value, &s) && !s.deleted;
     }
+    {
+      /* the caps (plan §12): before the records */
+      const hub_pool_caps_t *cp = hub_pool_caps();
+      bool set = false;
+      reply_kvi(&r, "maxperhost", hub_pool_maxperhost(state, &set));
+      reply_kvb(&r, "mph_set", set);
+      reply_kvi(&r, "orderbots", cp->bots);
+      reply_kvi(&r, "room", cp->room);
+      reply_kvi(&r, "over", cp->over);
+      reply_kvi(&r, "unplaced", cp->unplaced);
+    }
     reply_kvi(&r, "count", count); /* before the records: a kv after one lands in it */
+    {
+      const hub_pool_caps_t *cp = hub_pool_caps();
+      for (int i = 0; i < cp->nhosts; i++) {
+        reply_rec(&r, "host");
+        reply_kv(&r, "origin", cp->hosts[i].origin);
+        reply_kvi(&r, "bots", cp->hosts[i].bots);
+        reply_kvi(&r, "unplaced", cp->hosts[i].unplaced);
+        reply_kvi(&r, "servers", cp->servers);
+      }
+    }
     for (int i = 0; i < state->global_entry_count; i++) {
       const config_entry_t *e = &state->global_entries[i];
       pool_srv_t s;
@@ -7961,6 +8772,13 @@ static bool admin_pool(hub_state_t *state, hub_client_t *client, const char *pay
       reply_kvi(&r, "up", up);
       reply_kvi(&r, "connecting", conn);
       reply_kvi(&r, "assigned", hub_pool_order_first_count(s.uuid));
+      {
+        /* NETWORK column: the name of the network this server is in */
+        pool_net_t sn;
+        time_t sn_ts;
+        hub_pool_net_get(state, s.net_id, &sn, &sn_ts);
+        if (sn.name[0]) reply_kv(&r, "network", sn.name);
+      }
       reply_kvi(&r, "ts", (long long)e->timestamp);
     }
     return send_reply(state, client, &r);
@@ -7973,6 +8791,11 @@ static bool admin_pool(hub_state_t *state, hub_client_t *client, const char *pay
     reply_kv(&r, "name", net.name);
     reply_kv(&r, "aliases", net.aliases);
     reply_kvi(&r, "pace", net.pace_gap);
+    {
+      bool set = false;
+      reply_kvi(&r, "maxperhost", hub_pool_maxperhost(state, &set));
+      reply_kvb(&r, "mph_set", set);
+    }
     reply_kvi(&r, "usable", hub_pool_eligible_count(state, POOL_DEFAULT_NET));
     reply_kvi(&r, "idle", hub_pool_idle_bots(state));
     {
@@ -7987,10 +8810,21 @@ static bool admin_pool(hub_state_t *state, hub_client_t *client, const char *pay
 
   if (!strcmp(sub, "netset")) {
     const char *k = what; /* netset|<k=v,...> */
-    if (!k[0] || !pool_kv_known(k, "name alias pace"))
+    if (!k[0] || !pool_kv_known(k, "name alias pace maxperhost"))
       return admin_err(state, client, "pool.usage",
-                       "network set name=<NETWORK>, alias=<a,b,...> or pace=<0-600>",
-                       "help network set");
+                       "server network set name=<NETWORK>, alias=<a,b,...>, pace=<0-600> or "
+                       "maxperhost=<0-100>",
+                       "help server network set");
+    /* maxperhost= rides hs| (a mesh-wide setting), not N|: 2.5.4 reads N|
+     * by its exact field count. */
+    char mv[16];
+    int mph = -1;
+    bool have_mph = pool_kv(k, "maxperhost", mv, sizeof(mv));
+    if (have_mph && !pool_num(mv, 0, POOL_MAX_MAX, &mph))
+      return admin_err(state, client, "pool.bad_value",
+                       "maxperhost is 0 to 100 bots of one host on one server (0 = no cap)", NULL);
+    bool net_change = pool_kv(k, "name", mv, sizeof(mv)) || pool_kv(k, "alias", mv, sizeof(mv)) ||
+                      pool_kv(k, "pace", mv, sizeof(mv));
     char nv[POOL_NET_NAME_MAX + 2], v[sizeof(net.aliases)];
     if (pool_kv(k, "name", nv, sizeof(nv))) {
       if (!pool_net_name_ok(nv))
@@ -8014,14 +8848,25 @@ static bool admin_pool(hub_state_t *state, hub_client_t *client, const char *pay
       return admin_err(state, client, "pool.bad_value",
                        "pace is 0 to 600 seconds (0 = no pacing)", NULL);
     net.deleted = false;
-    if (!hub_pool_net_put(state, &net))
+    if (net_change && !hub_pool_net_put(state, &net))
       return admin_err(state, client, "pool.bad_value", "not a valid network record", NULL);
+    if (have_mph) {
+      hub_gsetting_set(state, "maxperhost", mph);
+      char line[HS_LINE_MAX];
+      if (hub_gsetting_format(state, "maxperhost", line, sizeof(line)) > 0)
+        hub_broadcast_sync_to_peers(state, line, -1);
+      hub_log_info("[POOL] maxperhost set to %d by %s\n", mph, hub_who_client(state, client));
+    }
     reply_init(&r);
     reply_ok(&r, "pool.netset");
     reply_kv(&r, "net", net.net_id);
     reply_kv(&r, "name", net.name);
     reply_kv(&r, "aliases", net.aliases);
     reply_kvi(&r, "pace", net.pace_gap);
+    {
+      bool set = false;
+      reply_kvi(&r, "maxperhost", hub_pool_maxperhost(state, &set));
+    }
     return pool_effects(state, client, &r);
   }
 
@@ -8052,6 +8897,7 @@ static bool admin_pool(hub_state_t *state, hub_client_t *client, const char *pay
         reply_kv(&r, "first", fs.host);
         reply_kvi(&r, "first_port", fs.port);
       }
+      reply_kvb(&r, "unplaced", !first[0]);
       reply_kvi(&r, "slot", slot);
       reply_kvi(&r, "slots", slots);
       reply_kv(&r, "link", w);
@@ -8059,7 +8905,7 @@ static bool admin_pool(hub_state_t *state, hub_client_t *client, const char *pay
         reply_kv(&r, "on", cs.host);
         reply_kvi(&r, "on_port", cs.port);
       }
-      reply_kvi(&r, "off", strcmp(w, "up") == 0 && cur[0] && strcmp(cur, first) != 0);
+      reply_kvi(&r, "off", strcmp(w, "up") == 0 && cur[0] && first[0] && strcmp(cur, first) != 0);
       shown++;
     }
     if (what[0] && !shown)
@@ -8071,10 +8917,12 @@ static bool admin_pool(hub_state_t *state, hub_client_t *client, const char *pay
   if (!strcmp(sub, "rebalance")) {
     /* rebalance|[force|stop]: preview, start the waves, or stop them */
     static char ids[MAX_BOTS][64];
-    int n = hub_pool_order_bots(ids, MAX_BOTS), off = 0;
+    int n = hub_pool_order_bots(ids, MAX_BOTS), off = 0, leave = 0;
     for (int i = 0; i < n; i++) {
       char cur[POOL_UUID_LEN + 1], first[POOL_UUID_LEN + 1];
-      off += rebalance_off_first(state, ids[i], cur, sizeof(cur), first, sizeof(first));
+      bool o = rebalance_off_first(state, ids[i], cur, sizeof(cur), first, sizeof(first));
+      off += o;
+      leave += o && !first[0];
     }
     reply_init(&r);
     if (!strcmp(what, "stop")) {
@@ -8104,6 +8952,7 @@ static bool admin_pool(hub_state_t *state, hub_client_t *client, const char *pay
                        "help server rebalance");
     }
     reply_kvi(&r, "off", off);
+    reply_kvi(&r, "leave", leave);
     reply_kvi(&r, "bots", n);
     reply_kvi(&r, "pace", net.pace_gap);
     if (g_rebal.active) {
@@ -8395,6 +9244,8 @@ static bool mf_payload_mutates(int cmd, const char *payload) {
                         strncmp(payload, "order|", 6) != 0 && strcmp(payload, "rebalance|") != 0);
   case CMD_ADMIN_NET_SET:
     return payload && payload[0];
+  case CMD_ADMIN_NETWORK:
+    return payload && strncmp(payload, "join|", 5) == 0;
   default:
     return true;
   }
@@ -8461,6 +9312,8 @@ static char admin_flag_needed(hub_state_t *state, const hub_user_record_t *me, i
     return mf_payload_mutates(cmd, payload) ? 'c' : 0;
   case CMD_ADMIN_POOL:
     return mf_payload_mutates(cmd, payload) ? 's' : 0;
+  case CMD_ADMIN_NETWORK:
+    return payload && strncmp(payload, "join|", 5) == 0 ? 'a' : 0;
   case CMD_ADMIN_UPGRADE_NET:
     return 'u';
   case CMD_ADMIN_UPGRADE_STATUS:
@@ -9180,7 +10033,7 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
       return admin_err(state, client, "bot.usage",
                        "bot add needs a nick, a uuid and a key",
                        "bot add <nick> <uuid> <key>");
-    if (!uuid_valid(uuid_in))
+    if (!hub_uuid_valid(uuid_in))
       return admin_err(state, client, "bot.bad_uuid", "that is not a valid uuid",
                        "8-4-4-4-12 hex digits");
     if (strlen(pubkey_in) != COMBINED_KEY_B64) {
@@ -9359,105 +10212,19 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
      * comes bracketed, "[v6]:PORT:UUID:NAME:KEY" (the console wraps it). */
     char ip[256] = "", uuid[64] = "", name[64] = "", pubkey_b64[128] = "";
     int port = 0;
-    int args = 0;
-    const char *rest = NULL;   /* PORT:UUID:NAME:KEY */
-    if (payload && payload[0] == '[') {
-      const char *rb = strchr(payload, ']');
-      size_t il = rb ? (size_t)(rb - payload - 1) : 0;
-      if (rb && rb[1] == ':' && il > 0 && il < sizeof(ip)) {
-        memcpy(ip, payload + 1, il);
-        ip[il] = '\0';
-        rest = rb + 2;
-      }
-    } else if (payload) {
-      const char *c = strchr(payload, ':');
-      size_t il = c ? (size_t)(c - payload) : 0;
-      if (c && il > 0 && il < sizeof(ip)) {
-        memcpy(ip, payload, il);
-        ip[il] = '\0';
-        rest = c + 1;
-      }
-    }
-    if (rest) {
-      int n = sscanf(rest, "%d:%63[^:]:%63[^:]:%127s", &port, uuid, name, pubkey_b64);
-      args = n > 0 ? 1 + n : 1;
-    }
-    if (args < 2)
+    if (!peer_payload_parse(payload, ip, &port, uuid, name, pubkey_b64))
       return admin_err(state, client, "peer.usage", "hub add needs an address and a port",
                        "hub add <ip> <port> <uuid> <name|-> <key>");
-    /* sscanf stops at an empty field: "ip:port::name:key" leaves the uuid
-     * unread, so a missing one is read again field by field */
-    if (args < 5) {
-      char f[4][256];
-      for (int k = 0; k < 4; k++) f[k][0] = '\0';
-      const char *fs = rest;
-      for (int k = 0; k < 4 && fs; k++) {
-        const char *c = k < 3 ? strchr(fs, ':') : NULL;
-        size_t l = c ? (size_t)(c - fs) : strlen(fs);
-        snprintf(f[k], sizeof(f[k]), "%.*s", (int)(l < 255 ? l : 255), fs);
-        fs = c ? c + 1 : NULL;
-      }
-      snprintf(uuid, sizeof(uuid), "%.63s", f[1]);
-      snprintf(name, sizeof(name), "%.63s", f[2]);
-      snprintf(pubkey_b64, sizeof(pubkey_b64), "%.127s", f[3]);
-    }
-    /* An IP literal, v4 or v6, kept in canonical text: the dial never
-     * resolves names (it runs on the event loop). */
     {
-      char canon[HUB_IP_TEXT_MAX];
-      if (!hub_ip_canon(ip, canon, sizeof(canon))) {
-        snprintf(msg, sizeof(msg), "%.64s is not an IPv4 or IPv6 address", ip);
-        return admin_err(state, client, "peer.bad_address", msg,
-                         "hub add <ip> <port> <uuid> <name|-> <key>");
-      }
-      snprintf(ip, sizeof(ip), "%s", canon);
+      const char *code = NULL, *hint = NULL;
+      if (!hub_peer_add(state, ip, port, uuid, name, pubkey_b64, &code, msg, sizeof(msg),
+                        &hint))
+        return admin_err(state, client, code, msg, hint);
     }
-    if (port < 1 || port > 65535)
-      return admin_err(state, client, "peer.bad_port", "port must be 1-65535", NULL);
-    /* A duplicate is named as such even on a full table: "max peers" would
-     * send the admin looking for a slot the add never needed. */
-    for (int i = 0; uuid[0] && i < state->peer_count; i++)
-      if (state->peers[i].uuid[0] && strcmp(state->peers[i].uuid, uuid) == 0) {
-        snprintf(msg, sizeof(msg), "a hub with that uuid is already linked (#%d %.63s)",
-                 i + 1, state->peers[i].friendly_name[0] ? state->peers[i].friendly_name
-                                                          : state->peers[i].ip);
-        return admin_err(state, client, "peer.exists", msg, "hub list");
-      }
-    if (state->peer_count >= MAX_PEERS) {
-      snprintf(msg, sizeof(msg), "hub table full (MAX_PEERS = %d)", MAX_PEERS);
-      return admin_err(state, client, "peer.full", msg, "hub del to make room");
-    }
-    if (!pubkey_b64[0])
-      return admin_err(state, client, "peer.no_key", "a hub needs its public key",
-                       "the 88-character key from that hub's hub show");
+    hub_peer_config_t *np = &state->peers[state->peer_count - 1];
     unsigned char key[COMBINED_KEY_LEN];
-    {
-      int dec_len = 0;
-      unsigned char *dec = base64_decode(pubkey_b64, &dec_len);
-      bool ok = dec && dec_len == COMBINED_KEY_LEN;
-      if (ok) memcpy(key, dec, COMBINED_KEY_LEN);
-      if (dec) {
-        secure_wipe(dec, (size_t)(dec_len > 0 ? dec_len : 0));
-        free(dec);
-      }
-      if (!ok)
-        return admin_err(state, client, "peer.bad_key",
-                         "the key must be 88 base64 characters of a 64-byte public key",
-                         "the key from that hub's hub show");
-    }
-    hub_peer_config_t *np = &state->peers[state->peer_count];
-    memset(np, 0, sizeof(*np));
-    snprintf(np->ip, sizeof(np->ip), "%.63s", ip);
-    np->port = port;
-    if (uuid[0]) snprintf(np->uuid, sizeof(np->uuid), "%s", uuid);
-    if (name[0]) snprintf(np->friendly_name, sizeof(np->friendly_name), "%s", name);
-    memcpy(np->ed_pub, key, ED25519_KEY_LEN);
-    memcpy(np->x25519_pub, key + ED25519_KEY_LEN, X25519_KEY_LEN);
-    np->has_pubkey = true;
-    np->connected = false;
-    np->fd = -1;
-    state->peer_count++;
-    state->config_dirty = true;
+    memcpy(key, np->ed_pub, ED25519_KEY_LEN);
+    memcpy(key + ED25519_KEY_LEN, np->x25519_pub, X25519_KEY_LEN);
     char fp[KEY_FP_LEN + 1];
     hub_crypto_key_fingerprint(key, fp);
     reply_t r;
@@ -9497,6 +10264,9 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
       state->peers[j] = state->peers[j + 1];
     state->peer_count--;
     state->config_dirty = true;
+    hub_netid_peers_changed(state);
+    /* its key leaves the known-hub set (unless a hub still peers with it) */
+    if (gone.has_pubkey) hub_netid_key_gone(state, gone.ed_pub, gone.uuid);
     reply_t r;
     reply_init(&r);
     reply_ok(&r, "peer.removed");
@@ -9536,7 +10306,12 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
     }
     hub_peer_config_t *p = &state->peers[pi];
     char old_fp[KEY_FP_LEN + 1] = "", fp[KEY_FP_LEN + 1];
-    if (p->has_pubkey) peer_key_fp(p, old_fp);
+    unsigned char old_ed[ED25519_KEY_LEN];
+    bool had_key = p->has_pubkey;
+    if (had_key) {
+      peer_key_fp(p, old_fp);
+      memcpy(old_ed, p->ed_pub, ED25519_KEY_LEN);
+    }
     memcpy(p->ed_pub, dec, ED25519_KEY_LEN);
     memcpy(p->x25519_pub, dec + ED25519_KEY_LEN, X25519_KEY_LEN);
     p->has_pubkey = true;
@@ -9544,6 +10319,10 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
     free(dec);
     peer_key_fp(p, fp);
     state->config_dirty = true;
+    hub_netid_peers_changed(state);
+    /* the old key leaves the known-hub set (unless a hub still uses it) */
+    if (had_key && memcmp(old_ed, p->ed_pub, ED25519_KEY_LEN) != 0)
+      hub_netid_key_gone(state, old_ed, p->uuid);
     hub_log_info("[HUB] %s pubkey set by %s\n", p->uuid[0] ? hub_who(state, 'h', p->uuid) : p->ip,
                  hub_who_client(state, client));
     char uuid[64], name[64];
@@ -9719,6 +10498,8 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
     return admin_ban(state, client, payload);
   case CMD_ADMIN_POOL:
     return admin_pool(state, client, payload);
+  case CMD_ADMIN_NETWORK:
+    return admin_network(state, client, payload);
   case CMD_ADMIN_NET_SET:
     return admin_net_set(state, client, payload);
   case CMD_ADMIN_SET_SSH:
@@ -10067,6 +10848,21 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
       reply_kvu(&r, "heals", p->c_heals);
       reply_kvu(&r, "jumps", p->c_jumps);
       reply_kvu(&r, "drops", p->c_purges);
+      reply_rec(&r, "p2d"); /* G1 detail */
+      reply_kvu(&r, "items", p->c_items);
+      reply_kvu(&r, "applied", p->c_dapplied);
+      reply_kvu(&r, "relays", p->c_drelays);
+      reply_kvu(&r, "snaps", p->c_dsnaps);
+      reply_kvu(&r, "complete", p->c_dsnap_ok);
+      reply_kvu(&r, "pulls", p->c_dpulls);
+      reply_kvu(&r, "digests", p->c_ddigests);
+      reply_kvu(&r, "keys", p->c_keys);
+      reply_kvu(&r, "heals", p->c_dheals);
+      reply_kvu(&r, "dups", p->c_ddups);
+      reply_kvu(&r, "stale", p->c_dstale);
+      reply_kvu(&r, "bad", p->c_dbad);
+      reply_kvu(&r, "storms", p->c_dstorms);
+      reply_kvu(&r, "views", p->c_dviews);
     }
     /* Client load and the maintenance countdowns (hub_maintenance). */
     time_t now = time(NULL);
@@ -12421,7 +13217,7 @@ static bool console_admin_op(int cmd) {
   case CMD_ADMIN_INVITE_USER:     case CMD_ADMIN_KICK_USER:
   case CMD_ADMIN_CHAN_MODE:       case CMD_ADMIN_CHAN_SET:
   case CMD_ADMIN_BAN:             case CMD_ADMIN_NET_SET:
-  case CMD_ADMIN_POOL:
+  case CMD_ADMIN_POOL:          case CMD_ADMIN_NETWORK:
   case CMD_ADMIN_SET_SSH:
   case CMD_ADMIN_UPGRADE_NET:     case CMD_ADMIN_UPGRADE_STATUS:
   case CMD_ADMIN_BOT_RESYNC:
@@ -12438,6 +13234,7 @@ static bool console_admin_op(int cmd) {
  * that lifts a freeze a crashed run left behind. */
 static bool hub_admin_cmd_mutates_config(int cmd) {
   switch (cmd) {
+  case CMD_ADMIN_NETWORK: /* join only: mf_payload_mutates */
   case CMD_ADMIN_DEL:
   case CMD_ADMIN_REGEN_KEYS:
   case CMD_ADMIN_ADD_PEER:
@@ -13737,7 +14534,7 @@ static void process_peer_bot_move(hub_state_t *state, hub_client_t *peer, const 
   char id[64] = "", ts[24] = "", target[64] = "";
   if (!wire_field(payload, 0, id, sizeof(id)) || !wire_field(payload, 1, ts, sizeof(ts)) ||
       !wire_field(payload, 2, target, sizeof(target)) || !id[0] ||
-      !hub_upgrade_plan_field_ok(id) || !uuid_valid(target)) {
+      !hub_upgrade_plan_field_ok(id) || !hub_uuid_valid(target)) {
     hub_log_warning("[HUB] Malformed BOT_MOVE from peer %s\n", peer->ip);
     return;
   }
@@ -13754,11 +14551,14 @@ static void process_peer_bot_move(hub_state_t *state, hub_client_t *peer, const 
  * pace gap has passed.  Only the hub where it was typed drives it; it ends
  * there with that hub. */
 
-/* A bot up on IRC on an entry that is not its first: true, and both. */
+/* A bot up on IRC on an entry that is not its first: true, and both.  An
+ * unplaced bot (no server under maxperhost, plan §12) up on IRC is off too,
+ * with first "": force takes it off IRC. */
 static bool rebalance_off_first(const hub_state_t *state, const char *uuid, char *cur, size_t ccap,
                                 char *first, size_t fcap) {
   if (!hub_pool_order_first(uuid, first, fcap, NULL, NULL)) return false;
   const char *w = hub_pool_bot_link(state, uuid, cur, ccap);
+  if (!first[0]) return strcmp(w, "up") == 0;
   return strcmp(w, "up") == 0 && cur[0] && strcmp(cur, first) != 0;
 }
 
@@ -13777,15 +14577,18 @@ void hub_rebalance_tick(hub_state_t *state, time_t now) {
   time_t nts;
   hub_pool_net_get(state, POOL_DEFAULT_NET, &net, &nts);
   if (rb->wn) {
-    /* back = up on its first server again */
+    /* back = up on its first server again (an unplaced bot: off IRC) */
     bool back = true;
     for (int i = 0; i < rb->wn && back; i++) {
       char cur[POOL_UUID_LEN + 1], first[POOL_UUID_LEN + 1];
-      back = !rebalance_off_first(state, rb->wave[i], cur, sizeof(cur), first, sizeof(first)) &&
-             strcmp(hub_pool_bot_link(state, rb->wave[i], cur, sizeof(cur)), "up") == 0;
+      bool off = rebalance_off_first(state, rb->wave[i], cur, sizeof(cur), first, sizeof(first));
+      bool up = strcmp(hub_pool_bot_link(state, rb->wave[i], cur, sizeof(cur)), "up") == 0;
+      back = !off && (up || !first[0]);
     }
     long long since = (long long)(now - rb->wave_at);
-    if (since < net.pace_gap || since < 2 || (!back && since < REBALANCE_WAVE_WAIT)) return;
+    /* after bots left, the orders that open up need a recompute and a push */
+    int settle = rb->leave_wave ? ORDER_SETTLE_AFTER_LEAVE : 2;
+    if (since < net.pace_gap || since < settle || (!back && since < REBALANCE_WAVE_WAIT)) return;
     rb->wn = 0;
   }
   static char ids[MAX_BOTS][64];
@@ -13794,19 +14597,25 @@ void hub_rebalance_tick(hub_state_t *state, time_t now) {
   if (size < 1) size = 1;
   if (size > REBALANCE_WAVE_MAX) size = REBALANCE_WAVE_MAX;
   char origins[REBALANCE_WAVE_MAX][MAX_MASK_LEN];
-  for (int i = 0; i < n && rb->wn < size; i++) {
-    char cur[POOL_UUID_LEN + 1], first[POOL_UUID_LEN + 1], org[MAX_MASK_LEN];
-    if (!rebalance_off_first(state, ids[i], cur, sizeof(cur), first, sizeof(first))) continue;
-    bool again = false;
-    for (int k = 0; k < rb->ndone && !again; k++) again = strcmp(rb->done[k], ids[i]) == 0;
-    if (again) continue; /* moved once and still off: its first is not taking it */
-    hub_pool_bot_origin(state, ids[i], org, sizeof(org));
-    bool dup = false;
-    for (int k = 0; k < rb->wn && !dup; k++) dup = org[0] && strcmp(origins[k], org) == 0;
-    if (dup) continue;
-    snprintf(origins[rb->wn], sizeof(origins[0]), "%s", org);
-    memcpy(rb->wave[rb->wn++], ids[i], sizeof(rb->wave[0]));
-  }
+  /* unplaced bots leave first (they free the room the others move into;
+   * leaving is no connect burst, so any number per host); then the moves */
+  rb->leave_wave = false;
+  for (int pass = 0; pass < 2 && !rb->wn; pass++)
+    for (int i = 0; i < n && rb->wn < size; i++) {
+      char cur[POOL_UUID_LEN + 1], first[POOL_UUID_LEN + 1], org[MAX_MASK_LEN];
+      if (!rebalance_off_first(state, ids[i], cur, sizeof(cur), first, sizeof(first))) continue;
+      if ((pass == 0) != !first[0]) continue;
+      bool again = false;
+      for (int k = 0; k < rb->ndone && !again; k++) again = strcmp(rb->done[k], ids[i]) == 0;
+      if (again) continue; /* moved once and still off: its first is not taking it */
+      hub_pool_bot_origin(state, ids[i], org, sizeof(org));
+      bool dup = false;
+      for (int k = 0; k < rb->wn && !dup && pass; k++) dup = org[0] && strcmp(origins[k], org) == 0;
+      if (dup) continue;
+      snprintf(origins[rb->wn], sizeof(origins[0]), "%s", org);
+      memcpy(rb->wave[rb->wn++], ids[i], sizeof(rb->wave[0]));
+      rb->leave_wave = pass == 0;
+    }
   if (!rb->wn) {
     hub_log_info("[POOL] Rebalance by %s done: %d bot%s moved in %d wave%s\n", rb->by, rb->moved,
                  rb->moved == 1 ? "" : "s", rb->waves, rb->waves == 1 ? "" : "s");
@@ -13814,8 +14623,12 @@ void hub_rebalance_tick(hub_state_t *state, time_t now) {
     return;
   }
   for (int i = 0; i < rb->wn; i++) {
-    hub_log_info("[POOL] Rebalance wave %d: moving %s to its first server\n", rb->waves + 1,
-                 hub_who(state, 'b', rb->wave[i]));
+    if (rb->leave_wave)
+      hub_log_info("[POOL] Rebalance wave %d: taking %s off IRC (unplaced under maxperhost)\n",
+                   rb->waves + 1, hub_who(state, 'b', rb->wave[i]));
+    else
+      hub_log_info("[POOL] Rebalance wave %d: moving %s to its first server\n", rb->waves + 1,
+                   hub_who(state, 'b', rb->wave[i]));
     bot_move(state, rb->wave[i]);
     if (rb->ndone < MAX_BOTS) memcpy(rb->done[rb->ndone++], rb->wave[i], sizeof(rb->done[0]));
   }
@@ -13829,7 +14642,7 @@ static void process_peer_cfg_resync(hub_state_t *state, hub_client_t *peer, cons
   char id[64] = "", ts[24] = "", target[64] = "";
   if (!wire_field(payload, 0, id, sizeof(id)) || !wire_field(payload, 1, ts, sizeof(ts)) ||
       !wire_field(payload, 2, target, sizeof(target)) || !id[0] ||
-      !hub_upgrade_plan_field_ok(id) || (strcmp(target, "*") != 0 && !uuid_valid(target))) {
+      !hub_upgrade_plan_field_ok(id) || (strcmp(target, "*") != 0 && !hub_uuid_valid(target))) {
     hub_log_warning("[HUB] Malformed CFG_RESYNC from peer %s\n", peer->ip);
     return;
   }
@@ -15180,7 +15993,7 @@ static void rollcall_end(hub_state_t *state, hub_rollcall_t *rc) {
 static void process_hub_rollcall(hub_state_t *state, hub_client_t *peer, const char *payload) {
   char id[ROLLCALL_ID_LEN] = "", origin[64] = "", ts[24] = "";
   if (!wire_field(payload, 0, id, sizeof(id)) || !wire_field(payload, 1, origin, sizeof(origin)) ||
-      !wire_field(payload, 2, ts, sizeof(ts)) || !rc_id_ok(id) || !uuid_valid(origin)) {
+      !wire_field(payload, 2, ts, sizeof(ts)) || !rc_id_ok(id) || !hub_uuid_valid(origin)) {
     hub_log_warning("[UPGRADE] Malformed HUB_ROLLCALL from peer %s\n", peer->ip);
     return;
   }
@@ -15215,7 +16028,7 @@ static void process_hub_rollcall(hub_state_t *state, hub_client_t *peer, const c
 static void process_hub_rollcall_ack(hub_state_t *state, hub_client_t *peer, const char *payload) {
   char id[ROLLCALL_ID_LEN] = "", hub[64] = "";
   if (!wire_field(payload, 0, id, sizeof(id)) || !wire_field(payload, 1, hub, sizeof(hub)) ||
-      !rc_id_ok(id) || !uuid_valid(hub)) {
+      !rc_id_ok(id) || !hub_uuid_valid(hub)) {
     hub_log_warning("[UPGRADE] Malformed HUB_ROLLCALL_ACK from peer %s\n", peer->ip);
     return;
   }
@@ -17370,6 +18183,13 @@ static void process_bot_command(hub_state_t *state, hub_client_t *client,
     hub_pool_server_report(state, client, payload);
     break;
 
+  case CMD_BOT_IRC_SRC:
+    if (hub_pool_irc_src(state, client, payload)) {
+      hub_roster_mark_dirty(state, true);
+      hub_presence_event(state);
+    }
+    break;
+
   case CMD_BOT_IRC_LINK:
     if (hub_pool_irc_link(state, client, payload)) {
       hub_roster_mark_dirty(state, true);
@@ -17440,6 +18260,15 @@ static void process_bot_command(hub_state_t *state, hub_client_t *client,
       break;
     }
     if (ts == 0) ts = (long long)time(NULL);
+
+    /* 2.5.5 network id: an hl| delta is looked at first; a held bot's other
+     * deltas are not taken. */
+    if (strcmp(key, "hl") == 0) hub_bot_foreign_check(state, client, val);
+    if (client->net_mismatch) break;
+    if (client->foreign_hold) {
+      if (strcmp(key, "hl") == 0) bot_hl_store(state, client, val);
+      break;
+    }
 
     /* Change 3 — opt 'h' (OPT_HUB_ONLY_MUTATIONS): the delta path bypasses the
      * reject-list that process_bot_config_push enforces, letting a compromised
@@ -17661,10 +18490,14 @@ static void cfg_hex(const unsigned char h[32], char out[CFGD_HASH_HEX + 1]) {
  * moves only when a frame is written (cfg_frame_written). */
 static void send_config_to_bot(hub_state_t *state, hub_client_t *client,
                                bool force) {
-  /* The first config of a link waits for the bot's version (CFG_FIRST_HOLD):
-   * released by its presence or by hub_flush_bot_config. */
+  /* 2.5.5: nothing to a bot held for a hub this network never knew, or
+   * sealed into another network. */
+  if (client->foreign_hold || client->net_mismatch) return;
+  /* The first config of a link waits for the bot's version and for its hl|
+   * to be looked at (stored, or its first push; 2.5.5), CFG_FIRST_HOLD at
+   * most: released by its presence / push or by hub_flush_bot_config. */
   if (!client->cfg_hold_done) {
-    if (!client->bot_version[0]) {
+    if (!client->bot_version[0] || !client->hl_checked) {
       if (!client->cfg_hold_at) {
         client->cfg_hold_at = time(NULL);
         g_cfg_holds++;
@@ -18068,6 +18901,7 @@ bool hub_handle_client_data(hub_state_t *state, hub_client_t *client) {
 
             client->peer_heard = true; /* its signed hello was the first frame */
             hub_link_offer(state, client, peer_uuid);
+            hub_netid_link_up(state, client); /* 2.5.5: our id before any sync */
             hub_p2_link_up(state, client);
             hub_roster_send_to_peer(state, client);
 
@@ -18216,12 +19050,26 @@ bool hub_handle_client_data(hub_state_t *state, hub_client_t *client) {
                                     cmd == CMD_PEER_BCAST);
                 else
                   client->sync_held = true;
+              } else if (cmd == CMD_PEER_NETID) {
+                if (!hub_netid_peer_rx(state, client, payload_ptr)) {
+                  secure_wipe(plain, (size_t)packet_len + 1);
+                  free(plain);
+                  hub_disconnect_client(state, client);
+                  return false;
+                }
               } else if (cmd == CMD_SERVER_REPORT) {
                 hub_pool_peer_report(state, client, payload_ptr);
               } else if (cmd == CMD_MESH_STATE) {
                 process_mesh_state(state, client, payload_ptr);
               } else if (cmd == CMD_PRESENCE2) {
                 hub_p2_rx(state, client, payload_ptr);
+                if (client->refused) { /* its own h item names a version below the floor */
+                  secure_wipe(plain, (size_t)packet_len + 1);
+                  free(plain);
+                  hub_disconnect_client(state, client);
+                  return false;
+                }
+                hub_peer_sync_release(state, client);
               } else if (cmd == CMD_BOT_ROSTER) {
                 process_bot_roster(state, client, payload_ptr);
                 if (client->refused) { /* a peer below MESH_MIN_VERSION */

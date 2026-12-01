@@ -330,6 +330,13 @@ void hub_config_write(hub_state_t *state) {
   /* D3: persist the loopback-trust flag. Always written so the security
    * posture is explicit in the config file rather than implied by absence. */
   SAFE_WRITE("trust_loopback|%d\n", state->trust_loopback ? 1 : 0);
+  {
+    /* 2.5.5 network id + known-hub set (hub_netid.c) */
+    char *nl = malloc(HUB_NETID_LINES_MAX);
+    if (!nl || hub_netid_format(state, nl, HUB_NETID_LINES_MAX) < 0) overflow = true;
+    else SAFE_WRITE("%s", nl);
+    free(nl);
+  }
 
   /* Network opt flags: opt|<letters>|<timestamp>.  Written whenever the
    * value has a timestamp, including a clear (opt||<ts>): without it a
@@ -793,7 +800,9 @@ static bool config_load(hub_state_t *state, const char *password) {
       char *k = line;
       char *v = sep + 1;
 
-      if (strcmp(k, "port") == 0) {
+      if (hub_netid_load_line(state, k, v)) {
+        /* net_id| / hubkey| (2.5.5) */
+      } else if (strcmp(k, "port") == 0) {
         state->port = atoi(v);
       } else if (strcmp(k, "bind_ip") == 0) {
         snprintf(state->bind_ip, sizeof(state->bind_ip), "%s", v);

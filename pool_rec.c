@@ -288,7 +288,7 @@ static bool uuid_shape(const char *s, size_t n) {
 
 /* "<slot>|<slots>|<gap>|<ids>" of o into buf; its length or -1. */
 static int order_body(const pool_order_t *o, char *buf, size_t cap) {
-  if (o->n < 1 || o->n > POOL_ORDER_MAX || o->slots < 1 || o->slots > POOL_ORDER_SLOTS_MAX ||
+  if (o->n < 0 || o->n > POOL_ORDER_MAX || o->slots < 1 || o->slots > POOL_ORDER_SLOTS_MAX ||
       o->slot < 0 || o->slot >= o->slots ||
       o->gap < 0 || o->gap > POOL_PACE_GAP_MAX)
     return -1;
@@ -347,7 +347,7 @@ bool pool_order_parse(const char *value, pool_order_t *out) {
     p = c + 1;
     if (!*p) return false; /* trailing ',' */
   }
-  if (o.n < 1) return false;
+  /* n = 0: unplaced (2.5.5), no server under maxperhost */
   char body[POOL_R_LINE_MAX];
   int bl = order_body(&o, body, sizeof(body));
   if (bl < 0 || fnv32(body, (size_t)bl) != gen) return false;

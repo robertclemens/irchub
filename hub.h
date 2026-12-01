@@ -648,12 +648,38 @@ static inline bool fd_isset(int fd, const fd_set *set) {
 #define CMD_BOT_MOVE_REQ       0x9D  /* Hub <-> Hub flood                        */
 #define CMD_BOT_MOVE_ANS       0x9E  /* Hub <-> Hub flood back to the origin     */
 #define CMD_ADMIN_ACL_UNBLOCK  0x9F  /* console: acl unblock <ip> (2.5.5)        */
+/* 2.5.5 network id (docs/plans/2026-11-28_network_id_plan.md, hub_netid.c).
+ * CMD_PEER_NETID: "<hex>|<P|S>|<fp>/<uuid>/<ts>,..." -- the first frame both
+ * ends of a peer link send, and again on any change.  CMD_NET_ID: "<hex>|<P|S>"
+ * to a bot, the first frame after its auth ACK.  A 2.5.4 node ignores both. */
+#define CMD_PEER_NETID         0xA0  /* Hub <-> Hub                              */
+#define CMD_NET_ID             0xA1  /* Hub -> Bot                               */
+/* CMD_NET_HELD "<addr>/<fp>,...": this bot's config is held because its hub
+ * list names hub keys the network does not know; "" = the hold is lifted.
+ * Sent only on a change of the hold; a 2.5.4 bot ignores it. */
+#define CMD_NET_HELD           0xA2  /* Hub -> Bot                               */
+/* console: "show" -- this hub's network id, state, known hubs, held bots;
+ * "join|<hex>|<hub add payload>" -- an empty hub (no peers, no bots, no
+ * revoked bots) drops its synced store and joins that network (§6). */
+#define CMD_ADMIN_NETWORK      0xA3
+/* CMD_BOT_IRC_SRC "<ip>|-" (Bot -> Hub, 2.5.5): the address the bot dials IRC
+ * from -- its vhost, or "-" = the address its link comes from.  Sent after
+ * CMD_NET_ID (so never to a 2.5.4 hub); volatile (hub_client_t.bot_irc_src,
+ * the presence 'b' item's 10th field): maxperhost counts bots of one source
+ * as one host (server order plan §12). */
+#define CMD_BOT_IRC_SRC        0xA4
+#define NETID_HEX_LEN          32    /* 16 random bytes                          */
+#define NETID_SEAL_HOLD        300   /* s every peer agreed, nothing changed     */
+#define MAX_KNOWN_HUBS         64    /* the known-hub set (fp of each hub key)   */
+#define KNOWN_HUB_TTL          (7 * 86400) /* an entry nobody re-announced      */
+#define KNOWN_HUB_RESTAMP      (6 * 3600)  /* each hub re-announces its set     */
 #define BOT_MOVE_MIN_HUB       "2.5.5"
 #define BOT_MOVE_WAIT          15    /* s the console waits for the home hub     */
 #define BOT_MOVE_SLOTS         8     /* remote moves in flight on one hub        */
 #define BOT_MOVE_ANS_MAX       2048  /* reply text carried back                  */
 #define REBALANCE_WAVE_MAX     5     /* bots moved at once (and <= a quarter)   */
 #define REBALANCE_WAVE_WAIT    120   /* s a wave may take before the next      */
+#define ORDER_SETTLE_AFTER_LEAVE 6 /* s after unplaced bots left: recompute (2 s) + push */
 /* Console -> hub (2.5.4): the server pool.  list | add|<hp>|<k=v,...> |
  * set|<what>|<k=v,...> | del|<what>|<0|1 force> | clear|<what> | net |
  * netset|<k=v,...>.  The changing forms need +s. */
@@ -805,8 +831,7 @@ static inline bool fd_isset(int fd, const fd_set *set) {
  * empty payload).  Reply lines, zero rows left out:
  *   stats|up=<s>
  *   cfg|full=<n>|full_bytes=<n>|delta=<n>|delta_bytes=<n>|delta_of=<n>|same=<n>|lost=<n>|pull=<n>
- *                                          config pushes to bots (a 2.5.3 hub
- *                                          sends sent= for full and no delta)
+ *                                          config pushes to bots
  *   tree|full=<n>|full_bytes=<n>|delta=<n>|delta_bytes=<n>|delta_of=<n>|pull=<n>
  *                                          (delta_of: the full bytes the deltas
  *                                          replaced; saved = delta_of - delta_bytes)
@@ -1247,8 +1272,11 @@ typedef struct { int rep; int live; } global_ban_slot_t;
 #define PLAN_LINE_MAX \
   ( (size_t)512 + (size_t)2 * MAX_UPGRADE_STEPS * 65 + \
     (size_t)MAX_UPGRADE_SELECT * 80 )
+/* net_id| + every hubkey| line (hub_netid_format). */
+#define HUB_NETID_LINES_MAX \
+  ((size_t)64 + (size_t)MAX_KNOWN_HUBS * (8 + HL_FP_LEN + 64 + 24))
 #define HUB_CONFIG_FIXED_MAX \
-  ( (size_t)8192 + (size_t)ROLLUP_LINE_MAX + (size_t)PLAN_LINE_MAX + \
+  ( (size_t)8192 + HUB_NETID_LINES_MAX + (size_t)ROLLUP_LINE_MAX + (size_t)PLAN_LINE_MAX + \
     (size_t)MAX_UPGRADE_HISTORY * UHIST_LINE_MAX + \
     (size_t)MAX_BOT_ENTRIES      * GLOBAK_LINE_MAX + \
     (size_t)MAX_HUB_USER_RECORDS * USER_LINE_MAX   + \
@@ -1729,7 +1757,26 @@ typedef struct {
   unsigned char ed_pub[ED25519_KEY_LEN];
   unsigned char x25519_pub[X25519_KEY_LEN];
   bool has_pubkey;
+  /* 2.5.5 network id it reported on this link (volatile; "" = none yet) and
+   * whether that id disagreed with ours, both sealed (link refused, logged
+   * once until it agrees). */
+  char net_id[NETID_HEX_LEN + 1];
+  char net_flag;            /* 'P' / 'S' / 0 */
+  bool net_bad;
 } hub_peer_config_t;
+
+/* One entry of the known-hub set: the fingerprint (hl| form) of a hub key
+ * some hub of this network runs or peers with, and when it was last
+ * announced (the announcer's clock).  hub_netid.c. */
+typedef struct {
+  char   fp[HL_FP_LEN + 1];
+  char   uuid[64];          /* informational, may be "" */
+  time_t ts;
+  bool   gone;              /* removed (hub del, a key change): left out of
+                               network show, still known until KNOWN_HUB_TTL
+                               (no bot is held for it); a hub still using it
+                               re-announces it */
+} known_hub_t;
 
 typedef enum { CLIENT_BOT, CLIENT_ADMIN, CLIENT_HUB } client_type_t;
 
@@ -1787,6 +1834,8 @@ typedef struct {
   int drop_unlogged;            /* drops since, not yet in a warning       */
   bool superseded;              /* a newer session of this bot replaced it */
   bool p2_seen;                 /* peer: it sent a CMD_PRESENCE2 record     */
+  bool p2_d;                    /* peer: its own S said caps d (G1 detail)   */
+  bool p2_dsent;                /* ... and our detail snapshot went to it    */
   bool peer_heard;              /* peer: a frame from it opened (a dialled  */
                                 /* link is not up until the far end speaks) */
   bool result_relayed;          /* this link's one relayed UPGRADE_RESULT  */
@@ -1835,6 +1884,18 @@ typedef struct {
   /* Set by a handler that found this bot or peer below MESH_MIN_VERSION (or
    * a push below BOT_PROTO_USER_FLAGS): the dispatch then drops the link. */
   bool refused;
+  /* 2.5.5 network id, bots: hl_checked = this link's hl| was looked at (or
+   * the bot sent a push without one); foreign_hold = it names a hub key the
+   * network never knew, so nothing is taken from it and no config goes to it
+   * (hub_bot_foreign_check).  hold_logged: its warning went out this link. */
+  bool hl_checked;
+  bool foreign_hold;
+  bool hold_logged;
+  /* It pushed ni| sealed into another network: held for good on this link
+   * (no hl| lifts it) until it drops itself on our CMD_NET_ID.  The link is
+   * not cut here: a cut could drop the queued CMD_NET_ID with it, and the
+   * bot would redial this hub at once instead of skipping it. */
+  bool net_mismatch;
   /* A peer whose version is not known yet: no config sync goes to it and
    * none from it is taken in (hub_peer_enqueue_sync / process_peer_sync)
    * until its first roster names a version at MESH_MIN_VERSION or newer;
@@ -1884,6 +1945,7 @@ typedef struct {
   char   bot_irc_entry[POOL_UUID_LEN + 1];
   char   bot_irc_link[12];
   char   bot_irc_network[POOL_NET_NAME_MAX + 1]; /* 005 NETWORK= (IRC_LINK 4th field) */
+  char   bot_irc_src[ROSTER_IP_MAX + 1];  /* CMD_BOT_IRC_SRC: its vhost, canonical; "" = none */
   bool   pool_report_bad_noted; /* a malformed server report was logged (once a link) */
   char   bot_chan_state[CHAN_STATE_MAX];          /* CMD_BOT_CHAN_STATE, "" = none   */
   char   bot_variant[ROSTER_VARIANT_MAX + 1]; /* "c" / "rs", "" = unreported */
@@ -2107,6 +2169,8 @@ typedef struct {
   time_t link_since;                      /* bot -> its hub link, 0 = unknown */
   uint64_t link_ord;                      /* phase 4: bot's link-order counter, 0 = unknown */
   char   ip[ROSTER_IP_MAX + 1];           /* bot's address as its hub sees it */
+  char   src[ROSTER_IP_MAX + 1];          /* 2.5.5: its IRC vhost (p2 'b' field 10), "" = none */
+  bool   src_set;                         /* this report carried field 10 (a legacy row keeps src) */
   time_t reported_at;                     /* local clock: drives the TTL  */
   long long gen;                          /* the gossip round it came in (0 = none) */
   uint64_t p2_stamp;                      /* arrival order vs presence v2 records */
@@ -2182,6 +2246,69 @@ typedef struct {
 /* phase 3: the 15 s digest is the keepalive on a v2 peer link, so idle links
  * carry no pings and a link silent for 3 missed digests is dropped. */
 #define P2_LINK_TIMEOUT   45           /* s: drop a v2 peer link unheard this long */
+/* The jump guard trusts a held record only while its origin is heard: past
+ * one full re-flood and a link timeout without a word, a far-ahead claim is
+ * taken (below half the ceilings), so a stale record that still looks
+ * reachable through a neighbour's links cannot refuse a real restart for good. */
+#define P2_JUMP_TRUST_MS  (P2_FULL_EVERY_MS + P2_LINK_TIMEOUT * 1000)
+
+/* ---- Presence v2 detail (G1, 2.5.5; docs/plans/2026-11-27_g1_presence_carry_design.md)
+ * What the legacy roster round (CMD_BOT_ROSTER) carries, as one item per
+ * entity of each origin: `h` this hub (name, started, version, variant, cron),
+ * `l` a configured peer (name, online, position), `b` a bot (the b| fields),
+ * `i` its IRC link, `j` its channels.  Key (op, id); the body is the fields
+ * joined by '|', "-" for empty.  Each origin counts its item changes in its
+ * own `iseq` (the S seq stays as it was, so 2.5.4 peers read S/D/H unchanged);
+ * the detail epoch is the S epoch.  Only sent on a link whose peer's own S
+ * said caps `d`.  Frames (CMD_PRESENCE2, d-links only):
+ *   I|origin|epoch|iseq|ttl|op|id|body...   one change (op h l b i j; l- b- i- j- remove)
+ *   N|origin|epoch|iseq|ttl|part|parts|items  snapshot part, items "op|id|body" by '\n'
+ *   K|count|fnv64|ownfnv                    replaces H on a d-link
+ *   V|o:e:i,... / U|...                     detail digest (V asks for U back)
+ *   Y|origin                                pull: answered with that origin's N at ttl 0 */
+#define P2_CAPS_SELF       "d"
+#define P2_BODY_FIELDS_MAX 12                    /* b has 9; room for later fields */
+#define P2_BODY_MAX        (CHAN_STATE_MAX + 64) /* the longest: a j body          */
+#define P2_MAX_ITEMS       (1 + MAX_PEERS + 3 * P2_MAX_BOTS)
+#define P2_SPLIT_MAX       (7 + P2_BODY_FIELDS_MAX) /* I: 7 header fields + body  */
+#define P2_DFRAME_BUDGET   8192                  /* one N part                     */
+#define P2_DHDR_MAX        128                   /* N header, generous             */
+#define P2_DPARTS_MAX      64
+#define P2_DFULL_EVERY_MS  1800000               /* own items re-flooded (backstop) */
+#define P2_DBUCKET_RATE    20                    /* item changes per second ...    */
+#define P2_DBUCKET_BURST   100                   /* ... past it: one N per storm gap */
+#define P2_DREFRESH_MS     1000                  /* own items rebuilt from live state */
+#define P2_DOVERLAY_MS     ((int64_t)BOT_PRESENCE_INTERVAL * 1000) /* view rewrite + TTL */
+#define P2_ITEM_FRAME_MAX  (P2_ID_MAX * 2 + 96 + P2_BODY_MAX)
+_Static_assert(P2_ITEM_FRAME_MAX < P2_DFRAME_BUDGET - P2_DHDR_MAX, "an item fits one N part");
+_Static_assert(P2_DFRAME_BUDGET + P2_DHDR_MAX <= P2_MAX_FRAME, "an N part fits a frame");
+_Static_assert(P2_MAX_FRAME <= MAX_BUFFER, "a presence frame fits the buffer");
+
+typedef struct {
+  char  op;                            /* h l b i j                          */
+  char  id[P2_ID_MAX + 1];
+  char *body;                          /* heap                               */
+} p2_item_t;
+
+typedef struct {
+  int        n, cap;
+  p2_item_t *v;                        /* heap, sorted by (op, id)           */
+} p2_items_t;
+
+/* The detail held of one other origin. */
+typedef struct {
+  p2_items_t items;
+  uint64_t   d_epoch, d_iseq;
+  uint64_t   seen_epoch, seen_hi, seen_mask; /* I seen window (P2_SEEN_WINDOW) */
+  int64_t    pull_next_ms;
+  bool       dreach;                   /* reached over detail hubs only      */
+  bool       sn_on;                    /* a snapshot is being collected      */
+  uint64_t   sn_epoch, sn_iseq, sn_mask;
+  int        sn_parts;
+  p2_items_t sn;
+  bool       overlay_due, was_current;
+  int64_t    overlay_ms;               /* last view rewrite                  */
+} p2_dst_t;
 
 typedef struct {
   char      id[P2_ID_MAX + 1];
@@ -2202,6 +2329,8 @@ typedef struct {
   bool      reach, purged;
   bool      rdirty;                    /* roster or record changed: reconcile */
   uint64_t  win_epoch, win_top, win_mask; /* D seen window (P2_SEEN_WINDOW)  */
+  int64_t   heard_ms;                  /* monotonic: last S/D at its epoch   */
+  p2_dst_t  d;                         /* G1 detail                          */
 } p2_rec_t;
 
 /* One of our bots or peer links, damped on its own (P2_FLAP_*). */
@@ -2228,6 +2357,13 @@ typedef struct {
   bool      ready;                     /* last tick's p2_ready()             */
   uint64_t  c_rx, c_rx_bad, c_tx, c_relays, c_pulls, c_heals, c_jumps, c_purges;
   uint64_t  c_deltas, c_snaps, c_held, c_digest_miss;
+  /* G1 detail */
+  p2_items_t own;
+  uint64_t  iseq;
+  bool      dstorm;                    /* detail storm: N instead of I       */
+  int64_t   dstorm_last_ms, dtokens_milli, dbucket_ms, next_dfull_ms, next_drefresh_ms;
+  uint64_t  c_items, c_dapplied, c_drelays, c_dsnaps, c_dsnap_ok, c_dpulls, c_ddigests, c_keys;
+  uint64_t  c_dheals, c_ddups, c_dstale, c_dbad, c_dstorms, c_dviews;
 } p2_state_t;
 
 /* Traffic counters since start, answered by CMD_ADMIN_STATS.  Monotonic:
@@ -2287,6 +2423,22 @@ typedef struct {
    * as public|<ip>|<ts>.  Display and advice only; never set by hand. */
   char public_ip[64];
   time_t public_ip_at;
+  /* 2.5.5 network id (hub_netid.c): net_id|<hex>|<P|S>|<ts> in the config.
+   * Provisional ids give way (sealed wins, then lower hex); a sealed id
+   * never changes.  net_changed_at drives the seal hold, net_dirty the
+   * announcement to peers and bots. */
+  char   net_id[NETID_HEX_LEN + 1];
+  bool   net_sealed;
+  time_t net_id_ts;
+  time_t net_changed_at;
+  bool   net_dirty;
+  /* -setup "not the first hub": net_join|<hex>|<ts>, the network this hub
+   * joins on its first link (no id of its own until then, never minted). */
+  char   net_join[NETID_HEX_LEN + 1];
+  time_t net_join_ts;
+  known_hub_t known_hubs[MAX_KNOWN_HUBS]; /* hubkey|<fp>|<uuid>|<ts> */
+  int    known_hub_count;
+  time_t known_restamp_at;
   char hub_uuid[64];         // This hub's UUID
   char hub_friendly_name[64]; // This hub's friendly name
   /* /proc/self/exe — the binary an upgrade replaces, and the one
@@ -2484,6 +2636,8 @@ typedef struct {
   time_t         startup_logged;         /* last refusal warning            */
   int            startup_unlogged;       /* refusals since, not yet logged  */
 
+  int maxperhost_setting;  // hs|maxperhost: bots of one origin per IRC server (0 = off)
+  time_t maxperhost_ts;    // its stamp; 0 = unset (computed, written after MPH_SETTLE)
   int purge_days_setting;  // Days threshold for tombstone purge (0 = disabled)
   time_t purge_days_ts;    // hs|autopurge stamp (LWW across hubs)
   bool trust_loopback;     // D3: if true, 127.0.0.1/::1 bypass rate limiting
@@ -2779,6 +2933,11 @@ bool hub_parse_uint(const char *s, unsigned long max, unsigned long *out);
  * a whole record ("x|203.0.113.77|0" after a newline).  Applied to
  * SET_HUB_NAME, the setup wizard and names learned from peers. */
 bool hub_name_valid(const char *name);
+bool hub_uuid_valid(const char *s);
+bool hub_peer_key_decode(const char *b64, unsigned char key[COMBINED_KEY_LEN]);
+bool hub_peer_add(hub_state_t *state, const char *ip, int port, const char *uuid,
+                  const char *name, const char *key_b64, const char **code, char *msg,
+                  size_t cap, const char **hint);
 /* "8-4-4-4-12" hex: the shape of every node and user uuid. */
 bool hub_uuid_shape(const char *u);
 /* Log labels (any log line naming a node or user by uuid names it too):
@@ -3075,6 +3234,8 @@ void hub_pool_strikes_clear(const char *uuid);
 void hub_pool_server_report(hub_state_t *state, hub_client_t *client, const char *payload);
 /* A strike forwarded by a peer: <bot_uuid>|<entry>|<kind>|<network>|<server>. */
 void hub_pool_peer_report(hub_state_t *state, hub_client_t *peer, const char *payload);
+/* CMD_BOT_IRC_SRC: store the bot's IRC source (vhost); true when it changed. */
+bool hub_pool_irc_src(hub_state_t *state, hub_client_t *client, const char *payload);
 /* CMD_BOT_IRC_LINK: store the bot's link state; true when it changed. */
 bool hub_pool_irc_link(hub_state_t *state, hub_client_t *client, const char *payload);
 bool hub_chan_state_ok(const char *s);
@@ -3087,7 +3248,30 @@ void hub_pool_order_tick(hub_state_t *state, time_t now);
 /* The pace gap of a network with no N| stored (POOL_PACE_GAP_DEFAULT; test
  * hook IRCHUB_TEST_POOL_PACE). */
 int hub_pool_default_pace(void);
-const char *hub_pool_order_line(const hub_state_t *state, const char *bot_uuid);
+/* capped: the order a 2.5.5 bot keeps to (empty when unplaced); else the
+ * one for a 2.5.4 bot, which dials unnamed entries anyway. */
+const char *hub_pool_order_line(const hub_state_t *state, const char *bot_uuid, bool capped);
+/* The caps as the last order recompute saw them (plan §12). */
+typedef struct {
+  char origin[MAX_MASK_LEN];
+  int bots;      /* active bots of this origin                     */
+  int unplaced;  /* of them, with no server under maxperhost       */
+} hub_pool_cap_host_t;
+typedef struct {
+  int mph;            /* maxperhost in force (0 = off)                     */
+  bool mph_set;       /* hs|maxperhost stamped (else computed: need)       */
+  int need;           /* the least maxperhost that places every bot        */
+  int servers, bots;
+  int room;           /* sum of max, -1 when a server has none             */
+  int over;           /* bots past their first server's max                */
+  int unplaced;
+  int unplaced_nohost;
+  int nhosts;         /* hosts with more bots than servers, or unplaced    */
+  hub_pool_cap_host_t hosts[16];
+} hub_pool_caps_t;
+const hub_pool_caps_t *hub_pool_caps(void);
+/* maxperhost in force; *set when hs|maxperhost is stamped. */
+int hub_pool_maxperhost(const hub_state_t *state, bool *set);
 bool hub_pool_order_first(const char *bot_uuid, char *first, size_t cap, int *slot, int *slots);
 bool hub_pool_order_place(const char *bot_uuid, const char *entry, int *place, int *of);
 int hub_pool_order_first_count(const char *srv_uuid);
@@ -3134,6 +3318,30 @@ bool hub_revoke_from_bot(hub_state_t *state, const bot_config_t *b);
 int  hub_retire_revoked_bots(hub_state_t *state);
 /* A bot's hl| hub list is well formed (hub_storage.c). */
 bool hub_hublist_valid(const char *v);
+
+/* hub_netid.c -- network id + known-hub set (2.5.5). */
+bool hub_netid_valid(const char *hex);
+bool hub_netid_load_line(hub_state_t *state, const char *key, const char *value);
+int  hub_netid_format(const hub_state_t *state, char *out, size_t cap);
+void hub_netid_ensure(hub_state_t *state);
+bool hub_netid_setup_mint(hub_state_t *state);
+void hub_netid_start(hub_state_t *state);
+void hub_netid_link_up(hub_state_t *state, hub_client_t *c);
+void hub_netid_send_peer(hub_state_t *state, hub_client_t *c);
+void hub_netid_send_bot(hub_state_t *state, hub_client_t *c);
+bool hub_netid_peer_rx(hub_state_t *state, hub_client_t *c, const char *payload);
+bool hub_netid_bot_ok(hub_state_t *state, hub_client_t *c, const char *payload);
+bool hub_netid_hl_unknown(const hub_state_t *state, const char *hl,
+                          char *bad, size_t bad_cap);
+void hub_netid_tick(hub_state_t *state, time_t now);
+void hub_netid_peers_changed(hub_state_t *state);
+/* `hub del` / `hub set key`: the old key is marked removed mesh-wide (gone:
+ * off network show) unless a hub still uses it (hub_netid.c). */
+void hub_netid_key_gone(hub_state_t *state, const unsigned char *ed_pub, const char *uuid);
+/* hub_logic.c: re-check every linked bot's stored hl| after the known set
+ * moved (holds start or lift). */
+void hub_bot_foreign_recheck(hub_state_t *state);
+void hub_netid_join_reset(hub_state_t *state, const char *hex);
 bool hub_revoke_mark_wiped(hub_state_t *state, const char *uuid, time_t now, char *line,
                            size_t cap);
 int  hub_gsetting_format(hub_state_t *state, const char *name, char *buf, size_t cap);
@@ -3292,6 +3500,11 @@ void hub_roster_send_to_peer(hub_state_t *state, const hub_client_t *peer);
  * bare entry for a listed bot nobody reported yet).  Both return changes. */
 int  hub_roster_p2_drop_hub(hub_state_t *state, const char *hub_uuid);
 int  hub_roster_p2_reconcile(hub_state_t *state, const p2_rec_t *rec);
+/* G1 detail (hub_logic.c): our own items from live state; the view written
+ * from an origin's current items; a direct peer's h item (false: refused). */
+bool hub_roster_p2_own(hub_state_t *state, p2_items_t *out);
+void hub_roster_p2_detail(hub_state_t *state, const p2_rec_t *rec);
+bool hub_roster_p2_peer_header(hub_state_t *state, hub_client_t *from, const char *body);
 /* hub_presence2.c */
 void hub_p2_init(hub_state_t *state);
 void hub_p2_link_up(hub_state_t *state, hub_client_t *peer);
@@ -3300,6 +3513,13 @@ void hub_p2_tick(hub_state_t *state);
 bool hub_p2_hub_gone(const hub_state_t *state, const char *uuid);
 bool hub_p2_digest_keepalive(const hub_state_t *state, const hub_client_t *c);
 void hub_p2_roster_touched(hub_state_t *state, const char *hub_uuid);
+bool hub_p2_detail_current(const hub_state_t *state, const char *origin);
+/* bot move: a hub the reachability walk reaches now; an origin's items when
+ * its detail is current (else NULL). */
+bool hub_p2_hub_reachable(const hub_state_t *state, const char *uuid);
+const p2_items_t *hub_p2_detail_items(const hub_state_t *state, const char *origin);
+int  hub_p2_items_set(p2_items_t *l, char op, const char *id, const char *body);
+void hub_p2_items_clear(p2_items_t *l);
 /* Phase 2: whether the v2 view stands in for today's 60 s rounds. */
 void hub_chan_elect_tick(hub_state_t *state, time_t now);
 void hub_bot_move_tick(hub_state_t *state, time_t now);

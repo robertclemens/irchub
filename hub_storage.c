@@ -777,7 +777,16 @@ void hub_generate_bot_payload(hub_state_t *state, const char *uuid, char *buffer
   }
   /* R|: this bot's server order (hub_pool.c), stamp 0: computed, not stored. */
   {
-    const char *ord = hub_pool_order_line(state, uuid);
+    /* a 2.5.5 bot keeps to its order (an empty one = unplaced); a 2.5.4
+     * bot dials entries the order leaves out, and cannot take an empty one */
+    bool capped = false;
+    for (int i = 0; i < state->client_count; i++) {
+      const hub_client_t *c = state->clients[i];
+      if (c->type == CLIENT_BOT && c->authenticated && strcmp(c->id, uuid) == 0 &&
+          c->bot_version[0])
+        capped = hub_update_version_cmp(c->bot_version, "2.5.5") >= 0;
+    }
+    const char *ord = hub_pool_order_line(state, uuid, capped);
     if (ord) {
       written = snprintf(buffer + offset, (size_t)(max_len - offset), "R|%s|0\n", ord);
       if (written > 0 && written < (max_len - offset)) offset += written;

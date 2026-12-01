@@ -404,7 +404,7 @@ enum { RQ_USER = 0, RQ_PRE, RQ_VIEW_UPG, RQ_VIEW_STATS, RQ_VIEW_RUN };
  * (D2): what it reads, and what the question is built from. */
 enum pre {
   PRE_NONE = 0, PRE_BOT_DEL, PRE_PEER_DEL, PRE_OPT, PRE_USER_DEL,
-  PRE_USER_KEY, PRE_UPG_START
+  PRE_USER_KEY, PRE_UPG_START, PRE_NET_JOIN
 };
 
 typedef struct {
@@ -566,7 +566,7 @@ enum bk {
   B_NONE, B_ARG, B_PIPE, B_PEER_ADD, B_HUB_SHOW, B_CHAN_ADD, B_CHAN_SET,
   B_CHAN_OP, B_OPT_SET, B_LOG_SET, B_PURGE, B_HUB_SET, B_ACL, B_USER_LIST,
   B_USER_ADD, B_USER_SET, B_USER_MASK, B_UPG_RELEASES, B_UPG_HISTORY, B_UPG_KEEP, B_UPG_START, B_FIXED, B_LOCAL,
-  B_CHAN_MODES, B_BAN, B_NET_SET, B_USER_CHAN, B_CHAN_KICK, B_POOL
+  B_CHAN_MODES, B_BAN, B_NET_SET, B_USER_CHAN, B_CHAN_KICK, B_POOL, B_NET_JOIN
 };
 
 #define POOL_ADD_USAGE "server add <host[:port]> [weight=<1-100>] [max=<0-100>]"
@@ -654,8 +654,9 @@ static const cmd_def_t CMDS[] = {
   {"server", "clear", CMD_ADMIN_POOL, B_POOL, 1, 0, CF_NONE, 0, NULL, "server clear <host[:port]|uuid>", "undo a wrong-network flag", NULL},
   {"server", "order", CMD_ADMIN_POOL, B_POOL, 0, 1, CF_NONE, 0, NULL, "server order [nick|uuid]", "the server order the hubs gave each bot: its first server, where it is now", NULL},
   {"server", "rebalance", CMD_ADMIN_POOL, B_POOL, 0, 1, CF_NONE, 0, NULL, "server rebalance [force|stop]", "how many bots are off their first server; force moves them there in waves", NULL},
-  {"network", "show", CMD_ADMIN_POOL, B_POOL, 0, 0, CF_NONE, 0, NULL, "network show", "the IRC network the bots check for, and how many servers are usable", NULL},
-  {"network", "set", CMD_ADMIN_POOL, B_POOL, 1, 2, CF_NONE, 0, NULL, "network set name=<NETWORK> alias=<a,b,...|-> pace=<0-600>", "the NETWORK= name the bots check for, other names to accept, the pace gap", NULL},
+  {"server", "network", CMD_ADMIN_POOL, B_POOL, 0, 4, CF_NONE, 0, NULL, "server network [show | set name=<NETWORK> alias=<a,b,...|-> pace=<0-600> maxperhost=<0-100>]", "the IRC network the bots check for: show it, or set its name, other names, the pace gap, maxperhost", NULL},
+  {"network", "show", CMD_ADMIN_NETWORK, B_FIXED, 0, 0, CF_NONE, 0, "show", "network show", "this hub's network id, whether it is sealed, the hubs the network knows, held bots", NULL},
+  {"network", "join", CMD_ADMIN_NETWORK, B_NET_JOIN, 6, 0, CF_YN, PRE_NET_JOIN, NULL, "network join <netid> <ip> <port> <uuid> <name|-> <key>", "join a network (only a hub with no hubs and no bots; asks y/N)", "netid: network show on a hub of it; the rest as hub add"},
   {"ban", "list", CMD_ADMIN_BAN, B_BAN, 0, 1, CF_NONE, 0, NULL, "ban list [#chan|*]", "the network's listed bans (one channel, or * = every channel)", NULL},
   {"ban", "add", CMD_ADMIN_BAN, B_BAN, 2, 0, CF_NONE, 0, NULL, "ban add <#chan|*> <mask> [<min>|perm] [sticky] [reason]", "list a ban; one opped bot sets it on the channel now (never on a bot or user)", NULL},
   {"ban", "del", CMD_ADMIN_BAN, B_BAN, 2, 0, CF_NONE, 0, NULL, "ban del <#chan|*> <mask>", "remove a listed ban", NULL},
@@ -686,7 +687,7 @@ static const struct {
   {"log", "the hub log"},          {"acl", "IP allow / deny lists"},
   {"option", "network option flags"}, {"user", "admins and opers"},
   {"channel", "managed channels"},
-  {"server", "the IRC server pool"}, {"network", "the IRC network"},
+  {"server", "the IRC server pool and network"}, {"network", "this hub's network id"},
   {"ban", "listed bans"},
   {"upgrade", "rolling upgrades"},
   {"display", "this session's screen"},
@@ -716,7 +717,8 @@ static const struct {
   {"channel", "kick", "c"}, {"channel", "ban", "c"},
   {"ban", "add", "c"},     {"ban", "del", "c"},
   {"server", "add", "s"},  {"server", "set", "s"},    {"server", "del", "s"},
-  {"server", "clear", "s"}, {"network", "set", "s"},  {"server", "rebalance", "s"},
+  {"server", "clear", "s"}, {"server", "network", "s"}, {"server", "rebalance", "s"},
+  {"network", "join", "a"},
   {"upgrade", "start", "u"}, {"upgrade", "abort", "u"}, {"upgrade", "forget", "u"},
   {"upgrade", "continue", "u"},
   {"upgrade", "keep", "u"},
@@ -735,7 +737,8 @@ static bool cmd_flag_dual(const cmd_def_t *d) {
   return d->sub && ((!strcmp(d->cmd, "bot") && !strcmp(d->sub, "set")) ||
                     (!strcmp(d->cmd, "hub") && !strcmp(d->sub, "set")) ||
                     (!strcmp(d->cmd, "channel") &&
-                     (!strcmp(d->sub, "mode") || !strcmp(d->sub, "set"))));
+                     (!strcmp(d->sub, "mode") || !strcmp(d->sub, "set"))) ||
+                    (!strcmp(d->cmd, "server") && !strcmp(d->sub, "network")));
 }
 
 static const char *flag_word(char f) {
@@ -1017,6 +1020,10 @@ static const struct {
    "stop\tstop the waves this hub drives",
    "server rebalance\nserver rebalance force"},
   {"network", "show", NULL, "network show"},
+  {"network", "join",
+   "netid\tthe network's id: network show on a hub of it\n"
+   "ip port uuid name key\tone hub of that network, as hub add takes it",
+   "network join 3f9a0c...e1c1 203.0.113.5 7777 <uuid> hub1 <key>"},
   {"server", "add",
    "host[:port]\tthe server; no port = 6667; 6697 is TLS\n"
    "weight=\t1-100 (default 1): a weight-2 server takes twice the bots\n"
@@ -1037,11 +1044,14 @@ static const struct {
    "server del irc.old.example\nserver del irc.old.example force"},
   {"server", "clear", "host[:port]|uuid\ta server flagged wrong network (server list)",
    "server clear irc.example.net"},
-  {"network", "set",
-   "name=\tthe NETWORK= value the bots check (learned from the first bot that connects)\n"
-   "alias=\tother names accepted, comma separated (up to 8), or - for none\n"
-   "pace=\ts between two dials of one server from one host (default 15, 0 = off)",
-   "network set name=EFnet\nnetwork set alias=EFNet\nnetwork set pace=30"},
+  {"server", "network",
+   "show\tthe network name, other names, pace and usable servers (the default)\n"
+   "set name=\tthe NETWORK= value the bots check (learned from the first bot that connects)\n"
+   "set alias=\tother names accepted, comma separated (up to 8), or - for none\n"
+   "set pace=\ts between two dials of one server from one host (default 15, 0 = off)\n"
+   "set maxperhost=\tbots of one host on one server, never more (0 = off)",
+   "server network\nserver network set name=EFnet\nserver network set alias=EFNet\nserver network set pace=30\n"
+   "server network set maxperhost=1"},
   {"upgrade", "status", NULL, "upgrade status"},
   {"upgrade", "releases", NULL, "upgrade releases"},
   {"upgrade", "history", "run\tthe run, as upgrade history lists it, or the start of its id (4 or more characters)",
@@ -1298,24 +1308,43 @@ static const topic_t TOPICS[] = {
    "server rebalance force"},
   {"server rebalance stop", "stop the waves this hub drives", "server rebalance stop",
    "Bots already moved stay where they are.", "server rebalance stop"},
-  /* network */
-  {"network set name=", "the network name the bots check", "network set name=<NETWORK>",
+  /* server network */
+  {"server network show", "the IRC network the bots check for", "server network [show]",
+   "Its NETWORK= name, the other names accepted, the pace gap, maxperhost and how many servers "
+   "are usable.",
+   "server network"},
+  {"server network set", "change the IRC network's name, other names, pace or maxperhost",
+   "server network set name=<NETWORK> alias=<a,b,...|-> pace=<0-600> maxperhost=<0-100>",
+   "One or more of name=, alias=, pace= and maxperhost= in one line; help server network set "
+   "<name> for each.",
+   "server network set name=EFnet pace=30"},
+  {"server network set name=", "the network name the bots check", "server network set name=<NETWORK>",
    "The NETWORK= value a server sends in its 005 line, 1-64 characters (no | or ,), matched "
    "without case.  Learned from the first bot that connects, then kept: a bot leaves a server "
    "that names another network unless another bot proves it is linked to ours, and two bots "
    "reporting one server flag it wrong network (server list, server clear).",
-   "network set name=EFnet"},
-  {"network set alias=", "other names accepted for the network", "network set alias=<a,b,...>|-",
+   "server network set name=EFnet"},
+  {"server network set alias=", "other names accepted for the network", "server network set alias=<a,b,...>|-",
    "Up to 8 names, comma separated; they replace the list (- for none).  For a network whose "
    "servers announce more than one name; the hub suggests one when a bot proves such a server is "
    "linked.",
-   "network set alias=EFNet,efnet.org\nnetwork set alias=-"},
-  {"network set pace=", "seconds between two dials of one server from one host",
-   "network set pace=<0-600>",
+   "server network set alias=EFNet,efnet.org\nserver network set alias=-"},
+  {"server network set pace=", "seconds between two dials of one server from one host",
+   "server network set pace=<0-600>",
    "Default 15, 0 = off.  Bots on one host that share a first server take turns, so the server "
    "never sees two connects from that host closer than this; it avoids the connect bursts that "
    "get a host banned.  Applies to the next server orders.",
-   "network set pace=30\nnetwork set pace=0"},
+   "server network set pace=30\nserver network set pace=0"},
+  {"server network set maxperhost=", "bots of one host on one server, never more",
+   "server network set maxperhost=<0-100>",
+   "A hard cap, 0 = off: the hubs never give one server more bots from one host (an IPv4 "
+   "address, an IPv6 /64) than this, so a server's clone limit cannot ban the host.  A bot with "
+   "no server left under it is unplaced and stays off IRC until a server or a slot frees up "
+   "(server list names the host).  Not set, the hubs use the least that places every bot and "
+   "write it once they have been up 5 minutes.  A lower value moves no connected bot; it "
+   "applies at their next connect, or now with server rebalance force.  A server's max is "
+   "the soft cap: past every max the extra bots still get a server.",
+   "server network set maxperhost=1\nserver network set maxperhost=0"},
   /* upgrade */
   {"upgrade start bot=", "the bot version to move to (required)", "upgrade start bot=<ver>",
    "As upgrade releases lists it.", "upgrade start bot=2.4.5"},
@@ -3005,6 +3034,32 @@ static void local_command(console_ui_t *ui, const cmd_def_t *c, const words_t *w
 /* Build the request (op and payload); false (with *why, *hint) when the
  * arguments are bad.  *op starts as the table's opcode and *confirm as its
  * confirmation; a command whose arguments pick the opcode sets both. */
+/* A hub add payload from <ip> <port> <uuid> <name|-> <key> (a[0..4]).
+ * 2.5.5 H4: the address may be IPv6 (typed bare or as [v6]); it goes out
+ * bracketed, "[v6]:port:...", so its ':' never split the payload.  The hub
+ * checks it is a literal.  No other argument may hold a ':'.  -1 = refused. */
+static int peer_add_payload(const char *const *a, char *o, size_t cap, const char **why) {
+  const char *ip = a[0];
+  size_t il = strlen(ip);
+  bool br = il >= 2 && ip[0] == '[' && ip[il - 1] == ']';
+  if (br) {
+    ip++;
+    il -= 2;
+  }
+  if (memchr(ip, '[', il) || memchr(ip, ']', il)) {
+    *why = "the address is an IPv4 or IPv6 address";
+    return -1;
+  }
+  for (int i = 1; i < 5; i++)
+    if (strchr(a[i], ':')) {
+      *why = "':' is not allowed in an argument here";
+      return -1;
+    }
+  bool v6 = memchr(ip, ':', il) != NULL;
+  return usnprintf(o, cap, "%s%.*s%s:%s:%s:%s:%s", v6 ? "[" : "", (int)il, ip, v6 ? "]" : "",
+                   a[1], a[2], strcmp(a[3], "-") ? a[3] : "", a[4]);
+}
+
 static bool build_payload(console_ui_t *ui, const cmd_def_t *c, const words_t *ws,
                           int argi, unsigned char *out, size_t *outlen, uint8_t *op,
                           confirm_t *confirm, int *mode, const char **why,
@@ -3040,29 +3095,23 @@ static bool build_payload(console_ui_t *ui, const cmd_def_t *c, const words_t *w
     *outlen = off;
     return true;
   }
-  case B_PEER_ADD: {
-    /* 2.5.5 H4: the address may be IPv6 (typed bare or as [v6]); it goes
-     * out bracketed, "[v6]:port:...", so its ':' never split the payload.
-     * The hub checks it is a literal.  No other argument may hold a ':'. */
-    const char *ip = a[0];
-    size_t il = strlen(ip);
-    bool br = il >= 2 && ip[0] == '[' && ip[il - 1] == ']';
-    if (br) {
-      ip++;
-      il -= 2;
-    }
-    if (memchr(ip, '[', il) || memchr(ip, ']', il)) {
-      *why = "the address is an IPv4 or IPv6 address";
+  case B_PEER_ADD:
+    w = peer_add_payload(a, o, cap, why);
+    if (w < 0) return false;
+    break;
+  case B_NET_JOIN: {
+    /* join|<netid>|<hub add payload> */
+    size_t hl = strlen(a[0]);
+    bool hex = hl == 32;
+    for (size_t i = 0; hex && i < hl; i++) hex = isxdigit((unsigned char)a[0][i]) != 0;
+    if (!hex) {
+      *why = "the network id is 32 hex digits (network show on a hub of that network)";
       return false;
     }
-    for (int i = 1; i < 5; i++)
-      if (strchr(a[i], ':')) {
-        *why = "':' is not allowed in an argument here";
-        return false;
-      }
-    bool v6 = memchr(ip, ':', il) != NULL;
-    w = usnprintf(o, cap, "%s%.*s%s:%s:%s:%s:%s", v6 ? "[" : "", (int)il, ip, v6 ? "]" : "",
-                  a[1], a[2], strcmp(a[3], "-") ? a[3] : "", a[4]);
+    int k = usnprintf(o, cap, "join|%s|", a[0]);
+    int pw = peer_add_payload(a + 1, o + k, cap - (size_t)k, why);
+    if (pw < 0) return false;
+    w = k + pw;
     break;
   }
   case B_HUB_SHOW:
@@ -3137,25 +3186,31 @@ static bool build_payload(console_ui_t *ui, const cmd_def_t *c, const words_t *w
     return true;
   }
   case B_POOL: {
-    /* server list/add/set/del/clear, network show/set (CMD_ADMIN_POOL) */
+    /* server list/add/set/del/clear/network (CMD_ADMIN_POOL) */
     for (int i = 0; i < na; i++)
       if (strchr(a[i], '|')) {
         *why = "'|' is not allowed here";
         return false;
       }
-    if (!strcmp(c->cmd, "network")) {
-      if (!strcmp(c->sub, "show")) {
+    if (!strcmp(c->sub, "network")) {
+      if (na == 0 || (na == 1 && !strcasecmp(a[0], "show"))) {
         w = usnprintf(o, cap, "net");
         break;
       }
+      if (strcasecmp(a[0], "set") || na < 2) {
+        *why = "server network [show | set name=<NETWORK> alias=<a,b,...|-> pace=<0-600> "
+               "maxperhost=<0-100>]";
+        return false;
+      }
       /* set name=<x> alias=<a,b>: one k=v list, an alias list's ',' as ';' */
       size_t off = (size_t)usnprintf(o, cap, "netset|");
-      for (int i = 0; i < na; i++) {
+      for (int i = 1; i < na; i++) {
         if (!strchr(a[i], '=')) {
-          *why = "network set takes name=<NETWORK>, alias=<a,b,...> and/or pace=<0-600>";
+          *why = "server network set takes name=<NETWORK>, alias=<a,b,...>, pace=<0-600> "
+                 "and/or maxperhost=<0-100>";
           return false;
         }
-        int k = usnprintf(o + off, cap - off, "%s", i ? "," : "");
+        int k = usnprintf(o + off, cap - off, "%s", i > 1 ? "," : "");
         off += (size_t)k;
         for (const char *p = a[i]; *p && off + 1 < cap; p++) o[off++] = *p == ',' ? ';' : *p;
         o[off] = '\0';
@@ -3893,6 +3948,34 @@ static void pre_reply(console_ui_t *ui, const pending_rq_t *rq, const char *text
     usnprintf(q, sizeof(q), "Start the upgrade? (y/N)");
     break;
   }
+  case PRE_NET_JOIN: {
+    const crec_t *r = &rep.res;
+    long long peers = rvi(r, "peers", 0), bots = rvi(r, "bots", 0), rvk = rvi(r, "revoked", 0);
+    if (peers || bots || rvk) {
+      ok = false;
+      fail_code = "network.not_empty";
+      usnprintf(fail_msg, sizeof(fail_msg),
+                "this hub has %lld hub%s and %lld bot%s (%lld revoked): only an empty hub joins; "
+                "re-create it (-setup) to join another network",
+                peers, peers == 1 ? "" : "s", bots, bots == 1 ? "" : "s", rvk);
+      usnprintf(fail_hint, sizeof(fail_hint), "network show");
+      break;
+    }
+    char l1[200];
+    if (rvs(r, "id"))
+      usnprintf(l1, sizeof(l1), "This hub leaves network %.8s (%s) for %.8s.", rv(r, "id"),
+                rv(r, "state") ? rv(r, "state") : "?", pc->arg);
+    else
+      usnprintf(l1, sizeof(l1), "This hub joins network %.8s.", pc->arg);
+    const char *lines[3] = {
+        l1,
+        "Its admins, opers, channels, servers and settings are dropped now; that network's arrive on the first link.",
+        "This console stops working: log in again with an admin key of that network once it has linked."};
+    warn_lines(ui, lines, 3);
+    usnprintf(q, sizeof(q), "Join network %.8s through %s? (y/N)", pc->arg,
+              pc->extra[0][0] ? pc->extra[0] : "that hub");
+    break;
+  }
   default:
     usnprintf(q, sizeof(q), "Go ahead? (y/N)");
   }
@@ -3927,6 +4010,8 @@ static char ui_flag_needed(const cmd_def_t *c, const words_t *ws, int argi) {
     return na == 0 || (na == 1 && (!strcasecmp(a0, "ssh") || !strcasecmp(a0, "conn"))) ? 0 : 'h';
   if (!strcmp(c->cmd, "channel") && (!strcmp(c->sub, "mode") || !strcmp(c->sub, "set")))
     return na > 1 ? 'c' : 0;
+  if (!strcmp(c->cmd, "server") && !strcmp(c->sub, "network"))
+    return na > 0 && !strcasecmp(a0, "set") ? 's' : 0;
   const char *f = cmd_flag(c);
   return f && !f[1] ? f[0] : 0;
 }
@@ -4093,6 +4178,13 @@ static void run_line(console_ui_t *ui, const char *line) {
       usnprintf(pp, sizeof(pp), "releases|%s|%s|%s", pc->arg, pc->extra[0], pc->extra[1]);
       break;
     }
+    case PRE_NET_JOIN:
+      /* is this hub empty, and what id does it hold now */
+      pop = CMD_ADMIN_NETWORK;
+      usnprintf(pp, sizeof(pp), "show");
+      usnprintf(pc->extra[0], sizeof(pc->extra[0]), "%s", na > 4 && strcmp(ws.w[argi + 4], "-")
+                                                              ? ws.w[argi + 4] : na > 1 ? ws.w[argi + 1] : "");
+      break;
     }
     pending_rq_t pr = rq;
     pr.kind = RQ_PRE;
@@ -4276,7 +4368,8 @@ static const arg_comp_t ARG_COMP[] = {
   {"server", "add", -1, CK_WORDS, "weight= max="},
   {"server", "set", -1, CK_WORDS, "weight= max= enabled=on enabled=off port= force"},
   {"server", "del", 1, CK_WORDS, "force"},
-  {"network", "set", -1, CK_WORDS, "name= alias= pace="},
+  {"server", "network", 0, CK_WORDS, "show set"},
+  {"server", "network", -1, CK_WORDS, "name= alias= pace= maxperhost="},
   {"ban", "list", 0, CK_WORDS, "*"},
   {"ban", "add", 0, CK_WORDS, "*"},
   {"ban", "add", 2, CK_WORDS, "perm sticky"},

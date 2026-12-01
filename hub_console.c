@@ -370,6 +370,7 @@ static bool key_matches(csess_t *x, const char *user, ssh_key key) {
   bool known = false;
   char owner[72] = "";
   pthread_mutex_lock(&g_pub_mu);
+  int ncreds = g_ncreds;
   for (int i = 0; i < g_ncreds; i++) {
     if (!known && user && strcmp(g_creds[i].name, user) == 0) {
       memcpy(want, g_creds[i].ed_pub, 32);
@@ -393,6 +394,11 @@ static bool key_matches(csess_t *x, const char *user, ssh_key key) {
     refuse_note(x, REFUSE_OTHERS_KEY, why);
   } else if (known) {
     refuse_note(x, REFUSE_WRONG_KEY, "the key offered is not this admin's");
+  } else if (ncreds == 0) {
+    /* a hub set up to join a network has none until it first links */
+    refuse_note(x, REFUSE_UNKNOWN,
+                "this hub has no admins yet (it takes them from its network when it "
+                "first links)");
   } else {
     refuse_note(x, REFUSE_UNKNOWN, "no such admin, and no admin has the key offered");
   }

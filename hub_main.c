@@ -6,6 +6,7 @@
 #endif
 #include <stdarg.h>
 #include <signal.h>
+#include <ctype.h>
 #include <time.h>
 #include <sys/time.h>
 #include <sys/types.h>
@@ -484,6 +485,7 @@ static void hub_peer_handshake(hub_state_t *state, hub_client_t *c,
     }
     hub_log_info("[PEER] Handshake complete with %s\n", c->ip);
     hub_link_offer(state, c, peer->uuid);
+    hub_netid_link_up(state, c); /* 2.5.5: our network id before any sync */
     /* hub_p2_link_up waits for the first frame back (peer_heard): a hub that
      * is frozen still accepts the TCP connect, and must not look linked. */
     hub_roster_send_to_peer(state, c); /* our k|rollcall + bots, past the damping */
@@ -547,6 +549,9 @@ static void hub_maintenance(hub_state_t *state) {
 
     /* This hub's public address: at start, then daily (never blocks). */
     hub_pubip_tick(state, now);
+
+    /* 2.5.5 network id: seal, announce, known-hub set upkeep. */
+    hub_netid_tick(state, now);
 
     /* Expired bans: one `del` per ban, self-throttled to BAN_SWEEP_INTERVAL. */
     hub_bans_sweep(state, now);
@@ -1191,6 +1196,83 @@ static void print_paste_lines(const hub_state_t *state, const char *pub_b64) {
                  "can dial its LAN address instead.", state->public_ip);
 }
 
+/* -setup "not the first hub": the network id and one hub of that network,
+ * one field per prompt, each asked again until it is valid; the hub is added
+ * through hub_peer_add (the console hub add's checks).  false = stdin ended. */
+static bool setup_join_network(hub_state_t *state) {
+    cli_note("Read these from a hub already on the network: ./irchub -id on its machine, "
+             "or hub show <name> on the console of any hub of the network.");
+    char nid[64] = "";
+    for (;;) {
+        cli_ask("network id", nid, sizeof(nid));
+        if (feof(stdin)) return false;
+        for (char *p = nid; *p; p++) *p = (char)tolower((unsigned char)*p);
+        if (hub_netid_valid(nid)) break;
+        cli_err("32 hex digits (the \"network id\" line of -id or hub show)");
+    }
+    cli_note("A hub of that network to link to:");
+    char addr[256] = "", canon[HUB_IP_TEXT_MAX];
+    for (;;) {
+        cli_ask("address", addr, sizeof(addr));
+        if (feof(stdin)) return false;
+        if (hub_ip_canon(addr, canon, sizeof(canon))) break;
+        cli_err("an IPv4 or IPv6 address (no host names: the hub never resolves them)");
+    }
+    int port = 0;
+    for (;;) {
+        char pb[16] = "";
+        cli_ask("port", pb, sizeof(pb));
+        if (feof(stdin)) return false;
+        char *end = NULL;
+        long v = strtol(pb, &end, 10);
+        if (pb[0] && end && !*end && v >= 1 && v <= 65535) {
+            port = (int)v;
+            break;
+        }
+        cli_err("a port, 1-65535");
+    }
+    char uuid[64] = "";
+    for (;;) {
+        cli_ask("uuid", uuid, sizeof(uuid));
+        if (feof(stdin)) return false;
+        for (char *p = uuid; *p; p++) *p = (char)tolower((unsigned char)*p);
+        if (hub_uuid_valid(uuid) && strcmp(uuid, state->hub_uuid) != 0) break;
+        cli_err(hub_uuid_valid(uuid) ? "that is this hub's own uuid"
+                                     : "a uuid, 8-4-4-4-12 hex digits");
+    }
+    char name[64] = "";
+    for (;;) {
+        cli_ask("name", name, sizeof(name));
+        if (feof(stdin)) return false;
+        if (strcmp(name, "-") == 0 || hub_name_valid(name)) break;
+        cli_err("letters, digits, '.', '_' or '-' (or - for none)");
+    }
+    if (strcmp(name, "-") == 0) name[0] = '\0';
+    char key[COMBINED_KEY_B64 + 8] = "";
+    for (;;) {
+        cli_ask("public key", key, sizeof(key));
+        if (feof(stdin)) return false;
+        unsigned char raw[COMBINED_KEY_LEN];
+        bool ok = hub_peer_key_decode(key, raw);
+        bool own = ok && memcmp(raw, state->hub_ed25519_pub, ED25519_KEY_LEN) == 0 &&
+                   memcmp(raw + ED25519_KEY_LEN, state->hub_x25519_pub, X25519_KEY_LEN) == 0;
+        secure_wipe(raw, sizeof(raw));
+        if (ok && !own) break;
+        cli_err(own ? "that is this hub's own key"
+                    : "the 88-character public key (the \"public key\" line)");
+    }
+    const char *code = NULL, *hint = NULL;
+    char msg[256];
+    if (!hub_peer_add(state, canon, port, uuid, name, key, &code, msg, sizeof(msg), &hint)) {
+        cli_err("%s", msg);
+        return false;
+    }
+    snprintf(state->net_join, sizeof(state->net_join), "%.*s", NETID_HEX_LEN, nid);
+    state->net_join_ts = time(NULL);
+    cli_ok("joins network %s through %s", nid, name[0] ? name : canon);
+    return true;
+}
+
 /* -id: print this hub's name, uuid, public key and fingerprints — what
  * another hub's `hub add` and a bot's -setup / +hub need — from the config
  * (the key lives there; hub_public.b64 is only -setup's copy), and exit.
@@ -1237,8 +1319,35 @@ static int run_identity(hub_state_t *state, char *password) {
     cli_skv("name", "%s", state->hub_friendly_name[0] ? state->hub_friendly_name : "-");
     cli_skv("uuid", "%s", state->hub_uuid);
     cli_skv("listening", "%s", listen_hp);
-    /* -id is offline and read-only: the address the running hub last looked up */
-    cli_skv("public", "%s", state->public_ip[0] ? state->public_ip : "(not looked up yet)");
+    /* -id stays read-only: a fresh lookup is shown (and used for the paste
+     * lines below) but never written; on failure, the address the running
+     * hub last looked up. */
+    {
+        char fresh[sizeof(state->public_ip)];
+        int src = -1;
+        if (hub_pubip_lookup(fresh, sizeof(fresh), &src)) {
+            snprintf(state->public_ip, sizeof(state->public_ip), "%s", fresh);
+            cli_skv("public", "%s (looked up now)", state->public_ip);
+        } else if (state->public_ip[0] && state->public_ip_at > 0) {
+            char when[32];
+            struct tm tmv;
+            localtime_r(&state->public_ip_at, &tmv);
+            strftime(when, sizeof(when), "%Y-%m-%d %H:%M", &tmv);
+            cli_skv("public", "%s (lookup failed; last looked up %s)", state->public_ip, when);
+        } else if (state->public_ip[0]) {
+            cli_skv("public", "%s (lookup failed; stored)", state->public_ip);
+        } else {
+            cli_skv("public", "(lookup failed; none stored)");
+        }
+    }
+    if (state->net_id[0])
+        cli_skv("network id", "%s %s %s", state->net_id, cli_g(CLI_G_DOT),
+                state->net_sealed ? "sealed" : "provisional");
+    else if (state->net_join[0])
+        cli_skv("network id", "joining %s (on the first link to a hub of it)",
+                state->net_join);
+    else
+        cli_skv("network id", "none yet (set when the first bot or hub links)");
     cli_skv("public key", "%s", pub_b64);
     cli_skv("fingerprint", "%s", fp);
     cli_skv("host key", "ssh-ed25519 %s", ssh_fp);
@@ -1374,11 +1483,18 @@ int main(int argc, char *argv[]) {
                  HUB_CONFIG_FILE);
         char admin_name[64], admin_pub_b64[COMBINED_KEY_B64 + 1], admin_uuid[37];
         char pub_b64_keep[COMBINED_KEY_B64 + 1], id_fp[KEY_FP_LEN + 1], sshfp[80];
+        bool first_hub = true;
         for (;;) {
             int step = 0;
             /* a restart (no at the summary) begins from nothing */
             state.user_record_count = 0;
             state.mask_record_count = 0;
+            state.peer_count = 0;
+            state.known_hub_count = 0;
+            state.net_id[0] = state.net_join[0] = '\0';
+            state.net_sealed = false;
+            state.net_id_ts = state.net_join_ts = 0;
+            first_hub = true;
             memset(admin_name, 0, sizeof(admin_name));
             memset(admin_pub_b64, 0, sizeof(admin_pub_b64));
             pub_b64_keep[0] = id_fp[0] = sshfp[0] = '\0';
@@ -1531,67 +1647,92 @@ int main(int argc, char *argv[]) {
              * have no password: the operator generates the admin's keypair on the
              * admin's own machine (keygen <name>) and imports only the PUBLIC key
              * here.  The hub never sees or prints a user's private key. */
-            cli_step(++step, "First admin");
-            cli_note("The first named admin can log in to this hub's SSH console and command "
-                     "bots over IRC.  Admins sign in with a Curve25519 key, not a password: on "
-                     "the admin's own machine run ./keygen <name> (irchub/bin/keygen or "
-                     "ircbot/utils/keygen), keep the <ts>_<name>.private.b64 there (chmod 600) "
-                     "and give the <ts>_<name>.public.b64 here.");
-            while (admin_name[0] == '\0') {
-                cli_ask("name", admin_name, sizeof(admin_name));
-                if (feof(stdin)) break;
-                if (strchr(admin_name, ' ') || strchr(admin_name, '|')) {
-                    cli_err("a name with no spaces or '|' (e.g. admin)");
-                    admin_name[0] = '\0';
+            /* 2.5.5: the network this hub belongs to.  The first hub of a new
+             * network seals an id now; any other hub names that id and one hub
+             * of the network, and takes the id, admins and config from it on
+             * its first link (net_join|, hub_netid.c). */
+            cli_step(++step, "Network");
+            cli_note("Every hub and bot of one network shares its network id; hubs of "
+                     "different networks never link.");
+            first_hub = cli_ask_yes("Is this the first hub of a new network?", true);
+            if (feof(stdin)) return 1;
+            if (first_hub) {
+                if (!hub_netid_setup_mint(&state)) {
+                    cli_err("no random bytes for a network id");
+                    return 1;
                 }
-            }
-            if (!admin_name[0]) {
-                cli_err("no admin name given: setup stopped");
-                return 1;
-            }
-            if (!setup_read_pubkey(admin_name, admin_pub_b64)) {
-                cli_err("no public key given: setup stopped");
+                cli_ok("network id %s (sealed)", state.net_id);
+            } else if (!setup_join_network(&state)) {
                 return 1;
             }
 
-            /* Generate UUID and create the user record */
-            generate_uuid_v4(admin_uuid, sizeof(admin_uuid));
-            time_t now = time(NULL);
-            if (state.user_record_count < MAX_HUB_USER_RECORDS) {
-                hub_user_record_t *u = &state.user_records[state.user_record_count++];
-                memset(u, 0, sizeof(*u));
-                snprintf(u->uuid,       sizeof(u->uuid),       "%s", admin_uuid);
-                snprintf(u->name,       sizeof(u->name),       "%s", admin_name);
-                snprintf(u->pubkey_b64, sizeof(u->pubkey_b64), "%s", admin_pub_b64);
-                u->has_pubkey = true;
-                u->type = 'a'; u->is_active = true; u->timestamp = now;
-            }
+            if (first_hub) {
+                cli_step(++step, "First admin");
+                cli_note("The first named admin can log in to this hub's SSH console and command "
+                         "bots over IRC.  Admins sign in with a Curve25519 key, not a password: on "
+                         "the admin's own machine run ./keygen <name> (irchub/bin/keygen or "
+                         "ircbot/utils/keygen), keep the <ts>_<name>.private.b64 there (chmod 600) "
+                         "and give the <ts>_<name>.public.b64 here.");
+                while (admin_name[0] == '\0') {
+                    cli_ask("name", admin_name, sizeof(admin_name));
+                    if (feof(stdin)) break;
+                    if (strchr(admin_name, ' ') || strchr(admin_name, '|')) {
+                        cli_err("a name with no spaces or '|' (e.g. admin)");
+                        admin_name[0] = '\0';
+                    }
+                }
+                if (!admin_name[0]) {
+                    cli_err("no admin name given: setup stopped");
+                    return 1;
+                }
+                if (!setup_read_pubkey(admin_name, admin_pub_b64)) {
+                    cli_err("no public key given: setup stopped");
+                    return 1;
+                }
 
-            cli_note("Usermasks the admin is known by on IRC (e.g. nick!*@*.example.com); an "
-                     "empty line ends the list, at least one.");
-            int masks_added = 0;
-            while (state.mask_record_count < MAX_HUB_USER_MASKS) {
-                char mask_buf[MAX_MASK_LEN] = {0}, label[24];
-                snprintf(label, sizeof(label), "usermask %d", masks_added + 1);
-                cli_ask(label, mask_buf, sizeof(mask_buf));
-                if (feof(stdin)) break;
-                if (mask_buf[0] == '\0') {
-                    if (masks_added == 0) {
-                        cli_err("at least one usermask");
+                /* Generate UUID and create the user record */
+                generate_uuid_v4(admin_uuid, sizeof(admin_uuid));
+                time_t now = time(NULL);
+                if (state.user_record_count < MAX_HUB_USER_RECORDS) {
+                    hub_user_record_t *u = &state.user_records[state.user_record_count++];
+                    memset(u, 0, sizeof(*u));
+                    snprintf(u->uuid,       sizeof(u->uuid),       "%s", admin_uuid);
+                    snprintf(u->name,       sizeof(u->name),       "%s", admin_name);
+                    snprintf(u->pubkey_b64, sizeof(u->pubkey_b64), "%s", admin_pub_b64);
+                    u->has_pubkey = true;
+                    u->type = 'a'; u->is_active = true; u->timestamp = now;
+                }
+
+                cli_note("Usermasks the admin is known by on IRC (e.g. nick!*@*.example.com); an "
+                         "empty line ends the list, at least one.");
+                int masks_added = 0;
+                while (state.mask_record_count < MAX_HUB_USER_MASKS) {
+                    char mask_buf[MAX_MASK_LEN] = {0}, label[24];
+                    snprintf(label, sizeof(label), "usermask %d", masks_added + 1);
+                    cli_ask(label, mask_buf, sizeof(mask_buf));
+                    if (feof(stdin)) break;
+                    if (mask_buf[0] == '\0') {
+                        if (masks_added == 0) {
+                            cli_err("at least one usermask");
+                            continue;
+                        }
+                        break;
+                    }
+                    if (!strchr(mask_buf, '!') || !strchr(mask_buf, '@')) {
+                        cli_err("a usermask holds '!' and '@' (nick!user@host)");
                         continue;
                     }
-                    break;
+                    hub_mask_record_t *m = &state.mask_records[state.mask_record_count++];
+                    memset(m, 0, sizeof(*m));
+                    snprintf(m->uuid, sizeof(m->uuid), "%s", admin_uuid);
+                    snprintf(m->mask, sizeof(m->mask), "%s", mask_buf);
+                    m->is_active = true; m->timestamp = now;
+                    masks_added++;
                 }
-                if (!strchr(mask_buf, '!') || !strchr(mask_buf, '@')) {
-                    cli_err("a usermask holds '!' and '@' (nick!user@host)");
-                    continue;
-                }
-                hub_mask_record_t *m = &state.mask_records[state.mask_record_count++];
-                memset(m, 0, sizeof(*m));
-                snprintf(m->uuid, sizeof(m->uuid), "%s", admin_uuid);
-                snprintf(m->mask, sizeof(m->mask), "%s", mask_buf);
-                m->is_active = true; m->timestamp = now;
-                masks_added++;
+            } else {
+                cli_step(++step, "Admins");
+                cli_note("None asked here: admins, users, channels and bans come from the "
+                         "network when this hub first links.");
             }
 
             /* The summary: every answer, and what to paste elsewhere. */
@@ -1605,7 +1746,26 @@ int main(int argc, char *argv[]) {
             cli_skv("uuid", "%s", state.hub_uuid);
             cli_skv("key", "%s", id_fp);
             cli_skv("host key", "ssh-ed25519 %s", sshfp);
-            {
+            if (first_hub) {
+                cli_skv("network id", "%s %s sealed (new network)", state.net_id,
+                        cli_g(CLI_G_DOT));
+            } else {
+                const hub_peer_config_t *jp = &state.peers[0];
+                char jhp[HUB_HOSTPORT_MAX], jfp[KEY_FP_LEN + 1];
+                unsigned char jk[COMBINED_KEY_LEN];
+                memcpy(jk, jp->ed_pub, ED25519_KEY_LEN);
+                memcpy(jk + ED25519_KEY_LEN, jp->x25519_pub, X25519_KEY_LEN);
+                hub_crypto_key_fingerprint(jk, jfp);
+                hub_hostport_format(jhp, sizeof(jhp), jp->ip, jp->port);
+                cli_skv("network id", "%s %s joins it on the first link", state.net_join,
+                        cli_g(CLI_G_DOT));
+                cli_skv("links to", "%s %s %s %s key %s",
+                        jp->friendly_name[0] ? jp->friendly_name : "-", cli_g(CLI_G_DOT),
+                        jhp, cli_g(CLI_G_DOT), jfp);
+                cli_skv("its uuid", "%s", jp->uuid);
+                cli_skv("admins", "from the network (none here until it links)");
+            }
+            if (first_hub) {
                 unsigned char raw[COMBINED_KEY_LEN];
                 char fp[KEY_FP_LEN + 1] = "";
                 if (hub_crypto_pubkey_b64_decode(admin_pub_b64, raw))
@@ -1614,10 +1774,16 @@ int main(int argc, char *argv[]) {
             }
             for (int i = 0; i < state.mask_record_count; i++)
                 cli_skv(i == 0 ? "usermasks" : "", "%s", state.mask_records[i].mask);
-            cli_skv("admin login", "ssh -i <ts>_%s_ed25519 -p %d %s@%s", admin_name,
-                    state.port, admin_name,
-                    hub_dial_address(&state) ? hub_dial_address(&state) : "<this hub>");
+            if (first_hub)
+                cli_skv("admin login", "ssh -i <ts>_%s_ed25519 -p %d %s@%s", admin_name,
+                        state.port, admin_name,
+                        hub_dial_address(&state) ? hub_dial_address(&state) : "<this hub>");
             print_paste_lines(&state, pub_b64_keep);
+            if (!first_hub)
+                cli_note("Paste the hub add line above on the console of %s: that is the "
+                         "network's consent.  Until then this hub dials it and is refused.",
+                         state.peers[0].friendly_name[0] ? state.peers[0].friendly_name
+                                                         : state.peers[0].ip);
             cli_rule();
             if (cli_ask_yes("write " HUB_CONFIG_FILE "?", true)) break;
             if (feof(stdin)) return 1;
@@ -1633,9 +1799,15 @@ int main(int argc, char *argv[]) {
         printf("\n");
         cli_ok("wrote %s and hub_public.b64", HUB_CONFIG_FILE);
         cli_kv("next", "./irchub -p, then ./irchub");
-        cli_note("-p writes a machine-bound password file, so the hub starts without typing "
-                 "the password; ./irchub alone asks for it.  The admin's SSH key is the "
-                 "<ts>_%s_ed25519 keygen wrote with the IRC key.", admin_name);
+        if (first_hub)
+            cli_note("-p writes a machine-bound password file, so the hub starts without "
+                     "typing the password; ./irchub alone asks for it.  The admin's SSH key "
+                     "is the <ts>_%s_ed25519 keygen wrote with the IRC key.", admin_name);
+        else
+            cli_note("-p writes a machine-bound password file, so the hub starts without "
+                     "typing the password; ./irchub alone asks for it.  Once it links it "
+                     "takes the network's id, admins and config; the network's admins log "
+                     "in here with their own keys.");
         printf("\n");
 
         secure_wipe(state.hub_ed25519_priv, 32);
@@ -1785,6 +1957,11 @@ int main(int argc, char *argv[]) {
         hub_log_error("[HUB] No Curve25519 keypair in config. Re-run -setup.\n");
         return 1;
     }
+    hub_netid_start(&state); /* 2.5.5: network id + this hub's own key in the set */
+    if (state.net_join[0])
+        hub_log_info("[NET] set up to join network %.8s: it links to its configured hub, "
+                     "then takes the network's id, admins and config; no console login "
+                     "until then\n", state.net_join);
 
     /* Per-hub independent keypairs (no shared-keypair mesh).
      * Peers without a registered pubkey are refused at handshake time —

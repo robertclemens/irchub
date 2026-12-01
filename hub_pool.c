@@ -7,6 +7,7 @@
  * wrongnet. */
 #include "hub.h"
 
+#include <arpa/inet.h>
 #include <openssl/evp.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -217,7 +218,7 @@ static void report_apply(hub_state_t *state, int from_fd, bool local, const char
     strikes_clear(uuid);
     if (!linked_noted(uuid, network))
       hub_log_warning("[POOL] Server %s (%s) says NETWORK=%s, but %s proved it linked to %s; "
-                      "to accept that name: network set alias=%s%s%s\n",
+                      "to accept that name: server network set alias=%s%s%s\n",
                       s.host, uuid, network, who, net.name, net.aliases,
                       net.aliases[0] ? "," : "", network);
     return;
@@ -350,6 +351,21 @@ bool hub_pool_irc_link(hub_state_t *state, hub_client_t *client, const char *pay
   snprintf(client->bot_irc_network, sizeof(client->bot_irc_network), "%s", net);
   if (changed && ent[0] && net[0] && strcmp(f[2], "up") == 0) learn_from_link(state, client, ent, net);
   return changed;
+}
+
+bool hub_pool_irc_src(hub_state_t *state, hub_client_t *client, const char *payload) {
+  if (client->type != CLIENT_BOT || !client->authenticated || !payload) return false;
+  char src[ROSTER_IP_MAX + 1] = "";
+  /* "-" = none; anything else must be an IPv4/IPv6 literal */
+  if (strcmp(payload, "-") != 0 &&
+      (strnlen(payload, HUB_IP_INPUT_MAX) >= HUB_IP_INPUT_MAX ||
+       !hub_ip_canon(payload, src, sizeof(src)))) {
+    hub_log_debug("[POOL] Malformed IRC source from %s dropped\n", hub_who_client(state, client));
+    return false;
+  }
+  if (strcmp(client->bot_irc_src, src) == 0) return false;
+  snprintf(client->bot_irc_src, sizeof(client->bot_irc_src), "%s", src);
+  return true;
 }
 
 /* One channel name as RFC 2812 has it: a # & + ! start, then no NUL, BEL,
@@ -503,24 +519,38 @@ static int view_build(hub_state_t *state, char *out, size_t cap) {
   return (int)off;
 }
 
-/* ---- server order (plan 2026-11-24_server_order_plan.md) ----------------
+/* ---- server order (plan 2026-11-24_server_order_plan.md §4, caps §12) ----
  *
- * Every hub computes every bot's server order from replicated config only:
+ * Every hub computes every bot's server order from the replicated config --
  * the usable S| entries of POOL_DEFAULT_NET (weight, max), the active bots
- * and the host of each bot's published hostmask (its origin: what the IRC
- * server sees), and the network's pace gap.  The same input gives the same
- * orders on every hub, so no hub asks another anything.
+ * and each bot's origin, the network's pace gap, hs|maxperhost -- and, since
+ * 2.5.5, from where each bot is on IRC now (its seat: its own link, else the
+ * roster's i|).  Hubs see a link change a moment apart, so their orders agree
+ * once the roster settles; a bot takes its order from its own hub only.
  *
+ *  origin the host of a bot's published hostmask: an IPv4 address as is
+ *         (/32), an IPv6 address as its /64, a name lower-cased.
+ *  caps   maxperhost (hard): never more bots of one origin on one server,
+ *         counting each sibling's seat and its first (a connected bot does
+ *         not move, and goes back to its first when it reconnects).  A bot
+ *         with no server under it is unplaced: an empty order, it stays off
+ *         IRC (a 2.5.4 bot, which cannot take one, gets its rank order).
+ *         max (soft, per server): a full server is no bot's first while
+ *         another has room; past every max the overflow goes where it is
+ *         least over for its weight.
  *  rank   weighted rendezvous: a server's score for a bot is the highest of
  *         its `weight` hashes H(bot|server#k) (k = 0 is H(bot|server)), so
  *         a server is a bot's best with odds in proportion to its weight.
- *  first  bots in uuid order take their best server that no earlier bot of
- *         the same origin took first and that is under its share
- *         (ceil(bots * w / W), capped by max); a sibling-free server beats
- *         one under its share.
- *  rest   position by position: the best server not yet in the order that
- *         no earlier sibling holds at that position, so siblings that lose
- *         their servers together fall back to different ones.
+ *  first  bots in uuid order, of the servers under maxperhost, take their
+ *         best in the first non-empty class: sibling-free and under share >
+ *         sibling-free and under max > under share > under max > least over.
+ *         share = floor(bots * w / W), capped by max, plus one more on as
+ *         many servers as bots are left over, first come.
+ *  rest   position by position, servers under maxperhost only: the best not
+ *         yet in the order that no earlier sibling holds at that position
+ *         (then: held only by siblings whose order differs so far), under its
+ *         max before over it, so siblings that lose their servers together
+ *         fall back to different ones.
  *  slot   siblings that share a first server take turns: slot k of m dials
  *         only at a second t with t % (m * pace_gap) == k * pace_gap (one
  *         host, one clock), so two never dial it closer than the gap.
@@ -528,7 +558,9 @@ static int view_build(hub_state_t *state, char *out, size_t cap) {
  * A bot dials in that order (ircbot pool.c); a new order never moves a
  * connected bot, it applies at its next connect. */
 
-#define ORDER_DEBOUNCE 2 /* s an input must hold still before a recompute */
+#define ORDER_DEBOUNCE 2   /* s an input must hold still before a recompute */
+#define MPH_SETTLE     300 /* s up before an unset maxperhost is written     */
+#define MPH_HOSTS_MAX  16  /* hosts kept for the console / the log           */
 
 typedef struct {
   char uuid[POOL_UUID_LEN + 1];
@@ -538,15 +570,24 @@ typedef struct {
 typedef struct {
   char uuid[64];
   char origin[MAX_MASK_LEN];
-  int first;                      /* index into the servers                 */
+  char src[ROSTER_IP_MAX + 8];    /* the address it dials IRC from (vhost,
+                                     else its link's), IPv6 as its /64; ""
+                                     = unknown                             */
+  int seat;                       /* server it is on now, -1 = none        */
+  int first;                      /* -1 = unplaced                         */
   int n;
-  unsigned char pos[MAX_POOL_SERVERS];
-  uint64_t score[MAX_POOL_SERVERS];
+  unsigned char rk[MAX_POOL_SERVERS];  /* rank order, best first          */
+  unsigned char pos[MAX_POOL_SERVERS]; /* the order                       */
 } ord_bot_t;
 
 typedef struct {
   char uuid[64];
-  char line[POOL_R_LINE_MAX];
+  char line[POOL_R_LINE_MAX];     /* to a 2.5.5 bot: the servers it may dial
+                                     now (n = 0: unplaced, or every server of
+                                     its order full of its host for now)   */
+  char legacy[POOL_R_LINE_MAX];   /* to a 2.5.4 bot: never empty           */
+  bool first;                     /* placed: first_uuid is its first       */
+  char first_uuid[POOL_UUID_LEN + 1];
 } ord_out_t;
 
 static ord_out_t g_orders[MAX_BOTS];
@@ -554,6 +595,8 @@ static int g_order_count;
 static uint64_t g_order_input;
 static time_t g_order_input_at;
 static bool g_order_dirty = true;
+/* the caps as the last recompute saw them (console, log) */
+static hub_pool_caps_t g_caps;
 
 static uint64_t fnv64(uint64_t h, const char *s) {
   for (; *s; s++) {
@@ -580,11 +623,60 @@ static uint64_t ord_hash(const char *bot, const char *srv, int k) {
   return v;
 }
 
-/* The host of a "nick!ident@host" mask, lower-cased; "" without one. */
+/* An address as maxperhost counts it: IPv6 as its /64, IPv4 as is; "" for
+ * anything else. */
+static void ord_addr_key(const char *ip, char *out, size_t cap) {
+  out[0] = '\0';
+  struct in6_addr a6;
+  struct in_addr a4;
+  if (!ip || !ip[0]) return;
+  if (inet_pton(AF_INET, ip, &a4) == 1) {
+    snprintf(out, cap, "%s", ip);
+  } else if (inet_pton(AF_INET6, ip, &a6) == 1) {
+    const unsigned char *b = a6.s6_addr;
+    snprintf(out, cap, "%x:%x:%x:%x::/64", (unsigned)(b[0] << 8 | b[1]),
+             (unsigned)(b[2] << 8 | b[3]), (unsigned)(b[4] << 8 | b[5]),
+             (unsigned)(b[6] << 8 | b[7]));
+  }
+}
+
+/* The address a bot dials IRC from, as maxperhost counts it: its reported
+ * vhost (CMD_BOT_IRC_SRC), else the address its hub link comes from; its
+ * own link here first, else the newest roster row.  Known before the bot's
+ * first IRC connect, unlike its h| mask. */
+static void ord_src(const hub_state_t *state, const char *bot_uuid, char *out, size_t cap) {
+  out[0] = '\0';
+  for (int i = 0; i < state->client_count; i++) {
+    const hub_client_t *c = state->clients[i];
+    if (c->type == CLIENT_BOT && c->authenticated && !c->retiring && strcmp(c->id, bot_uuid) == 0) {
+      ord_addr_key(c->bot_irc_src[0] ? c->bot_irc_src : c->ip, out, cap);
+      return;
+    }
+  }
+  time_t at = 0;
+  for (int i = 0; i < state->roster_count; i++) {
+    const bot_roster_t *r = &state->roster[i];
+    if (strcmp(r->bot_uuid, bot_uuid) != 0 || r->reported_at < at) continue;
+    at = r->reported_at;
+    ord_addr_key(r->src[0] ? r->src : r->ip, out, cap);
+  }
+}
+
+/* The origin of a "nick!ident@host" mask: "" without a host; an IPv6
+ * address as its /64 ("2001:db8:1:2::/64"), anything else lower-cased (an
+ * IPv4 address is its own /32).  What an ircd counts clones by. */
 static void ord_origin(const char *mask, char *out, size_t cap) {
   out[0] = '\0';
   const char *at = mask ? strrchr(mask, '@') : NULL;
   if (!at || !at[1]) return;
+  struct in6_addr a6;
+  if (strchr(at + 1, ':') && inet_pton(AF_INET6, at + 1, &a6) == 1) {
+    const unsigned char *b = a6.s6_addr;
+    snprintf(out, cap, "%x:%x:%x:%x::/64", (unsigned)(b[0] << 8 | b[1]),
+             (unsigned)(b[2] << 8 | b[3]), (unsigned)(b[4] << 8 | b[5]),
+             (unsigned)(b[6] << 8 | b[7]));
+    return;
+  }
   size_t n = 0;
   for (const char *p = at + 1; *p && n + 1 < cap; p++)
     out[n++] = (*p >= 'A' && *p <= 'Z') ? (char)(*p - 'A' + 'a') : *p;
@@ -598,9 +690,52 @@ static int ord_bot_cmp(const void *a, const void *b) {
   return strcmp(((const ord_bot_t *)a)->uuid, ((const ord_bot_t *)b)->uuid);
 }
 
+/* Two bots of one host: the same IRC-visible host (h| mask), or the same
+ * address they dial IRC from (vhost, else their link's address: known
+ * before a new bot's first connect).  Bots with different vhosts on one
+ * machine differ in both.  A bot with neither is its own. */
+static bool ord_siblings(const ord_bot_t *a, const ord_bot_t *b) {
+  return (a->origin[0] && strcmp(a->origin, b->origin) == 0) ||
+         (a->src[0] && strcmp(a->src, b->src) == 0);
+}
+
+/* The maxperhost an unset network gets: the least that places every bot,
+ * the most bots of one origin over the usable servers rounded up, 1 at
+ * least. */
+static int ord_need(const ord_bot_t *bots, int nb, int ns) {
+  int need = 1;
+  for (int b = 0; b < nb && ns > 0; b++) {
+    int c = 0;
+    bool dup = false;
+    for (int o = 0; o < nb && !dup; o++) {
+      if (!ord_siblings(&bots[o], &bots[b]) && o != b) continue;
+      if (o < b) dup = true; /* counted at its first bot */
+      c++;
+    }
+    if (dup) continue;
+    int v = (c + ns - 1) / ns;
+    if (v > need) need = v;
+  }
+  return need > POOL_MAX_MAX ? POOL_MAX_MAX : need;
+}
+
+/* The hub's maxperhost: *set when hs|maxperhost is stamped; unset, the
+ * test hook's value, else `need`.  0 = off. */
+static int ord_mph(const hub_state_t *state, int need, bool *set) {
+  *set = state->maxperhost_ts > 0;
+  if (*set) return state->maxperhost_setting;
+#ifdef IRC_TEST_HOOKS
+  /* A testnet has every bot on one host: tests that add bots later would
+   * find them unplaced.  test_64 sets maxperhost itself. */
+  const char *hook = getenv("IRCHUB_TEST_POOL_MPH");
+  if (hook && hook[0] >= '0' && hook[0] <= '9' && atoi(hook) <= POOL_MAX_MAX) return atoi(hook);
+#endif
+  return need;
+}
+
 /* The inputs, sorted; their digest.  Returns the bot count. */
 static int ord_inputs(const hub_state_t *state, ord_srv_t *srv, int *nsrv, ord_bot_t *bots,
-                      int *gap, uint64_t *digest) {
+                      int *gap, int *mph, bool *mph_set, int *need, uint64_t *digest) {
   int ns = 0, nb = 0;
   for (int i = 0; i < state->global_entry_count && ns < MAX_POOL_SERVERS; i++) {
     const config_entry_t *e = &state->global_entries[i];
@@ -622,6 +757,13 @@ static int ord_inputs(const hub_state_t *state, ord_srv_t *srv, int *nsrv, ord_b
     for (int j = 0; j < b->entry_count; j++)
       if (strcmp(b->entries[j].key, "h") == 0)
         ord_origin(b->entries[j].value, bots[nb].origin, sizeof(bots[nb].origin));
+    ord_src(state, b->uuid, bots[nb].src, sizeof(bots[nb].src));
+    /* its seat: up on IRC on a usable entry */
+    char ent[POOL_UUID_LEN + 1];
+    bots[nb].seat = -1;
+    if (strcmp(hub_pool_bot_link(state, b->uuid, ent, sizeof(ent)), "up") == 0 && ent[0])
+      for (int s = 0; s < ns; s++)
+        if (strcmp(srv[s].uuid, ent) == 0) bots[nb].seat = s;
     nb++;
   }
   qsort(bots, (size_t)nb, sizeof(bots[0]), ord_bot_cmp);
@@ -629,26 +771,55 @@ static int ord_inputs(const hub_state_t *state, ord_srv_t *srv, int *nsrv, ord_b
   time_t ts;
   net_get(state, POOL_DEFAULT_NET, &net, &ts);
   *gap = net.pace_gap;
+  *need = ord_need(bots, nb, ns);
+  *mph = ord_mph(state, *need, mph_set);
   uint64_t h = 14695981039346656037ULL;
   char num[48];
-  snprintf(num, sizeof(num), "g%d\n", *gap);
+  snprintf(num, sizeof(num), "g%d|m%d\n", *gap, *mph);
   h = fnv64(h, num);
   for (int i = 0; i < ns; i++) {
     snprintf(num, sizeof(num), "|%d|%d\n", srv[i].weight, srv[i].max);
     h = fnv64(fnv64(h, srv[i].uuid), num);
   }
-  for (int i = 0; i < nb; i++) h = fnv64(fnv64(fnv64(h, bots[i].uuid), "|"), bots[i].origin);
+  for (int i = 0; i < nb; i++) {
+    snprintf(num, sizeof(num), "|%d\n", bots[i].seat);
+    h = fnv64(fnv64(fnv64(fnv64(fnv64(fnv64(h, bots[i].uuid), "|"), bots[i].origin), "|"),
+                      bots[i].src), num);
+  }
   *nsrv = ns;
   *digest = h;
   return nb;
 }
 
-/* Two bots of one origin.  A bot with no published mask is its own. */
-static bool ord_siblings(const ord_bot_t *a, const ord_bot_t *b) {
-  return a->origin[0] && strcmp(a->origin, b->origin) == 0;
+/* Bot b may have server s under maxperhost: its siblings' firsts there (of
+ * the bots before b while firsts are being given, of all of them after)
+ * stay under mph.  mph 0 = no cap.  Config only: where bots sit now filters
+ * the order a bot is sent (ord_seat_ok), never the order itself. */
+static bool ord_hard_ok(const ord_bot_t *bots, int nb, int b, int s, int mph, bool all_firsts) {
+  if (mph <= 0) return true;
+  int n = 0;
+  for (int o = 0; o < nb; o++) {
+    if (o == b || !ord_siblings(&bots[o], &bots[b])) continue;
+    n += (all_firsts || o < b) && bots[o].first == s;
+  }
+  return n < mph;
 }
 
-static void ord_compute(const ord_srv_t *srv, int ns, ord_bot_t *bots, int nb) {
+/* Bot b may dial server s now: its siblings on s, plus those off IRC that
+ * have s first (they go there next), stay under mph.  A connected bot does
+ * not move, so one off its first, or over a cap lowered under it, holds its
+ * server until it leaves. */
+static bool ord_seat_ok(const ord_bot_t *bots, int nb, int b, int s, int mph) {
+  if (mph <= 0) return true;
+  int n = 0;
+  for (int o = 0; o < nb; o++) {
+    if (o == b || !ord_siblings(&bots[o], &bots[b])) continue;
+    n += bots[o].seat == s || (bots[o].seat < 0 && bots[o].first == s);
+  }
+  return n < mph;
+}
+
+static void ord_compute(const ord_srv_t *srv, int ns, ord_bot_t *bots, int nb, int mph) {
   /* rank: each bot's servers by score, best first (ties: server uuid). */
   for (int b = 0; b < nb; b++) {
     uint64_t sc[MAX_POOL_SERVERS];
@@ -660,82 +831,203 @@ static void ord_compute(const ord_srv_t *srv, int ns, ord_bot_t *bots, int nb) {
       }
       sc[s] = best;
     }
-    /* rank[] = server indexes by score; insertion sort, ns <= 64 */
-    int rank[MAX_POOL_SERVERS];
+    /* insertion sort, ns <= 64; equal scores keep uuid order (srv[] sorted) */
     for (int s = 0; s < ns; s++) {
       int j = s;
-      while (j > 0 && sc[rank[j - 1]] < sc[s]) {
-        rank[j] = rank[j - 1];
+      while (j > 0 && sc[bots[b].rk[j - 1]] < sc[s]) {
+        bots[b].rk[j] = bots[b].rk[j - 1];
         j--;
       }
-      rank[j] = s; /* equal scores keep uuid order: srv[] is sorted */
+      bots[b].rk[j] = (unsigned char)s;
     }
-    for (int s = 0; s < ns; s++) {
-      bots[b].pos[s] = (unsigned char)rank[s];
-      bots[b].score[s] = sc[rank[s]];
-    }
+    bots[b].first = -1;
     bots[b].n = 0;
   }
   long long wsum = 0;
   for (int s = 0; s < ns; s++) wsum += srv[s].weight;
-  int load[MAX_POOL_SERVERS] = {0}, cap[MAX_POOL_SERVERS];
+  /* the share: floor(nb * w / W) each (capped by max), and the bots that
+   * leave over (`extra`, fewer than the servers) one more on as many
+   * servers, first come: equal weights land within one of even (7 on 3:
+   * 3,2,2, never 3,3,1).  A new order moves no connected bot, so a tight
+   * bound costs nothing. */
+  int load[MAX_POOL_SERVERS] = {0}, base[MAX_POOL_SERVERS];
+  long long given = 0;
   for (int s = 0; s < ns; s++) {
-    /* the exact share ceil(nb * w / W), at least 1: a new order moves no
-     * connected bot, so a tight bound costs nothing */
-    long long c = wsum > 0 ? ((long long)nb * srv[s].weight + wsum - 1) / wsum : nb;
-    if (c < 1) c = 1;
+    long long c = wsum > 0 ? (long long)nb * srv[s].weight / wsum : nb;
     if (srv[s].max > 0 && c > srv[s].max) c = srv[s].max;
-    cap[s] = (int)c;
+    base[s] = (int)c;
+    given += c;
   }
-  /* first: rank order, preferring (no sibling, under cap) > (no sibling) >
-   * (under cap) > best. */
+  int extra = given < nb ? (int)(nb - given) : 0;
+  /* first: rank order within maxperhost, by class (see the top). */
   for (int b = 0; b < nb; b++) {
-    int pick[4] = {-1, -1, -1, -1};
+    int pick[5] = {-1, -1, -1, -1, -1};
     for (int r = 0; r < ns; r++) {
-      int s = bots[b].pos[r];
+      int s = bots[b].rk[r];
+      if (!ord_hard_ok(bots, nb, b, s, mph, false)) continue;
       bool sib = false;
       for (int o = 0; o < b && !sib; o++)
         sib = ord_siblings(&bots[o], &bots[b]) && bots[o].first == s;
-      bool under = load[s] < cap[s];
-      int cls = !sib && under ? 0 : !sib ? 1 : under ? 2 : 3;
+      bool room = srv[s].max <= 0 || load[s] < srv[s].max;
+      bool under = load[s] < base[s] || (load[s] == base[s] && extra > 0 && room);
+      int cls = !sib && under ? 0 : !sib && room ? 1 : under ? 2 : room ? 3 : 4;
+      if (cls == 4 && pick[4] >= 0) {
+        /* least over its max for its weight: (over + 1) / weight */
+        int q = pick[4];
+        long long a = (long long)(load[s] - srv[s].max + 1) * srv[q].weight;
+        long long c = (long long)(load[q] - srv[q].max + 1) * srv[s].weight;
+        if (a < c) pick[4] = s;
+        continue;
+      }
       if (pick[cls] < 0) pick[cls] = s;
     }
-    int f = pick[0] >= 0 ? pick[0] : pick[1] >= 0 ? pick[1] : pick[2] >= 0 ? pick[2] : pick[3];
+    int f = -1;
+    for (int c = 0; c < 5 && f < 0; c++) f = pick[c];
     bots[b].first = f;
+    if (f < 0) continue; /* unplaced */
+    if (load[f] >= base[f] && extra > 0) extra--;
     load[f]++;
   }
   /* the order: first, then position by position */
   for (int b = 0; b < nb; b++) {
+    if (bots[b].first < 0) continue;
     unsigned char out[MAX_POOL_SERVERS];
     bool used[MAX_POOL_SERVERS] = {false};
-    out[0] = (unsigned char)bots[b].first;
+    int n = 0;
+    out[n++] = (unsigned char)bots[b].first;
     used[bots[b].first] = true;
-    for (int p = 1; p < ns; p++) {
-      /* free of every earlier sibling at p > free of the siblings that share
-       * this bot's order so far (they lose their servers together) > any */
-      int take = -1, mid = -1, any = -1;
-      for (int r = 0; r < ns && take < 0; r++) {
-        int s = bots[b].pos[r];
+    for (int r = 0; r < ns; r++)
+      if (!used[bots[b].rk[r]] && !ord_hard_ok(bots, nb, b, bots[b].rk[r], mph, true))
+        used[bots[b].rk[r]] = true; /* over maxperhost: never in its order */
+    for (int p = n; p < ns; p++) {
+      /* tiers: free of every earlier sibling at p > free of the siblings
+       * that share this bot's order so far (they lose their servers
+       * together) > any; under max before over it within each */
+      int tier[6] = {-1, -1, -1, -1, -1, -1};
+      for (int r = 0; r < ns; r++) {
+        int s = bots[b].rk[r];
         if (used[s]) continue;
-        if (any < 0) any = s;
         bool held = false, close = false;
         for (int o = 0; o < b; o++) {
           if (!ord_siblings(&bots[o], &bots[b]) || bots[o].n <= p || bots[o].pos[p] != s) continue;
           held = true;
           if (memcmp(bots[o].pos, out, (size_t)p) == 0) close = true;
         }
-        if (!held) take = s;
-        else if (!close && mid < 0) mid = s;
+        bool full = srv[s].max > 0 && load[s] >= srv[s].max;
+        int t = (!held ? 0 : !close ? 2 : 4) + (full ? 1 : 0);
+        if (tier[t] < 0) tier[t] = s;
       }
-      if (take < 0) take = mid >= 0 ? mid : any;
-      out[p] = (unsigned char)take;
+      int take = -1;
+      for (int t = 0; t < 6 && take < 0; t++) take = tier[t];
+      if (take < 0) break;
+      out[n++] = (unsigned char)take;
       used[take] = true;
     }
-    /* pos[] is reused as the final order (earlier bots' finals are read
-     * above through n > p) */
-    memcpy(bots[b].pos, out, (size_t)ns);
-    bots[b].n = ns;
+    /* pos[] is the final order (earlier bots' finals are read above
+     * through n > p) */
+    memcpy(bots[b].pos, out, (size_t)n);
+    bots[b].n = n;
   }
+}
+
+/* One bot's R| line from n servers of order[] into out. */
+static bool ord_line(const ord_srv_t *srv, const unsigned char *order, int n, int slot, int slots,
+                     int gap, char *out, size_t cap) {
+  static pool_order_t o;
+  memset(&o, 0, sizeof(o));
+  o.gap = gap;
+  o.slots = slots > POOL_ORDER_SLOTS_MAX ? POOL_ORDER_SLOTS_MAX : slots < 1 ? 1 : slots;
+  o.slot = slot >= o.slots ? o.slots - 1 : slot;
+  o.n = n > POOL_ORDER_MAX ? POOL_ORDER_MAX : n;
+  for (int p = 0; p < o.n; p++) memcpy(o.ids[p], srv[order[p]].uuid, sizeof(o.ids[p]));
+  return pool_order_format(&o, out, cap) >= 0;
+}
+
+/* The caps after a recompute: overflow past max, unplaced bots, the hosts
+ * that force maxperhost above 1; logged once when each starts and ends. */
+static void ord_caps(const ord_srv_t *srv, int ns, const ord_bot_t *bots, int nb, int mph,
+                     bool mph_set, int need) {
+  hub_pool_caps_t c;
+  memset(&c, 0, sizeof(c));
+  c.mph = mph;
+  c.mph_set = mph_set;
+  c.need = need;
+  c.room = 0;
+  int load[MAX_POOL_SERVERS] = {0};
+  for (int b = 0; b < nb; b++)
+    if (bots[b].first >= 0) load[bots[b].first]++;
+  for (int s = 0; s < ns; s++) {
+    if (srv[s].max <= 0) c.room = -1;
+    else if (c.room >= 0) c.room += srv[s].max;
+    if (srv[s].max > 0 && load[s] > srv[s].max) c.over += load[s] - srv[s].max;
+  }
+  c.bots = nb;
+  for (int b = 0; b < nb; b++) {
+    bool dup = false;
+    int cnt = 0, unpl = 0;
+    for (int o = 0; o < nb && !dup; o++) {
+      if (o != b && !ord_siblings(&bots[o], &bots[b])) continue;
+      if (o < b) dup = true;
+      cnt++;
+      unpl += bots[o].first < 0;
+    }
+    if (dup) continue;
+    c.unplaced += unpl;
+    /* named by its IRC-visible host, else the address it dials from */
+    const char *label = bots[b].origin[0] ? bots[b].origin : bots[b].src;
+    if ((cnt > ns || unpl) && c.nhosts < MPH_HOSTS_MAX && label[0]) {
+      hub_pool_cap_host_t *h = &c.hosts[c.nhosts++];
+      snprintf(h->origin, sizeof(h->origin), "%s", label);
+      h->bots = cnt;
+      h->unplaced = unpl;
+    } else if (unpl && !label[0]) {
+      c.unplaced_nohost += unpl;
+    }
+  }
+  c.servers = ns;
+  if (c.over && !g_caps.over)
+    hub_log_warning("[POOL] Every server is at its max: %d bot%s over (room for %d of %d)\n",
+                    c.over, c.over == 1 ? "" : "s", c.room, nb);
+  else if (!c.over && g_caps.over)
+    hub_log_info("[POOL] No server is over its max any more\n");
+  if (c.unplaced > g_caps.unplaced) {
+    char hl[256] = "";
+    size_t o = 0;
+    for (int i = 0; i < c.nhosts && o + 1 < sizeof(hl); i++) {
+      if (!c.hosts[i].unplaced) continue;
+      int w = snprintf(hl + o, sizeof(hl) - o, "%s%s (%d)", o ? ", " : "", c.hosts[i].origin,
+                       c.hosts[i].unplaced);
+      if (w < 0 || (size_t)w >= sizeof(hl) - o) break;
+      o += (size_t)w;
+    }
+    hub_log_warning("[POOL] %d bot%s unplaced: maxperhost %d on every server; host%s %s\n",
+                    c.unplaced, c.unplaced == 1 ? "" : "s", mph, c.nhosts == 1 ? "" : "s",
+                    hl[0] ? hl : "-");
+  } else if (!c.unplaced && g_caps.unplaced) {
+    hub_log_info("[POOL] Every bot has a server again (maxperhost %d)\n", mph);
+  }
+  g_caps = c;
+}
+
+/* An unset maxperhost, once this hub has been up MPH_SETTLE (its config has
+ * synced): stamped at the value that places every bot now, so later bots
+ * do not raise it.  Every hub computes the same value from the same input;
+ * a tie keeps the greater. */
+static void ord_mph_settle(hub_state_t *state, time_t now, int ns, int nb, int need) {
+  if (state->maxperhost_ts > 0 || ns == 0 || nb == 0 || now - state->hub_started < MPH_SETTLE)
+    return;
+#ifdef IRC_TEST_HOOKS
+  if (getenv("IRCHUB_TEST_POOL_MPH")) return;
+#endif
+  hub_gsetting_set(state, "maxperhost", need);
+  char line[HS_LINE_MAX];
+  if (hub_gsetting_format(state, "maxperhost", line, sizeof(line)) > 0)
+    hub_broadcast_sync_to_peers(state, line, -1);
+  if (need > 1)
+    hub_log_warning("[POOL] maxperhost set to %d: a host has more bots than there are servers "
+                    "(server list names it; add servers or set maxperhost=1)\n", need);
+  else
+    hub_log_info("[POOL] maxperhost set to 1: every host has a server per bot\n");
 }
 
 /* Recompute when the inputs changed and held still; true when any order
@@ -743,9 +1035,10 @@ static void ord_compute(const ord_srv_t *srv, int ns, ord_bot_t *bots, int nb) {
 static bool ord_refresh(hub_state_t *state, time_t now) {
   static ord_srv_t srv[MAX_POOL_SERVERS];
   static ord_bot_t bots[MAX_BOTS];
-  int ns = 0, gap = 0;
+  int ns = 0, gap = 0, mph = 0, need = 1;
+  bool mph_set = false;
   uint64_t digest = 0;
-  int nb = ord_inputs(state, srv, &ns, bots, &gap, &digest);
+  int nb = ord_inputs(state, srv, &ns, bots, &gap, &mph, &mph_set, &need, &digest);
   if (digest != g_order_input) {
     g_order_input = digest;
     g_order_input_at = now;
@@ -758,33 +1051,46 @@ static bool ord_refresh(hub_state_t *state, time_t now) {
   static ord_out_t next[MAX_BOTS];
   int nn = 0;
   if (ns > 0) {
-    ord_compute(srv, ns, bots, nb);
+    ord_compute(srv, ns, bots, nb, mph);
     for (int b = 0; b < nb; b++) {
-      static pool_order_t o;
-      memset(&o, 0, sizeof(o));
-      o.gap = gap;
       int slot = 0, slots = 0;
-      for (int x = 0; x < nb; x++) {
-        bool same = x == b || (ord_siblings(&bots[x], &bots[b]) && bots[x].pos[0] == bots[b].pos[0]);
-        slots += same;
-        slot += same && x < b;
-      }
-      o.slot = slot;
-      o.slots = slots > POOL_ORDER_SLOTS_MAX ? POOL_ORDER_SLOTS_MAX : slots;
-      if (o.slot >= o.slots) o.slot = o.slots - 1;
-      o.n = bots[b].n > POOL_ORDER_MAX ? POOL_ORDER_MAX : bots[b].n;
-      for (int p = 0; p < o.n; p++)
-        memcpy(o.ids[p], srv[bots[b].pos[p]].uuid, sizeof(o.ids[p]));
+      if (bots[b].first >= 0)
+        for (int x = 0; x < nb; x++) {
+          bool same = x == b || (ord_siblings(&bots[x], &bots[b]) && bots[x].first == bots[b].first);
+          slots += same;
+          slot += same && x < b;
+        }
       memcpy(next[nn].uuid, bots[b].uuid, sizeof(next[nn].uuid)); /* both [64] */
-      if (pool_order_format(&o, next[nn].line, sizeof(next[nn].line)) < 0) continue;
+      /* the order as sent to a 2.5.5 bot: the servers it may dial now */
+      unsigned char dial[MAX_POOL_SERVERS];
+      int ndial = 0;
+      for (int p = 0; p < bots[b].n; p++)
+        if (ord_seat_ok(bots, nb, b, bots[b].pos[p], mph)) dial[ndial++] = bots[b].pos[p];
+      if (!ord_line(srv, dial, ndial, slot, slots, gap, next[nn].line, sizeof(next[nn].line)))
+        continue;
+      /* a 2.5.4 bot dials what its order leaves out anyway and cannot take an
+       * empty one: the whole order, its rank order when unplaced */
+      if (!(bots[b].n ? ord_line(srv, bots[b].pos, bots[b].n, slot, slots, gap, next[nn].legacy,
+                                 sizeof(next[nn].legacy))
+                      : ord_line(srv, bots[b].rk, ns, 0, 1, gap, next[nn].legacy,
+                                 sizeof(next[nn].legacy))))
+        continue;
+      next[nn].first = bots[b].first >= 0;
+      if (bots[b].first >= 0)
+        memcpy(next[nn].first_uuid, srv[bots[b].first].uuid, sizeof(next[nn].first_uuid));
       nn++;
     }
+    ord_caps(srv, ns, bots, nb, mph, mph_set, need);
+    ord_mph_settle(state, now, ns, nb, need);
+  } else {
+    memset(&g_caps, 0, sizeof(g_caps));
   }
   /* changed = a bot's line differs (or appeared/went) */
   if (nn != g_order_count) changed = true;
   for (int i = 0; i < nn && !changed; i++)
     changed = strcmp(next[i].uuid, g_orders[i].uuid) != 0 ||
-              strcmp(next[i].line, g_orders[i].line) != 0;
+              strcmp(next[i].line, g_orders[i].line) != 0 ||
+              strcmp(next[i].legacy, g_orders[i].legacy) != 0;
   if (changed) {
     memcpy(g_orders, next, sizeof(next[0]) * (size_t)nn);
     g_order_count = nn;
@@ -808,8 +1114,9 @@ bool hub_pool_order_first(const char *bot_uuid, char *first, size_t cap, int *sl
   for (int i = 0; i < g_order_count; i++) {
     if (strcmp(g_orders[i].uuid, bot_uuid) != 0) continue;
     static pool_order_t o;
-    if (!pool_order_parse(g_orders[i].line, &o)) return false;
-    snprintf(first, cap, "%s", o.ids[0]);
+    if (!pool_order_parse(g_orders[i].legacy, &o)) return false;
+    /* "" = unplaced */
+    snprintf(first, cap, "%s", g_orders[i].first ? g_orders[i].first_uuid : "");
     if (slot) *slot = o.slot;
     if (slots) *slots = o.slots;
     return true;
@@ -837,15 +1144,11 @@ bool hub_pool_order_place(const char *bot_uuid, const char *entry, int *place, i
   return false;
 }
 
-/* How many bots have this server first. */
+/* How many bots have this server first (their order, not where they are). */
 int hub_pool_order_first_count(const char *srv_uuid) {
   int n = 0;
-  for (int i = 0; i < g_order_count; i++) {
-    /* "<gen>|<slot>|<slots>|<gap>|<first>,..." */
-    const char *p = g_orders[i].line;
-    for (int bars = 0; *p && bars < 4; p++) bars += *p == '|';
-    n += strncmp(p, srv_uuid, POOL_UUID_LEN) == 0;
-  }
+  for (int i = 0; i < g_order_count; i++)
+    n += g_orders[i].first && strcmp(g_orders[i].first_uuid, srv_uuid) == 0;
   return n;
 }
 
@@ -893,11 +1196,18 @@ int hub_pool_order_bots(char (*uuids)[64], int max) {
   return n;
 }
 
-const char *hub_pool_order_line(const hub_state_t *state, const char *bot_uuid) {
+const char *hub_pool_order_line(const hub_state_t *state, const char *bot_uuid, bool capped) {
   (void)state;
   for (int i = 0; i < g_order_count; i++)
-    if (strcmp(g_orders[i].uuid, bot_uuid) == 0) return g_orders[i].line;
+    if (strcmp(g_orders[i].uuid, bot_uuid) == 0) return capped ? g_orders[i].line : g_orders[i].legacy;
   return NULL;
+}
+
+const hub_pool_caps_t *hub_pool_caps(void) { return &g_caps; }
+
+int hub_pool_maxperhost(const hub_state_t *state, bool *set) {
+  int need = g_caps.need > 0 ? g_caps.need : 1;
+  return ord_mph(state, need, set);
 }
 
 int hub_pool_view_text(hub_state_t *state, char *out, size_t cap) {
