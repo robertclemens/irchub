@@ -504,6 +504,9 @@ static inline bool fd_isset(int fd, const fd_set *set) {
 /* 0x85: reserved (an unreleased load view, replaced by the R| order). */
 #define POOL_VIEW_LINE_MAX   (POOL_UUID_LEN + 32)
 #define POOL_LINK_WORD_MAX   11
+/* CMD_BOT_IRC_LINK field 5 (2.5.5): why a bot's up link is off the first
+ * server of its order (hub_pool_link_why_ok); volatile, never stored. */
+#define POOL_LINK_WHY_MAX 12
 /* CMD_BOT_CHAN_STATE (bot show's channels line): comma-separated tokens, one
  * per managed channel: `@#a` opped, `%#a` halfop, `+#a` voiced, `#a` in,
  * `-#a:<why>` out (CHAN_STATE_WHYS), a final `~N` = N more that did not fit.
@@ -1945,6 +1948,7 @@ typedef struct {
   char   bot_irc_entry[POOL_UUID_LEN + 1];
   char   bot_irc_link[12];
   char   bot_irc_network[POOL_NET_NAME_MAX + 1]; /* 005 NETWORK= (IRC_LINK 4th field) */
+  char   bot_irc_why[POOL_LINK_WHY_MAX + 1];      /* IRC_LINK 5th field (2.5.5), "" = none */
   char   bot_irc_src[ROSTER_IP_MAX + 1];  /* CMD_BOT_IRC_SRC: its vhost, canonical; "" = none */
   bool   pool_report_bad_noted; /* a malformed server report was logged (once a link) */
   char   bot_chan_state[CHAN_STATE_MAX];          /* CMD_BOT_CHAN_STATE, "" = none   */
@@ -2177,6 +2181,7 @@ typedef struct {
   char   irc_entry[POOL_UUID_LEN + 1];    /* pool: the entry its IRC link uses (i|) */
   char   irc_link[12];                    /* pool: connecting / up / down / idle    */
   char   irc_network[POOL_NET_NAME_MAX + 1]; /* i| field 4: the server's NETWORK=     */
+  char   irc_why[POOL_LINK_WHY_MAX + 1];  /* p2 i field 5: why off its order's first */
   char   chan_state[CHAN_STATE_MAX];      /* j|: the bot's channels (bot show)       */
 } bot_roster_t;
 
@@ -3240,6 +3245,8 @@ bool hub_pool_irc_src(hub_state_t *state, hub_client_t *client, const char *payl
 bool hub_pool_irc_link(hub_state_t *state, hub_client_t *client, const char *payload);
 bool hub_chan_state_ok(const char *s);
 bool hub_bot_chan_state(hub_state_t *state, hub_client_t *client, const char *payload);
+const char *hub_pool_bot_link_why(const hub_state_t *state, const char *bot_uuid);
+bool hub_pool_link_why_ok(const char *w);
 bool hub_pool_link_word_ok(const char *w);
 /* Once a second: recompute the bots' server orders when their inputs changed
  * (debounced) and owe every bot a config push when one did; the R| line of a
@@ -3274,6 +3281,8 @@ const hub_pool_caps_t *hub_pool_caps(void);
 int hub_pool_maxperhost(const hub_state_t *state, bool *set);
 bool hub_pool_order_first(const char *bot_uuid, char *first, size_t cap, int *slot, int *slots);
 bool hub_pool_order_place(const char *bot_uuid, const char *entry, int *place, int *of);
+bool hub_pool_order_list(const char *bot_uuid, char (*ids)[POOL_UUID_LEN + 1], bool *sent,
+                         int max, int *n);
 int hub_pool_order_first_count(const char *srv_uuid);
 int hub_pool_order_bots(char (*uuids)[64], int max);
 const char *hub_pool_bot_link(const hub_state_t *state, const char *bot_uuid, char *entry,

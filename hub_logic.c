@@ -2512,6 +2512,7 @@ bool hub_roster_p2_own(hub_state_t *state, p2_items_t *out) {
       p2_body_add(body, cap, &o, c->bot_irc_entry);
       p2_body_add(body, cap, &o, c->bot_irc_link);
       p2_body_add(body, cap, &o, c->bot_irc_network);
+      p2_body_add(body, cap, &o, c->bot_irc_why); /* 2.5.5: off its first, why */
       hub_p2_items_set(out, 'i', c->id, body);
     }
     if (c->bot_chan_state[0]) {
@@ -2727,12 +2728,15 @@ void hub_roster_p2_detail(hub_state_t *state, const p2_rec_t *rec) {
       char iw[P2_BODY_MAX + 1];
       snprintf(iw, sizeof(iw), "%s", ii->body);
       char *g[P2_BODY_FIELDS_MAX];
-      if (p2_body_fields(iw, g) >= 4 && hub_pool_link_word_ok(g[2]) &&
-          (!g[1][0] || strlen(g[1]) == POOL_UUID_LEN)) {
+      int ng = p2_body_fields(iw, g);
+      if (ng >= 4 && hub_pool_link_word_ok(g[2]) && (!g[1][0] || strlen(g[1]) == POOL_UUID_LEN)) {
         roster_clean(e.irc_entry, sizeof(e.irc_entry), g[1]);
         snprintf(e.irc_link, sizeof(e.irc_link), "%s", g[2]);
         if (g[3][0] && strlen(g[3]) <= POOL_NET_NAME_MAX && pool_net_name_ok(g[3]))
           snprintf(e.irc_network, sizeof(e.irc_network), "%s", g[3]);
+        /* field 5 (2.5.5): why off its first; absent or unknown = none */
+        if (ng >= 5 && hub_pool_link_why_ok(g[4]))
+          snprintf(e.irc_why, sizeof(e.irc_why), "%s", g[4]);
       }
     }
     const p2_item_t *ji = p2_item_of(l, 'j', bu);
@@ -8709,6 +8713,25 @@ static bool admin_network(hub_state_t *state, hub_client_t *client, const char *
   return send_reply(state, client, &r);
 }
 
+/* A bot's version as this hub knows it: its own link, else the newest
+ * roster row; "" = unknown. */
+static const char *pool_bot_version(const hub_state_t *state, const char *bot_uuid) {
+  for (int i = 0; i < state->client_count; i++) {
+    const hub_client_t *c = state->clients[i];
+    if (c->type == CLIENT_BOT && c->authenticated && !c->retiring && strcmp(c->id, bot_uuid) == 0)
+      return c->bot_version;
+  }
+  const char *v = "";
+  time_t at = 0;
+  for (int i = 0; i < state->roster_count; i++) {
+    const bot_roster_t *e = &state->roster[i];
+    if (strcmp(e->bot_uuid, bot_uuid) != 0 || e->reported_at < at) continue;
+    at = e->reported_at;
+    v = e->version;
+  }
+  return v;
+}
+
 static bool admin_pool(hub_state_t *state, hub_client_t *client, const char *payload) {
   char sub[16] = "", what[POOL_HOST_MAX + 16] = "", kv[256] = "";
   if (!payload || !wire_field(payload, 0, sub, sizeof(sub)))
@@ -8905,8 +8928,40 @@ static bool admin_pool(hub_state_t *state, hub_client_t *client, const char *pay
         reply_kv(&r, "on", cs.host);
         reply_kvi(&r, "on_port", cs.port);
       }
-      reply_kvi(&r, "off", strcmp(w, "up") == 0 && cur[0] && first[0] && strcmp(cur, first) != 0);
+      bool off = strcmp(w, "up") == 0 && cur[0] && first[0] && strcmp(cur, first) != 0;
+      reply_kvi(&r, "off", off);
+      /* the whole order, and which of it the bot is sent now (a 2.5.4 bot is
+       * sent all of it) */
+      static char oids[POOL_ORDER_MAX][POOL_UUID_LEN + 1];
+      static bool osent[POOL_ORDER_MAX];
+      int on = 0;
+      bool have_list = hub_pool_order_list(ids[i], oids, osent, POOL_ORDER_MAX, &on);
+      const char *ver = pool_bot_version(state, ids[i]);
+      bool capped = !ver[0] || hub_update_version_cmp(ver, "2.5.5") >= 0;
+      if (off) {
+        /* why it is off its assigned server: its host fills that one under
+         * maxperhost (this hub sees it), else what the bot said (2.5.5) */
+        const char *why = hub_pool_bot_link_why(state, ids[i]);
+        for (int k = 0; have_list && capped && k < on; k++)
+          if (strcmp(oids[k], first) == 0 && !osent[k]) why = "maxperhost";
+        if (why[0]) reply_kv(&r, "why", why);
+      }
       shown++;
+      if (!what[0] || !have_list) continue;
+      /* one bot named: records "oent" after its row */
+      reply_kvb(&r, "capped", capped);
+      for (int k = 0; k < on; k++) {
+        pool_srv_t os;
+        if (!hub_pool_srv_get(state, oids[k], &os)) continue;
+        reply_rec(&r, "oent");
+        reply_kvi(&r, "rank", k + 1);
+        reply_kv(&r, "host", os.host);
+        reply_kvi(&r, "port", os.port);
+        reply_kvb(&r, "sent", capped ? osent[k] : true);
+        reply_kvb(&r, "held", capped && !osent[k]);
+        reply_kvb(&r, "assigned", first[0] && strcmp(oids[k], first) == 0);
+        reply_kvb(&r, "now", strcmp(w, "up") == 0 && cur[0] && strcmp(oids[k], cur) == 0);
+      }
     }
     if (what[0] && !shown)
       return admin_err(state, client, "pool.no_order", "no server order for that bot",
@@ -8939,7 +8994,7 @@ static bool admin_pool(hub_state_t *state, hub_client_t *client, const char *pay
       if (off) {
         g_rebal.active = true;
         snprintf(g_rebal.by, sizeof(g_rebal.by), "%s", mf_admin_name(client));
-        hub_log_info("[POOL] Rebalance started by %s: %d bot%s off their first server\n",
+        hub_log_info("[POOL] Rebalance started by %s: %d bot%s off their assigned server\n",
                      g_rebal.by, off, off == 1 ? "" : "s");
       }
       reply_ok(&r, "pool.rebalance");
@@ -14545,7 +14600,7 @@ static void process_peer_bot_move(hub_state_t *state, hub_client_t *peer, const 
   if (!bot_move_local(state, target)) bot_move_flood(state, peer, payload);
 }
 
-/* The driver: the bots off their first server, moved in waves of at most
+/* The driver: the bots off their assigned server, moved in waves of at most
  * REBALANCE_WAVE_MAX (and a quarter of the bots up), one per origin; the next
  * wave when every bot of the last is up again (or REBALANCE_WAVE_WAIT) and a
  * pace gap has passed.  Only the hub where it was typed drives it; it ends
@@ -14577,7 +14632,7 @@ void hub_rebalance_tick(hub_state_t *state, time_t now) {
   time_t nts;
   hub_pool_net_get(state, POOL_DEFAULT_NET, &net, &nts);
   if (rb->wn) {
-    /* back = up on its first server again (an unplaced bot: off IRC) */
+    /* back = up on its assigned server again (an unplaced bot: off IRC) */
     bool back = true;
     for (int i = 0; i < rb->wn && back; i++) {
       char cur[POOL_UUID_LEN + 1], first[POOL_UUID_LEN + 1];

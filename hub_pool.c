@@ -300,6 +300,16 @@ void hub_pool_peer_report(hub_state_t *state, hub_client_t *peer, const char *pa
   report_apply(state, peer->fd, false, f[0], who, f[1], f[2], f[3], f[4]);
 }
 
+/* CMD_BOT_IRC_LINK field 5 (2.5.5): the words a bot sends for an up link
+ * off its order's first server. */
+bool hub_pool_link_why_ok(const char *w) {
+  static const char *const words[] = {"order", "banned", "throttled", "wrongnet",
+                                      "failed", "paced",  "jump",      "move"};
+  for (size_t i = 0; i < sizeof(words) / sizeof(words[0]); i++)
+    if (strcmp(w, words[i]) == 0) return true;
+  return false;
+}
+
 bool hub_pool_link_word_ok(const char *w) {
   return strcmp(w, "connecting") == 0 || strcmp(w, "up") == 0 || strcmp(w, "down") == 0 ||
          strcmp(w, "idle") == 0;
@@ -329,11 +339,11 @@ bool hub_pool_irc_link(hub_state_t *state, hub_client_t *client, const char *pay
   char buf[POOL_NET_ID_MAX + POOL_UUID_LEN + POOL_LINK_WORD_MAX + 1100];
   if (strlen(payload) >= sizeof(buf)) return false;
   memcpy(buf, payload, strlen(payload) + 1);
-  char *f[4];
+  char *f[5];
   int nf = 0;
   char *p = buf;
   f[nf++] = p;
-  for (; *p && nf < 4; p++)
+  for (; *p && nf < 5; p++)
     if (*p == '|') { *p = '\0'; f[nf++] = p + 1; }
   if (nf < 3 || !pool_net_id_ok(f[0]) || !hub_pool_link_word_ok(f[2]) ||
       (f[1][0] && strcmp(f[1], "-") != 0 && strlen(f[1]) != POOL_UUID_LEN))
@@ -342,10 +352,14 @@ bool hub_pool_irc_link(hub_state_t *state, hub_client_t *client, const char *pay
     if (!((*q >= '0' && *q <= '9') || (*q >= 'a' && *q <= 'f') || *q == '-')) return false;
   /* 4th field (2.5.4): the server's NETWORK=, "-" while unknown; a bad one
    * reads as unknown, the rest of the report still counts. */
-  const char *net = nf == 4 && strcmp(f[3], "-") != 0 && pool_net_name_ok(f[3]) ? f[3] : "";
+  const char *net = nf >= 4 && strcmp(f[3], "-") != 0 && pool_net_name_ok(f[3]) ? f[3] : "";
   const char *ent = strcmp(f[1], "-") == 0 ? "" : f[1];
+  /* 5th field (2.5.5): why an up link is off its order's first; an
+   * unknown word reads as none */
+  const char *why = nf == 5 && hub_pool_link_why_ok(f[4]) ? f[4] : "";
   bool changed = strcmp(client->bot_irc_entry, ent) != 0 || strcmp(client->bot_irc_link, f[2]) != 0 ||
-                 strcmp(client->bot_irc_network, net) != 0;
+                 strcmp(client->bot_irc_network, net) != 0 || strcmp(client->bot_irc_why, why) != 0;
+  snprintf(client->bot_irc_why, sizeof(client->bot_irc_why), "%s", why);
   snprintf(client->bot_irc_entry, sizeof(client->bot_irc_entry), "%s", ent);
   snprintf(client->bot_irc_link, sizeof(client->bot_irc_link), "%s", f[2]);
   snprintf(client->bot_irc_network, sizeof(client->bot_irc_network), "%s", net);
@@ -808,9 +822,12 @@ static bool ord_hard_ok(const ord_bot_t *bots, int nb, int b, int s, int mph, bo
 /* Bot b may dial server s now: its siblings on s, plus those off IRC that
  * have s first (they go there next), stay under mph.  A connected bot does
  * not move, so one off its first, or over a cap lowered under it, holds its
- * server until it leaves. */
+ * server until it leaves.  A bot already on its own first keeps it: a
+ * sibling still sitting there is the one leaving (it was sent an empty
+ * order for ~70 s after maxperhost=1, fixshort 2026-12-01). */
 static bool ord_seat_ok(const ord_bot_t *bots, int nb, int b, int s, int mph) {
   if (mph <= 0) return true;
+  if (bots[b].seat == s && bots[b].first == s) return true;
   int n = 0;
   for (int o = 0; o < nb; o++) {
     if (o == b || !ord_siblings(&bots[o], &bots[b])) continue;
@@ -1124,6 +1141,29 @@ bool hub_pool_order_first(const char *bot_uuid, char *first, size_t cap, int *sl
   return false;
 }
 
+/* A bot's whole order as computed (the 2.5.4 form: its rank order when
+ * unplaced) and, per entry, whether the order a 2.5.5 bot is sent now keeps
+ * it (left out = its host at maxperhost there).  For `server order <bot>`:
+ * nothing beyond what every hub already holds.  False when it has none. */
+bool hub_pool_order_list(const char *bot_uuid, char (*ids)[POOL_UUID_LEN + 1], bool *sent,
+                         int max, int *n) {
+  *n = 0;
+  for (int i = 0; i < g_order_count; i++) {
+    if (strcmp(g_orders[i].uuid, bot_uuid) != 0) continue;
+    static pool_order_t whole, line;
+    if (!pool_order_parse(g_orders[i].legacy, &whole) || !pool_order_parse(g_orders[i].line, &line))
+      return false;
+    for (int k = 0; k < whole.n && *n < max; k++) {
+      memcpy(ids[*n], whole.ids[k], sizeof(ids[0]));
+      sent[*n] = false;
+      for (int j = 0; j < line.n && !sent[*n]; j++) sent[*n] = strcmp(line.ids[j], whole.ids[k]) == 0;
+      (*n)++;
+    }
+    return true;
+  }
+  return false;
+}
+
 /* Where a pool entry sits in a bot's computed order: *place 1-based, *of
  * the order's length.  False when the bot has no order or the entry is not
  * in it (bot show: "1st of 3 in its order"). */
@@ -1174,6 +1214,26 @@ const char *hub_pool_bot_link(const hub_state_t *state, const char *bot_uuid, ch
     word = r->irc_link;
   }
   return word;
+}
+
+/* Why a bot's up link is off its order's first, as the bot said (2.5.5
+ * CMD_BOT_IRC_LINK field 5): its own link here, else the newest roster row
+ * -- the same one hub_pool_bot_link reads.  "" = none said. */
+const char *hub_pool_bot_link_why(const hub_state_t *state, const char *bot_uuid) {
+  for (int i = 0; i < state->client_count; i++) {
+    const hub_client_t *c = state->clients[i];
+    if (c->type == CLIENT_BOT && c->authenticated && !c->retiring && strcmp(c->id, bot_uuid) == 0)
+      return c->bot_irc_why;
+  }
+  const char *why = "";
+  time_t at = 0;
+  for (int i = 0; i < state->roster_count; i++) {
+    const bot_roster_t *r = &state->roster[i];
+    if (strcmp(r->bot_uuid, bot_uuid) != 0 || r->reported_at < at) continue;
+    at = r->reported_at;
+    why = r->irc_why;
+  }
+  return why;
 }
 
 /* The bot's origin as the order uses it (the host of its h| mask). */

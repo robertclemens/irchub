@@ -4123,7 +4123,70 @@ static void render_network_join(const fmt_ctx_t *ctx, const creply_t *rep, fline
   effect(ctx, out, "synced config dropped; the network's arrives on the first link");
 }
 
-/* server order: one row per bot, its first server and where it is now. */
+/* server order: why a bot is off its assigned server, from the record's
+ * why word (the bot's CMD_BOT_IRC_LINK field 5, or the hub's maxperhost). */
+static const char *order_why_text(const char *w) {
+  static const char *const map[][2] = {
+      {"order", "order changed"},      {"banned", "assigned banned"},
+      {"throttled", "assigned throttled"}, {"wrongnet", "assigned wrong network"},
+      {"failed", "assigned failed"},   {"paced", "assigned paced"},
+      {"jump", "jump"},                {"move", "bot move"},
+      {"maxperhost", "maxperhost"}};
+  if (!w || !w[0]) return NULL;
+  for (size_t i = 0; i < sizeof(map) / sizeof(map[0]); i++)
+    if (!strcmp(w, map[i][0])) return map[i][1];
+  return NULL;
+}
+
+/* server order <bot>: its whole order after its row ("oent" records), and
+ * which of it the bot is sent now: a 2.5.5 bot is not sent a server where
+ * its host is at maxperhost; a 2.5.4 bot is sent all of it. */
+static void render_pool_order_list(const fmt_ctx_t *ctx, const creply_t *rep, flines_t *out) {
+  const crec_t *row = NULL;
+  int n = 0, sent = 0;
+  for (int i = 0; i < rep->n; i++) {
+    const crec_t *c = &rep->r[i];
+    if (!strcmp(c->type, "order") && !row) row = c;
+    if (strcmp(c->type, "oent")) continue;
+    n++;
+    sent += rvb(c, "sent");
+  }
+  if (!row || !n) return;
+  char title[160], right[160];
+  snprintf(title, sizeof(title), "Order of %s", rvs(row, "nick") ? rv(row, "nick") : rv(row, "uuid"));
+  if (rvb(row, "capped"))
+    snprintf(right, sizeof(right), "%d server%s %s %d sent to the bot", n, n == 1 ? "" : "s",
+             GL(G_DOT), sent);
+  else
+    snprintf(right, sizeof(right), "%d server%s %s a 2.5.4 bot: sent all of them", n,
+             n == 1 ? "" : "s", GL(G_DOT));
+  fmt_title(ctx, out, title, right);
+  static const col_t cols[] = {{"#", 'R', 1}, {"SERVER", 'L', 1}, {"SENT", 'L', 1},
+                               {"NOTE", 'L', 2}};
+  tbl_t t;
+  tbl_init(&t, cols, 4, -1, 1, 1);
+  for (int i = 0; i < rep->n; i++) {
+    const crec_t *c = &rep->r[i];
+    if (strcmp(c->type, "oent")) continue;
+    char rank[16], srv[300], note[160] = "";
+    snprintf(rank, sizeof(rank), "%lld", rvi(c, "rank", 0));
+    snprintf(srv, sizeof(srv), "%s:%lld", rv(c, "host") ? rv(c, "host") : "?", rvi(c, "port", 0));
+    if (rvb(c, "assigned")) snprintf(note, sizeof(note), "assigned");
+    if (rvb(c, "now"))
+      snprintf(note + strlen(note), sizeof(note) - strlen(note), "%s%s%snow on",
+               note[0] ? " " : "", note[0] ? GL(G_DOT) : "", note[0] ? " " : "");
+    if (rvb(c, "held"))
+      snprintf(note + strlen(note), sizeof(note) - strlen(note), "%shost at maxperhost here",
+               note[0] ? ", " : "");
+    if (!note[0]) snprintf(note, sizeof(note), "%s", GL(G_DASH));
+    const char *cells[4] = {rank, srv, rvb(c, "sent") ? "yes" : "no", note};
+    tbl_row(ctx, &t, rvb(c, "held") ? RL_DIM : RL_NORMAL, NULL, cells);
+  }
+  tbl_render(ctx, out, &t);
+  tbl_free(&t);
+}
+
+/* server order: one row per bot, its assigned server and where it is now. */
 static void render_pool_order(const fmt_ctx_t *ctx, const creply_t *rep, flines_t *out) {
   int nr = 0, off = 0;
   for (int i = 0; i < rep->n; i++)
@@ -4134,10 +4197,10 @@ static void render_pool_order(const fmt_ctx_t *ctx, const creply_t *rep, flines_
   char right[160];
   long long pace = rvi(&rep->res, "pace", 0);
   if (pace > 0)
-    snprintf(right, sizeof(right), "%d bot%s %s %d off their first %s pace %lld s", nr,
+    snprintf(right, sizeof(right), "%d bot%s %s %d off their assigned %s pace %lld s", nr,
              nr == 1 ? "" : "s", GL(G_DOT), off, GL(G_DOT), pace);
   else
-    snprintf(right, sizeof(right), "%d bot%s %s %d off their first %s pace off", nr,
+    snprintf(right, sizeof(right), "%d bot%s %s %d off their assigned %s pace off", nr,
              nr == 1 ? "" : "s", GL(G_DOT), off, GL(G_DOT));
   fmt_title(ctx, out, "Server order", right);
   if (!nr) {
@@ -4145,7 +4208,7 @@ static void render_pool_order(const fmt_ctx_t *ctx, const creply_t *rep, flines_
                "server add <host[:port]>");
     return;
   }
-  static const col_t cols[] = {{"BOT", 'L', 1},   {"FIRST", 'L', 1}, {"SLOT", 'R', 2},
+  static const col_t cols[] = {{"BOT", 'L', 1},   {"ASSIGNED", 'L', 1}, {"SLOT", 'R', 2},
                                {"NOW ON", 'L', 1}, {"UUID", 'L', 3}};
   tbl_t t;
   tbl_init(&t, cols, 5, -1, 1, 1);
@@ -4168,12 +4231,15 @@ static void render_pool_order(const fmt_ctx_t *ctx, const creply_t *rep, flines_
       snprintf(on, sizeof(on), "%s:%lld", rv(c, "on"), rvi(c, "on_port", 0));
     else
       snprintf(on, sizeof(on), "%s", link[0] ? link : "not linked here");
+    const char *why = order_why_text(rv(c, "why"));
+    if (why) snprintf(on + strlen(on), sizeof(on) - strlen(on), " (%s)", why);
     const char *cells[5] = {rvs(c, "nick") ? rv(c, "nick") : GL(G_DASH), first, slot, on,
                             rv(c, "uuid")};
     tbl_row(ctx, &t, rvb(c, "off") || rvb(c, "unplaced") ? RL_WARN : RL_NORMAL, NULL, cells);
   }
   tbl_render(ctx, out, &t);
   tbl_free(&t);
+  render_pool_order_list(ctx, rep, out);
 }
 
 static void render_pool_rebalance(const fmt_ctx_t *ctx, const creply_t *rep, flines_t *out) {
@@ -4183,17 +4249,17 @@ static void render_pool_rebalance(const fmt_ctx_t *ctx, const creply_t *rep, fli
   char line[200];
   long long leave = rvi(r, "leave", 0);
   if (leave)
-    snprintf(line, sizeof(line), "%lld of %lld bot%s off their first server (%lld unplaced: "
+    snprintf(line, sizeof(line), "%lld of %lld bot%s off their assigned server (%lld unplaced: "
              "they leave IRC)", off, bots, bots == 1 ? "" : "s", leave);
   else
-    snprintf(line, sizeof(line), "%lld of %lld bot%s off their first server", off, bots,
+    snprintf(line, sizeof(line), "%lld of %lld bot%s off their assigned server", off, bots,
              bots == 1 ? "" : "s");
   if (!strcmp(st, "started")) {
     fmt_ok(ctx, "Rebalance started", line, out);
     effect(ctx, out, "moving them in waves: at most 5 bots and a quarter of those up at once, "
                      "one per host");
   } else if (!strcmp(st, "balanced")) {
-    fmt_ok(ctx, "Nothing to move", "every bot up is on its first server", out);
+    fmt_ok(ctx, "Nothing to move", "every bot up is on its assigned server", out);
   } else if (!strcmp(st, "stopped")) {
     fmt_ok(ctx, "Rebalance stopped", line, out);
   } else if (!strcmp(st, "idle")) {

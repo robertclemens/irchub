@@ -652,8 +652,8 @@ static const cmd_def_t CMDS[] = {
   {"server", "set", CMD_ADMIN_POOL, B_POOL, 2, 8, CF_NONE, 0, NULL, POOL_SET_USAGE, "change one server's weight, cap, port or whether bots use it", NULL},
   {"server", "del", CMD_ADMIN_POOL, B_POOL, 1, 1, CF_YN, 0, NULL, "server del <host[:port]|uuid> [force]", "remove a server (asks y/N; the last usable one only with force)", NULL},
   {"server", "clear", CMD_ADMIN_POOL, B_POOL, 1, 0, CF_NONE, 0, NULL, "server clear <host[:port]|uuid>", "undo a wrong-network flag", NULL},
-  {"server", "order", CMD_ADMIN_POOL, B_POOL, 0, 1, CF_NONE, 0, NULL, "server order [nick|uuid]", "the server order the hubs gave each bot: its first server, where it is now", NULL},
-  {"server", "rebalance", CMD_ADMIN_POOL, B_POOL, 0, 1, CF_NONE, 0, NULL, "server rebalance [force|stop]", "how many bots are off their first server; force moves them there in waves", NULL},
+  {"server", "order", CMD_ADMIN_POOL, B_POOL, 0, 1, CF_NONE, 0, NULL, "server order [nick|uuid]", "each bot's assigned server and where it is now; name one for its whole order", NULL},
+  {"server", "rebalance", CMD_ADMIN_POOL, B_POOL, 0, 1, CF_NONE, 0, NULL, "server rebalance [force|stop]", "how many bots are off their assigned server; force moves them there in waves", NULL},
   {"server", "network", CMD_ADMIN_POOL, B_POOL, 0, 4, CF_NONE, 0, NULL, "server network [show | set name=<NETWORK> alias=<a,b,...|-> pace=<0-600> maxperhost=<0-100>]", "the IRC network the bots check for: show it, or set its name, other names, the pace gap, maxperhost", NULL},
   {"network", "show", CMD_ADMIN_NETWORK, B_FIXED, 0, 0, CF_NONE, 0, "show", "network show", "this hub's network id, whether it is sealed, the hubs the network knows, held bots", NULL},
   {"network", "join", CMD_ADMIN_NETWORK, B_NET_JOIN, 6, 0, CF_YN, PRE_NET_JOIN, NULL, "network join <netid> <ip> <port> <uuid> <name|-> <key>", "join a network (only a hub with no hubs and no bots; asks y/N)", "netid: network show on a hub of it; the rest as hub add"},
@@ -1012,10 +1012,10 @@ static const struct {
   {"ban", "del", "#chan|*\tas listed by ban list\nmask\tthe mask exactly as ban list shows it",
    "ban del #ops *!*@203.0.113.7"},
   {"server", "list", NULL, "server list"},
-  {"server", "order", "nick|uuid\tone bot (Tab completes); without it every bot",
+  {"server", "order", "nick|uuid\tone bot and its whole order (Tab completes); without it every bot",
    "server order\nserver order bunny_"},
   {"server", "rebalance",
-   "force\tmove the bots that are off their first server there, a few at a time: at most 5 bots and a quarter of those up per wave, one "
+   "force\tmove the bots that are off their assigned server there, a few at a time: at most 5 bots and a quarter of those up per wave, one "
    "per host, the next wave when they are back and the pace gap has passed\n"
    "stop\tstop the waves this hub drives",
    "server rebalance\nserver rebalance force"},
@@ -1111,13 +1111,13 @@ typedef struct {
   "failed (" who " show has why)."
 
 #define SRV_WEIGHT_TEXT                                                                         \
-  "1-100 (default 1).  Each bot's first server is picked with odds in proportion to its weight, " \
+  "1-100 (default 1).  Each bot's assigned server is picked with odds in proportion to its weight, " \
   "and a server takes at most its share, bots x weight / total weight (rounded up): with "        \
   "weights 1, 1 and 2 and 8 bots, up to 4 start on the weight-2 server and 2 on each other.  "    \
   "Every usable server stays in every bot's order as a fallback.  A new value applies at each "   \
   "bot's next connect; server rebalance force moves them now."
 #define SRV_MAX_TEXT                                                                            \
-  "0-100 (default 0, no cap): at most this many bots take it as their first server; the rest "    \
+  "0-100 (default 0, no cap): at most this many bots get it as their assigned server; the rest "    \
   "start on another under its share.  It is soft: spreading one host's bots over different "      \
   "servers comes first, and when every server is full the bots still get one.  A bot can still "  \
   "fall back to it, so it is not a connection limit.  For a server that limits connections per "  \
@@ -1300,9 +1300,9 @@ static const topic_t TOPICS[] = {
   {"server del force", "remove the last usable server", "server del <host[:port]|uuid> force",
    "Without it the last server bots can use is not removed: no bot could reconnect.",
    "server del irc.old.example force"},
-  {"server rebalance force", "move the bots that are off their first server",
+  {"server rebalance force", "move the bots that are off their assigned server",
    "server rebalance force",
-   "In waves: at most 5 bots and a quarter of those off their first server per wave, one bot per "
+   "In waves: at most 5 bots and a quarter of those off their assigned server per wave, one bot per "
    "host, the next wave once they are back and the pace gap has passed.  Run on one hub; server "
    "rebalance alone shows how many are off.",
    "server rebalance force"},
@@ -1331,7 +1331,7 @@ static const topic_t TOPICS[] = {
    "server network set alias=EFNet,efnet.org\nserver network set alias=-"},
   {"server network set pace=", "seconds between two dials of one server from one host",
    "server network set pace=<0-600>",
-   "Default 15, 0 = off.  Bots on one host that share a first server take turns, so the server "
+   "Default 15, 0 = off.  Bots on one host that share an assigned server take turns, so the server "
    "never sees two connects from that host closer than this; it avoids the connect bursts that "
    "get a host banned.  Applies to the next server orders.",
    "server network set pace=30\nserver network set pace=0"},
