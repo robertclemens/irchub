@@ -196,7 +196,7 @@ static char *openssh_private_pem(const unsigned char seed[32], const unsigned ch
     p += n;
     pem[p++] = '\n';
   }
-  p += (size_t)snprintf(pem + p, cap - p, "-----END OPENSSH PRIVATE KEY-----\n");
+  snprintf(pem + p, cap - p, "-----END OPENSSH PRIVATE KEY-----\n");
   secure_wipe(b64, bl64);
   free(b64);
   return pem;

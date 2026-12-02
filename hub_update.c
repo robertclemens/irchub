@@ -1605,7 +1605,9 @@ static bool preflight_host(const char *exe, const char *cfg, const char *url,
 bool hub_update_can_take(const char *target_ver, const char *variant,
                          const char *min_from, char *reason,
                          size_t reason_size) {
-  if (reason && reason_size) reason[0] = '\0';
+  /* reason is required: the refusal text is what the admin sees */
+  if (!reason || !reason_size) return false;
+  reason[0] = '\0';
   const char *want_variant =
       (variant && variant[0]) ? variant : hub_update_host_variant();
   if (!can_take_local(target_ver, want_variant, min_from, reason, reason_size))

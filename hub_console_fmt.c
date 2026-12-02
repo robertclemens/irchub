@@ -771,7 +771,7 @@ static void tbl_render(const fmt_ctx_t *ctx, flines_t *out, const tbl_t *t) {
     char low[TBL_MAX_COLS][40];
     for (int c = 0; c < t->nc && c < TBL_MAX_COLS; c++) {
       size_t i = 0;
-      for (; t->cols[c].head[i] && i < sizeof(low[c]) - 1; i++)
+      for (; i < sizeof(low[c]) - 1 && t->cols[c].head[i]; i++)
         low[c][i] = (char)tolower((unsigned char)t->cols[c].head[i]);
       low[c][i] = '\0';
       if (c != t->badge && c != t->title && console_str_width(low[c]) > lw)
@@ -5392,7 +5392,7 @@ void fmt_wrap(flines_t *f, int W) {
  * Dispatch
  * ========================================================================== */
 static void render_generic(const fmt_ctx_t *ctx, const creply_t *rep, flines_t *out) {
-  fmt_ok(ctx, rep->code[0] ? rep->code : "done", NULL, out);
+  fmt_ok(ctx, rep->code && rep->code[0] ? rep->code : "done", NULL, out);
   static const char *const none[] = {NULL};
   unknown_keys(ctx, out, &rep->res, none, 12);
   for (int i = 0; i < rep->n; i++) {

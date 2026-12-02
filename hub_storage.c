@@ -383,6 +383,7 @@ static bool storage_update_entry(hub_state_t *state, const char *uuid,
 bool hub_storage_update_entry(hub_state_t *state, const char *uuid,
                               const char *key, const char *value,
                               const char *extra, const char *op, time_t ts) {
+  if (!uuid || !key || !value) return false;
   bool per_bot = strcmp(key, "d") == 0 || strcmp(key, "pub") == 0 ||
                  strcmp(key, "n") == 0 || strcmp(key, "h") == 0 ||
                  strcmp(key, "t") == 0 || strcmp(key, "seen") == 0;
@@ -429,7 +430,8 @@ static bool storage_field_ok(const char *s, bool bar) {
 static bool storage_update_entry(hub_state_t *state, const char *uuid,
                                  const char *key, const char *value,
                                  const char *extra, const char *op, time_t ts) {
-
+  /* uuid, key and value are required; extra and op may be NULL */
+  if (!uuid || !key || !value) return false;
   const bool global = strcmp(key, "c") == 0 || strcmp(key, "m") == 0 ||
                       strcmp(key, "o") == 0;
   if (!storage_field_ok(uuid, false) || !storage_field_ok(key, false) ||
@@ -500,7 +502,7 @@ static bool storage_update_entry(hub_state_t *state, const char *uuid,
     return false;
   }
   {
-    size_t vlen = value ? strlen(value) : 0;
+    size_t vlen = strlen(value);
     size_t cap = 0;
     if      (strcmp(key, "h") == 0)   cap = MAX_MASK_LEN - 1;
     else if (strcmp(key, "n") == 0)   cap = MAX_NICK - 1;
@@ -1168,7 +1170,7 @@ bool hub_storage_put_record(hub_state_t *state, const char *key, const char *val
       size_t il = ident_len(key, e->value), vl = ident_len(key, value);
       if (il + strlen(value + vl) >= sizeof(norm)) return false;
       memcpy(norm, e->value, il);
-      strcpy(norm + il, value + vl);
+      memcpy(norm + il, value + vl, strlen(value + vl) + 1);
     }
     if (!rec_accepts(ts, norm, in_active, e->timestamp, e->value, entry_active(e)))
       return false;

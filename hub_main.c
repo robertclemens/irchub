@@ -1494,7 +1494,6 @@ int main(int argc, char *argv[]) {
             state.net_id[0] = state.net_join[0] = '\0';
             state.net_sealed = false;
             state.net_id_ts = state.net_join_ts = 0;
-            first_hub = true;
             memset(admin_name, 0, sizeof(admin_name));
             memset(admin_pub_b64, 0, sizeof(admin_pub_b64));
             pub_b64_keep[0] = id_fp[0] = sshfp[0] = '\0';

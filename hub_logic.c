@@ -1708,7 +1708,7 @@ bool handle_bot_authentication(hub_state_t *state, hub_client_t *client,
       memcpy(msg + off, client->id, uuid_len);           off += uuid_len;
       msg[off++] = '|';
       memcpy(msg + off, client->bot_eph_x25519_pub, 32); off += 32;
-      memcpy(msg + off, client->challenge, 32);          off += 32;
+      memcpy(msg + off, client->challenge, 32);
 
       bool sig_ok = hub_crypto_ed25519_verify(bot_ed_pub, msg, msg_len, data);
       secure_wipe(msg, msg_len);
@@ -4055,7 +4055,7 @@ void hub_presence_tick(hub_state_t *state, time_t now) {
    * every forwarder's split horizon (hub_broadcast_sync_to_peers): gossip it
    * now rather than on the next interval. */
   uint32_t mask = 0;
-  for (int p = 0; p < state->peer_count && p < 32; p++)
+  for (int p = 0; p < state->peer_count && p < MAX_PEERS; p++)
     if (peer_is_linked(state, &state->peers[p])) mask |= 1u << p;
   if (mask != state->gossip_link_mask) {
     /* A link went down: see SYNC_RESYNC_AFTER_LINK_LOSS. */
@@ -5262,7 +5262,7 @@ static bool store_global_entry_raw(hub_state_t *state, const char *key,
       size_t sl = strcspn(g->value, "|");
       if (bar && sl + strlen(bar) < sizeof(norm)) {
         memcpy(norm, g->value, sl);
-        strcpy(norm + sl, bar);
+        memcpy(norm + sl, bar, strlen(bar) + 1);
       }
     }
     if (hub_lww_accepts(ts, hub_global_value_active(norm), g->timestamp,
@@ -9638,6 +9638,19 @@ static bool admin_upgrade_start(hub_state_t *state, hub_client_t *client, const 
   return send_reply(state, client, &r);
 }
 
+/* "nick|#chan" of channel op / invite, as channel kick reads its first two
+ * fields: each one wire field (a '|' never lands inside the channel, which
+ * goes out again in CMD_CHAN_PROBE), a valid channel name, a nick with no
+ * space or control byte.  Fields after the channel are ignored. */
+static bool admin_nick_chan(const char *payload, char nick[MAX_NICK], char chan[MAX_CHAN]) {
+  if (!payload || !wire_field(payload, 0, nick, MAX_NICK) ||
+      !wire_field(payload, 1, chan, MAX_CHAN) || !nick[0] || !chan_name_valid(chan))
+    return false;
+  for (const char *p = nick; *p; p++)
+    if ((unsigned char)*p <= 0x20 || *p == 0x7f) return false;
+  return true;
+}
+
 static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
                                  int cmd, char *payload, int payload_len) {
   char msg[512];
@@ -10534,8 +10547,8 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
   }
 
   case CMD_ADMIN_OP_USER: {
-    char nick[64], channel[64];
-    if (!payload || sscanf(payload, "%63[^|]|%63s", nick, channel) != 2)
+    char nick[MAX_NICK], channel[MAX_CHAN];
+    if (!admin_nick_chan(payload, nick, channel))
       return admin_err(state, client, "channel.usage", "say which channel and nick",
                        "channel op <#chan> <nick>");
     /* One bot does it (CMD_CHAN_PROBE); the answer goes out when the
@@ -10604,9 +10617,8 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
   }
 
   case CMD_ADMIN_INVITE_USER: {
-    char nick[64], channel[64];
-    if (!payload || sscanf(payload, "%63[^|]|%63s", nick, channel) != 2 ||
-        (channel[0] != '#' && channel[0] != '&'))
+    char nick[MAX_NICK], channel[MAX_CHAN];
+    if (!admin_nick_chan(payload, nick, channel))
       return admin_err(state, client, "channel.usage", "say which channel and nick",
                        "channel invite <#chan> <nick>");
     if (ce_start(state, "invite", channel, "ADMIN", nick, "", client)) return true;
@@ -12990,8 +13002,9 @@ static void process_chan_elect_do(hub_state_t *state, hub_client_t *client,
       ce_local_exhausted(state, e);
       return;
     }
-    for (char *tok = strtok(list, ","); tok && e->tg_n < CHAN_ELECT_BATCH_MAX;
-         tok = strtok(NULL, ",")) {
+    char *save = NULL;
+    for (char *tok = strtok_r(list, ",", &save); tok && e->tg_n < CHAN_ELECT_BATCH_MAX;
+         tok = strtok_r(NULL, ",", &save)) {
       if (strlen(tok) >= sizeof(e->tg[0].uuid) || strspn(tok, "0123456789abcdefABCDEF-") != strlen(tok) ||
           ce_target(e, tok))
         continue;

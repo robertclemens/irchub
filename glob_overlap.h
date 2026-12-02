@@ -12,7 +12,8 @@
  * character, everything else compares ASCII case-insensitively.  Pure: no
  * allocation, no state, O(len(a) * len(b)) time, stack use bounded by
  * GLOB_OVERLAP_MAX.  NULL or over-long input -> true (fail closed).
- * Must stay identical with the ircbot / ircbot.rs copy (docs/modes.md §6.2). */
+ * Byte-identical in ircbot and irchub (docs/modes.md §6.2); the testnet's
+ * fuzz/Makefile `codecsame` checks it. */
 bool glob_overlap(const char *a, const char *b);
 
 /* glob_overlap() for nick!user@host ban masks: each pattern is split at its

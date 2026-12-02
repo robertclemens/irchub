@@ -69,7 +69,7 @@ static bool hm_split(const char *m, char nick[], char user[], char host[]) {
   nick[bang - m] = '\0';
   memcpy(user, bang + 1, (size_t)(at - bang - 1));
   user[at - bang - 1] = '\0';
-  strcpy(host, at + 1);
+  memcpy(host, at + 1, strlen(at + 1) + 1);
   return true;
 }
 
