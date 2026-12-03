@@ -8963,9 +8963,11 @@ static bool admin_pool(hub_state_t *state, hub_client_t *client, const char *pay
         reply_kvb(&r, "now", strcmp(w, "up") == 0 && cur[0] && strcmp(oids[k], cur) == 0);
       }
     }
-    if (what[0] && !shown)
+    if (what[0] && !shown) {
+      reply_free(&r); /* send_reply frees it; this return does not */
       return admin_err(state, client, "pool.no_order", "no server order for that bot",
                        "server order");
+    }
     return send_reply(state, client, &r);
   }
 
