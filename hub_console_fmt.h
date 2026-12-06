@@ -38,6 +38,10 @@ typedef struct {
 } creply_t;
 
 void creply_parse(const char *text, size_t len, creply_t *out);
+
+/* hub_hostport_format() for the terminal: a host too long for out is cut
+ * at a character, never inside one (the Rust console's snp does the same). */
+void console_hostport(char *out, size_t cap, const char *host, long long port);
 void creply_free(creply_t *rep);
 const char *rv(const crec_t *rec, const char *key);         /* NULL if absent */
 long long rvi(const crec_t *rec, const char *key, long long dflt);

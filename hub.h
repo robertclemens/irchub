@@ -78,8 +78,9 @@ static inline bool fd_isset(int fd, const fd_set *set) {
  * 2.5.4 to 2.5.3: every node speaks the sequenced link framing, presence v2
  * and the hub roll call, and every bot takes tree deltas; 2.5.5 to 2.5.4:
  * every node speaks the server pool, sync digests, config deltas and
- * request-id channel requests. */
-#define MESH_MIN_VERSION "2.5.4"
+ * request-id channel requests; 2.5.6 to 2.5.5: every hub carries presence
+ * detail (G1, caps d) and the network id, every bot sends IRC_LINK field 5. */
+#define MESH_MIN_VERSION "2.5.5"
 #define KEY_FP_LEN 19              /* "ab12:cd34:ef56:7890" */
 #define HUB_PID_FILE ".irchub.pid"
 #define HUB_PASS_FILE ".irchub.pass"
@@ -180,7 +181,7 @@ static inline bool fd_isset(int fd, const fd_set *set) {
  * the Makefile; -D-overridable so a release build can stamp its own version
  * without editing the tree (mirrors BOT_VERSION in ircbot/bot.h). */
 #ifndef HUB_VERSION
-#define HUB_VERSION "2.5.5"
+#define HUB_VERSION "2.5.6"
 #endif
 
 /* Signed-release channel for the hub (irchub-releases).  Same Ed25519 key as
@@ -414,7 +415,7 @@ static inline bool fd_isset(int fd, const fd_set *set) {
  * Identity (nick, last-seen) still comes from the persisted config -- read
  * only -- so disconnected bots can still be listed with a real timestamp. */
 #define CMD_BOT_PRESENCE 0x56  // Bot -> Hub: version|server|started|variant (volatile)
-#define CMD_BOT_ROSTER   0x57  // Hub <-> Hub: presence gossip (volatile)
+#define CMD_BOT_ROSTER   0x57  // retired 2.5.6 (read as a no-op; reserve in 2.5.7)
 #define CMD_BOT_TREE     0x58  // Hub -> Bot: rendered tree rows (volatile)
 
 /* ---- Channel-access requests (op / unban / invite / key) -----------------
@@ -492,7 +493,7 @@ static inline bool fd_isset(int fd, const fd_set *set) {
  *   <entry_uuid>|<kind>|<network>|<server>   kind ok / wrongnet / unverified
  * hub_pool.c: ok names an unlearned network; wrongnet/unverified from
  * POOL_STRIKES_NEEDED distinct bots (or the only bot) flags the entry.  Hub ->
- * hub (2.5.4 peers only) a new strike is forwarded and passed on:
+ * hub a new strike is forwarded and passed on:
  *   <bot_uuid>|<entry_uuid>|<kind>|<network>|<server> */
 #define CMD_SERVER_REPORT    0x86
 /* Bot -> hub, volatile, gated like CMD_SERVER_REPORT:
@@ -604,8 +605,7 @@ static inline bool fd_isset(int fd, const fd_set *set) {
  *   ROLLCALL      hub->hub  rid|origin_uuid|origin_ts
  *   ROLLCALL_ACK  hub->hub  rid|hub_uuid
  * Hub <-> hub only.  Every hub the mesh admits answers (MESH_MIN_VERSION
- * 2.5.3 and later), so no hub announces it: the k|rollcall gossip line a
- * 2.5.3 hub waited for stopped in 2.5.5 (a k| line is still skipped). */
+ * 2.5.3 and later), so no hub announces it. */
 #define CMD_HUB_ROLLCALL       0x8C
 #define CMD_HUB_ROLLCALL_ACK   0x8D
 /* Presence v2 (docs/plans/2026-11-14_presence_v2_plan.md, phase 1): one
@@ -659,7 +659,7 @@ static inline bool fd_isset(int fd, const fd_set *set) {
 #define CMD_NET_ID             0xA1  /* Hub -> Bot                               */
 /* CMD_NET_HELD "<addr>/<fp>,...": this bot's config is held because its hub
  * list names hub keys the network does not know; "" = the hold is lifted.
- * Sent only on a change of the hold; a 2.5.4 bot ignores it. */
+ * Sent only on a change of the hold. */
 #define CMD_NET_HELD           0xA2  /* Hub -> Bot                               */
 /* console: "show" -- this hub's network id, state, known hubs, held bots;
  * "join|<hex>|<hub add payload>" -- an empty hub (no peers, no bots, no
@@ -667,7 +667,7 @@ static inline bool fd_isset(int fd, const fd_set *set) {
 #define CMD_ADMIN_NETWORK      0xA3
 /* CMD_BOT_IRC_SRC "<ip>|-" (Bot -> Hub, 2.5.5): the address the bot dials IRC
  * from -- its vhost, or "-" = the address its link comes from.  Sent after
- * CMD_NET_ID (so never to a 2.5.4 hub); volatile (hub_client_t.bot_irc_src,
+ * CMD_NET_ID; volatile (hub_client_t.bot_irc_src,
  * the presence 'b' item's 10th field): maxperhost counts bots of one source
  * as one host (server order plan §12). */
 #define CMD_BOT_IRC_SRC        0xA4
@@ -676,7 +676,6 @@ static inline bool fd_isset(int fd, const fd_set *set) {
 #define MAX_KNOWN_HUBS         64    /* the known-hub set (fp of each hub key)   */
 #define KNOWN_HUB_TTL          (7 * 86400) /* an entry nobody re-announced      */
 #define KNOWN_HUB_RESTAMP      (6 * 3600)  /* each hub re-announces its set     */
-#define BOT_MOVE_MIN_HUB       "2.5.5"
 #define BOT_MOVE_WAIT          15    /* s the console waits for the home hub     */
 #define BOT_MOVE_SLOTS         8     /* remote moves in flight on one hub        */
 #define BOT_MOVE_ANS_MAX       2048  /* reply text carried back                  */
@@ -822,8 +821,7 @@ static inline bool fd_isset(int fd, const fd_set *set) {
  * a full mesh that turns one copy of every accepted update from every hub
  * into none.  Point-to-point syncs (the reply to CMD_SYNC_REQUEST, the sync a
  * new link opens with) stay CMD_PEER_SYNC: a forwarder must reach everyone
- * with those.  Sent only to a peer whose roster gossip carries l| lines, i.e.
- * one that knows this opcode; an older peer gets CMD_PEER_SYNC as before. */
+ * with those.  Every hub the mesh admits knows it. */
 #define CMD_PEER_BCAST 0x67
 /* After a peer link drops, ask the remaining peers for a full sync this many
  * seconds later: a forwarder may have skipped us on the strength of that
@@ -1304,7 +1302,7 @@ typedef struct { int rep; int live; } global_ban_slot_t;
  * so raising either retracks the buffers automatically.  None of this touches
  * the config store — see the CMD_BOT_PRESENCE block near the opcodes.
  * ========================================================================== */
-#define BOT_PRESENCE_INTERVAL 60   /* how often a hub gossips its own bots   */
+#define BOT_PRESENCE_INTERVAL 60   /* presence view refresh (P2_DOVERLAY_MS)  */
 /* Every bot (MESH_MIN_VERSION 2.5.3) applies CMD_BOT_TREE_DELTA and checks
  * the tree hash a keepalive PING carries ("t|<fnv64hex>"). */
 /* Every bot (MESH_MIN_VERSION 2.5.4) takes CMD_CONFIG_DELTA and checks the
@@ -1331,32 +1329,21 @@ typedef struct { int rep; int live; } global_ban_slot_t;
   (ROSTER_VERSION_MAX + ROSTER_SERVER_MAX + 20 + ROSTER_VARIANT_MAX + CRON_STATUS_MAX + 20 + 5 + 64)
 #define ROSTER_SERVER_MAX     63   /* host:port of the bot's IRC link        */
 #define ROSTER_IP_MAX         45   /* INET6_ADDRSTRLEN - 1                   */
-#define ROSTER_FRAME_BUDGET   8192 /* chunk gossip well under MAX_BUFFER     */
 #define TREE_ROW_MAX          256  /* one tree row at its field caps         */
 /* One entry per (reporting hub, bot).  A hub only ever reports bots connected
  * to itself, so the mesh-wide worst case is every hub carrying MAX_BOTS. */
 #define MAX_BOT_ROSTER        ((MAX_PEERS + 1) * MAX_BOTS)
-/* Hubs the tree can know mesh-wide, direct peers or not.  Each hub's roster
- * gossip is relayed hop by hop (see CMD_BOT_ROSTER), so a chain or a star
- * still draws every hub; this bounds the per-origin relay bookkeeping. */
+/* Hubs the tree can know mesh-wide, direct peers or not.  Presence v2
+ * floods each hub's record hop by hop, so a chain or a star still draws every
+ * hub; this bounds the per-origin bookkeeping. */
 #define MAX_MESH_HUBS         64
-/* Hops a relayed roster frame may still travel when its origin sends it. */
-#define ROSTER_RELAY_HOPS     16
 /* Hub rows are hung no deeper than this; the bots render up to depth 32. */
 #define MAX_TREE_DEPTH        30
 /* A forwarder trusts a sender's reported links (for the sync split horizon)
- * only while the report is this fresh: past one missed gossip round it
- * forwards to everyone, as a hub that never reported links is. */
+ * only while the report is this fresh: past two missed view refreshes
+ * (P2_DOVERLAY_MS) it forwards to everyone, as a hub that never reported
+ * links is. */
 #define SYNC_SPLIT_HORIZON_FRESH (2 * BOT_PRESENCE_INTERVAL + 10)
-/* Presence events (a bot linked or left, a peer link came up or went down) gossip at
- * once; a burst is damped: each event gossip within PRESENCE_FLAP_WINDOW of the last
- * doubles the hold before the next (1, 2, 4 ... PRESENCE_HOLD_MAX s), and a quiet
- * window resets it.  Events inside a hold coalesce into one round.  A link that comes
- * up gossips again PRESENCE_LINK_REGOSSIP later: the first round can be lost to the
- * duplicate-link race (both ends dial, one link closes). */
-#define PRESENCE_FLAP_WINDOW   30
-#define PRESENCE_HOLD_MAX      30
-#define PRESENCE_LINK_REGOSSIP 3
 /* Tree rows: every hub node, every bot beneath one, plus the disconnected
  * tail (bounded by the bots the config knows about). */
 #define MAX_TREE_ROWS         (MAX_MESH_HUBS + MAX_PEERS + 1 + MAX_BOT_ROSTER + MAX_BOTS)
@@ -1743,7 +1730,7 @@ typedef struct {
   int remote_connected_count;
   int remote_total_peers;
   time_t last_mesh_report;
-  /* What the remote hub reported in its CMD_BOT_ROSTER header.  Volatile and
+  /* What the remote hub reported in its presence h item.  Volatile and
    * never serialized: these only feed the bots tree's uptime/version columns. */
   time_t remote_started;
   char   remote_version[ROSTER_VERSION_MAX + 1];
@@ -2174,9 +2161,7 @@ typedef struct {
   uint64_t link_ord;                      /* phase 4: bot's link-order counter, 0 = unknown */
   char   ip[ROSTER_IP_MAX + 1];           /* bot's address as its hub sees it */
   char   src[ROSTER_IP_MAX + 1];          /* 2.5.5: its IRC vhost (p2 'b' field 10), "" = none */
-  bool   src_set;                         /* this report carried field 10 (a legacy row keeps src) */
   time_t reported_at;                     /* local clock: drives the TTL  */
-  long long gen;                          /* the gossip round it came in (0 = none) */
   uint64_t p2_stamp;                      /* arrival order vs presence v2 records */
   char   irc_entry[POOL_UUID_LEN + 1];    /* pool: the entry its IRC link uses (i|) */
   char   irc_link[12];                    /* pool: connecting / up / down / idle    */
@@ -2185,7 +2170,7 @@ typedef struct {
   char   chan_state[CHAN_STATE_MAX];      /* j|: the bot's channels (bot show)       */
 } bot_roster_t;
 
-/* One peer link a hub reports in its roster gossip (an l| line): a peer it is
+/* One peer link a hub reports in its presence l item: a peer it is
  * configured with and whether that link is up right now. */
 typedef struct {
   char uuid[64];
@@ -2194,10 +2179,8 @@ typedef struct {
 } mesh_link_t;
 
 /* What this hub knows about another hub anywhere in the mesh, from that
- * hub's own roster gossip — direct or relayed.  Volatile like the roster:
- * dropped once nothing refreshed it within BOT_ROSTER_TTL.  `gen` and
- * `chunks_seen` suppress relay loops: a hub applies and passes on a given
- * frame (origin, generation, chunk) exactly once. */
+ * hub's presence v2 detail (hub_roster_p2_detail).  Volatile like the roster:
+ * dropped once nothing refreshed it within BOT_ROSTER_TTL. */
 typedef struct {
   char        uuid[64];
   char        name[64];
@@ -2207,10 +2190,8 @@ typedef struct {
   char        cron[CRON_STATUS_MAX + 1];
   mesh_link_t links[MAX_PEERS];
   int         link_count;
-  bool        have_links;   /* it has sent an l| list (a hub that relays) */
+  bool        have_links;   /* its l items have been applied              */
   time_t      links_at;     /* local clock: when that list was last applied */
-  long long   gen;          /* newest gossip generation seen from it      */
-  uint64_t    chunks_seen;  /* chunks of `gen` already applied (bit n)    */
   time_t      reported_at;  /* local clock: drives the TTL                */
 } mesh_hub_t;
 
@@ -2219,9 +2200,8 @@ typedef struct {
  * epoch is a boot counter persisted in P2_EPOCH_FILE (never the clock), seq
  * counts published changes.  Records are flooded (ttl, split horizon) when
  * they change, pulled on link-up through a digest, and walked breadth-first
- * for reachability: a link counts only when both ends list it.  Phase 1 runs
- * alongside the CMD_BOT_ROSTER rounds and only ever shortens how long a gone
- * hub or bot lingers in their view. */
+ * for reachability: a link counts only when both ends list it.  Since 2.5.6
+ * (G1) the records and their detail items are the only presence gossip. */
 #define P2_EPOCH_FILE     ".irchub.epoch"
 #define P2_TTL_HOPS       16
 #define P2_MAX_LINKS      16
@@ -2258,12 +2238,12 @@ typedef struct {
 #define P2_JUMP_TRUST_MS  (P2_FULL_EVERY_MS + P2_LINK_TIMEOUT * 1000)
 
 /* ---- Presence v2 detail (G1, 2.5.5; docs/plans/2026-11-27_g1_presence_carry_design.md)
- * What the legacy roster round (CMD_BOT_ROSTER) carries, as one item per
+ * What the retired roster round (CMD_BOT_ROSTER, 2.5.6) carried, as one item per
  * entity of each origin: `h` this hub (name, started, version, variant, cron),
  * `l` a configured peer (name, online, position), `b` a bot (the b| fields),
  * `i` its IRC link, `j` its channels.  Key (op, id); the body is the fields
  * joined by '|', "-" for empty.  Each origin counts its item changes in its
- * own `iseq` (the S seq stays as it was, so 2.5.4 peers read S/D/H unchanged);
+ * own `iseq` (the S seq counts record changes only);
  * the detail epoch is the S epoch.  Only sent on a link whose peer's own S
  * said caps `d`.  Frames (CMD_PRESENCE2, d-links only):
  *   I|origin|epoch|iseq|ttl|op|id|body...   one change (op h l b i j; l- b- i- j- remove)
@@ -2451,7 +2431,9 @@ typedef struct {
    * Resolved once in main(); see hub_update.c. */
   char executable_path[PATH_MAX];
   /* config_pass holds the plaintext AES-GCM config-file password for the
-   * lifetime of the process (needed on every config write).  It is mlock'd
+   * lifetime of the process (needed on every config write), the only
+   * plaintext copy after startup: the key derivation reads it in place,
+   * main()'s startup buffer is wiped at the handoff.  It is mlock'd
    * so the OS cannot page it to swap, and OPENSSL_cleanse'd at shutdown.
    *
    * Threat model: mlock prevents swap-file / hibernate leaks.  A root process
@@ -2695,7 +2677,6 @@ typedef struct {
   bot_roster_t roster[MAX_BOT_ROSTER];
   int          roster_count;
   time_t       hub_started;        /* this hub's own uptime base           */
-  time_t       last_presence_gossip;
   /* Phase 5: the last whole tree pushed, for row deltas.  A change sends every
    * current bot (`tree_sent_seq` == `tree_seq`) the diff from this to the new
    * tree; others get the whole tree.  FNV-1a 64 is the tree hash carried in
@@ -2709,14 +2690,8 @@ typedef struct {
   time_t       last_tree_change_push; /* coalescing clock (BOT_TREE_COALESCE) */
   mesh_hub_t   mesh_hubs[MAX_MESH_HUBS]; /* every hub heard from, any hop  */
   int          mesh_hub_count;
-  long long    roster_gen;         /* last generation this hub gossiped     */
-  uint32_t     gossip_link_mask;   /* peers linked at the last gossip (bit p) */
-  bool         presence_event_due; /* a presence event waits for its gossip     */
-  time_t       presence_hold_until;/* no event gossip before then (damping)     */
-  time_t       presence_last_event;/* the last event gossip                     */
-  int          presence_burst;     /* event gossips in a row inside the window  */
+  uint32_t     link_mask;          /* peers linked at the last tick (bit p)  */
   p2_state_t  *p2;                 /* presence v2 (heap; NULL until hub_p2_init) */
-  time_t       gossip_again_at;    /* a link came up: gossip once more then     */
   time_t       resync_due_at;      /* ask peers for a sync then (0 = none)  */
 
   /* Maintenance clocks of hub_maintenance() / hub_check_peers() (last run;
@@ -3255,9 +3230,8 @@ void hub_pool_order_tick(hub_state_t *state, time_t now);
 /* The pace gap of a network with no N| stored (POOL_PACE_GAP_DEFAULT; test
  * hook IRCHUB_TEST_POOL_PACE). */
 int hub_pool_default_pace(void);
-/* capped: the order a 2.5.5 bot keeps to (empty when unplaced); else the
- * one for a 2.5.4 bot, which dials unnamed entries anyway. */
-const char *hub_pool_order_line(const hub_state_t *state, const char *bot_uuid, bool capped);
+/* The order a bot keeps to (empty when unplaced). */
+const char *hub_pool_order_line(const hub_state_t *state, const char *bot_uuid);
 /* The caps as the last order recompute saw them (plan §12). */
 typedef struct {
   char origin[MAX_MASK_LEN];
@@ -3382,15 +3356,13 @@ void hub_bot_move_forget_admin(hub_state_t *state, const hub_client_t *c);
 void hub_broadcast_mesh_state(hub_state_t *state);
 
 /* ---- Bot presence / the 'bots' tree (hub_logic.c) ----
- * hub_presence_tick drives both halves on the maintenance clock: it gossips
- * this hub's own connected bots to the peers every BOT_PRESENCE_INTERVAL and
+ * hub_presence_tick drives both halves on the maintenance clock: presence v2
+ * (hub_p2_tick) carries this hub's own connected bots to the peers, and it
  * pushes a refreshed tree down to the bots when the roster changed (the
  * keepalive tree hash covers a quiet mesh).  hub_roster_expire drops entries past the
  * TTL; hub_roster_mark_dirty asks for a push (`local`: one of our own bots
  * changed, pushed within BOT_TREE_COALESCE_LOCAL). */
 void hub_presence_tick(hub_state_t *state, time_t now);
-void hub_presence_event(hub_state_t *state);
-int hub_presence_hold(int burst);
 /* One step of the rolling network upgrade per maintenance tick: collect
  * READY acks, commit the next wave, time out a node that never came back.
  * A no-op unless a run is active. */
@@ -3502,7 +3474,6 @@ const char *hub_update_host_variant(void);
 int hub_update_check_cli(const char *variant);
 void hub_roster_expire(hub_state_t *state, time_t now);
 void hub_roster_mark_dirty(hub_state_t *state, bool local);
-void hub_roster_send_to_peer(hub_state_t *state, const hub_client_t *peer);
 /* Presence v2 hooks into the roster (hub_logic.c): drop every entry of
  * `hub_uuid` and its mesh-map hub; make the roster match a record's bot list
  * (drop entries older than `stamp` that the record no longer lists, add a
@@ -3522,7 +3493,6 @@ void hub_p2_tick(hub_state_t *state);
 bool hub_p2_hub_gone(const hub_state_t *state, const char *uuid);
 bool hub_p2_digest_keepalive(const hub_state_t *state, const hub_client_t *c);
 void hub_p2_roster_touched(hub_state_t *state, const char *hub_uuid);
-bool hub_p2_detail_current(const hub_state_t *state, const char *origin);
 /* bot move: a hub the reachability walk reaches now; an origin's items when
  * its detail is current (else NULL). */
 bool hub_p2_hub_reachable(const hub_state_t *state, const char *uuid);
@@ -3619,8 +3589,8 @@ void hub_console_note_login(hub_state_t *state, const char *name, const char *ip
 void hub_set_config_pass(hub_state_t *s, const char *pass);
 void hub_link_offer(hub_state_t *state, hub_client_t *c, const char *peer_uuid);
 void hub_config_key_forget(hub_state_t *s);
-void hub_get_config_pass(const hub_state_t *s, char *out, size_t len);
 void secure_wipe(void *ptr, size_t len);
+bool fsync_parent(const char *path);
 void generate_uuid_v4(char *buffer, size_t len);
 
 char *base64_encode(const unsigned char *input, int length);

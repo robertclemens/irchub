@@ -1,6 +1,7 @@
 /* Admin console replies as records — the builder.  hub_reply.h for the
  * grammar.  Main thread only; a reply lives for one admin command. */
 #include "hub_reply.h"
+#include "utf8_cut.h"
 #include "field_codec.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -132,13 +133,13 @@ void reply_kv(reply_t *r, const char *key, const char *val) {
 
 void reply_kvi(reply_t *r, const char *key, long long v) {
   char b[24];
-  snprintf(b, sizeof(b), "%lld", v);
+  usnprintf(b, sizeof(b), "%lld", v);
   reply_kv(r, key, b);
 }
 
 void reply_kvu(reply_t *r, const char *key, unsigned long long v) {
   char b[24];
-  snprintf(b, sizeof(b), "%llu", v);
+  usnprintf(b, sizeof(b), "%llu", v);
   reply_kv(r, key, b);
 }
 
@@ -149,7 +150,7 @@ const char *reply_text(reply_t *r) {
   if (r->oom) return "err|internal.oom|msg=out of memory";
   if (r->dropped) {
     char m[REPLY_MORE_RESERVE];
-    int n = snprintf(m, sizeof(m), "%smore|n=%d", r->len ? "\n" : "", r->dropped);
+    int n = usnprintf(m, sizeof(m), "%smore|n=%d", r->len ? "\n" : "", r->dropped);
     r->dropped = 0;
     grow(&r->p, &r->cap, r->len + (size_t)n + 1, &r->oom);
     if (r->oom) return "err|internal.oom|msg=out of memory";

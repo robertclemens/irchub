@@ -3,6 +3,7 @@
  * ircbot-testnet/proto/cfgdelta/model.py — the Rust hub and bot mirror it in
  * cfg_delta.rs, and the testnet checks all of them against its vectors. */
 #include "cfg_delta.h"
+#include "utf8_cut.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -158,7 +159,7 @@ static int cfgd_put(char *out, size_t cap, size_t *at, const char *s, size_t n) 
 
 static int cfgd_putn(char *out, size_t cap, size_t *at, char op, long n) {
   char tmp[24];
-  int l = snprintf(tmp, sizeof(tmp), "%c%ld\n", op, n);
+  int l = usnprintf(tmp, sizeof(tmp), "%c%ld\n", op, n);
   return (l > 0 && (size_t)l < sizeof(tmp)) ? cfgd_put(out, cap, at, tmp, (size_t)l) : -1;
 }
 

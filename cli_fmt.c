@@ -1,4 +1,5 @@
 #include "cli_fmt.h"
+#include "utf8_cut.h"
 
 #include <ctype.h>
 #include <stdarg.h>
@@ -74,7 +75,7 @@ void cli_note(const char *fmt, ...) {
   char buf[1024];
   va_list ap;
   va_start(ap, fmt);
-  vsnprintf(buf, sizeof(buf), fmt, ap);
+  vusnprintf(buf, sizeof(buf), fmt, ap);
   va_end(ap);
   wrap("    ", buf);
 }
@@ -83,14 +84,14 @@ void cli_kv(const char *label, const char *fmt, ...) {
   char buf[1024];
   va_list ap;
   va_start(ap, fmt);
-  vsnprintf(buf, sizeof(buf), fmt, ap);
+  vusnprintf(buf, sizeof(buf), fmt, ap);
   va_end(ap);
   printf("    %-*s %s\n", CLI_LABEL_W, label, buf);
 }
 
-static void mark(cli_glyph_t g, const char *fmt, va_list ap) {
+__attribute__((format(printf, 2, 0))) static void mark(cli_glyph_t g, const char *fmt, va_list ap) {
   char buf[1024];
-  vsnprintf(buf, sizeof(buf), fmt, ap);
+  vusnprintf(buf, sizeof(buf), fmt, ap);
   printf("    %s %s\n", cli_g(g), buf);
 }
 
@@ -146,7 +147,7 @@ void cli_ask_secret(const char *label, char *buf, size_t len) {
 
 bool cli_ask_yes(const char *label, bool dflt) {
   char q[128], a[16];
-  snprintf(q, sizeof(q), "%s %s", label, dflt ? "(Y/n)" : "(y/N)");
+  usnprintf(q, sizeof(q), "%s %s", label, dflt ? "(Y/n)" : "(y/N)");
   printf("    %s ", q);
   fflush(stdout);
   read_line(a, sizeof(a));
@@ -165,14 +166,14 @@ void cli_skv(const char *label, const char *fmt, ...) {
   char buf[1024];
   va_list ap;
   va_start(ap, fmt);
-  vsnprintf(buf, sizeof(buf), fmt, ap);
+  vusnprintf(buf, sizeof(buf), fmt, ap);
   va_end(ap);
   printf("   %-*s %s\n", CLI_SLABEL_W, label, buf);
 }
 
 const char *cli_short(const char *s, char *out, size_t cap) {
   size_t n = s ? strlen(s) : 0;
-  if (n <= 16) snprintf(out, cap, "%s", s ? s : "");
-  else snprintf(out, cap, "%.8s%s%s", s, cli_g(CLI_G_MORE), s + n - 4);
+  if (n <= 16) usnprintf(out, cap, "%s", s ? s : "");
+  else usnprintf(out, cap, "%.*s%s%s", uprec(s, 8), s, cli_g(CLI_G_MORE), s + n - 4);
   return out;
 }

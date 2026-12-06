@@ -7,6 +7,7 @@
  * goes through hub_uflag_put / hub_uchan_put, which validate and cap every
  * field, so the bulk ceilings in hub.h stay hard bounds. */
 #include "hub.h"
+#include "utf8_cut.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -137,7 +138,7 @@ bool hub_uflag_put(hub_state_t *state, const char *uuid, const char *flags, time
     }
     r = &state->uflag_records[state->uflag_record_count++];
     memset(r, 0, sizeof(*r));
-    snprintf(r->uuid, sizeof(r->uuid), "%s", uuid);
+    usnprintf(r->uuid, sizeof(r->uuid), "%s", uuid);
   } else if (!hub_uflags_accepts(ts, canon, r->timestamp, r->flags)) {
     return false;
   }
@@ -145,10 +146,10 @@ bool hub_uflag_put(hub_state_t *state, const char *uuid, const char *flags, time
   if (strchr(r->flags, 'a') && !strchr(canon, 'a')) {
     int k = state->adrop_next;
     state->adrop_next = (k + 1) % ADMIN_DROP_LOG;
-    snprintf(state->adrop[k].uuid, sizeof(state->adrop[k].uuid), "%s", uuid);
+    usnprintf(state->adrop[k].uuid, sizeof(state->adrop[k].uuid), "%s", uuid);
     state->adrop[k].ts = ts;
   }
-  snprintf(r->flags, sizeof(r->flags), "%s", canon);
+  usnprintf(r->flags, sizeof(r->flags), "%s", canon);
   r->timestamp = ts;
   state->config_dirty = true;
   return true;
@@ -170,8 +171,8 @@ bool hub_uchan_put(hub_state_t *state, const char *uuid, const char *chan, bool 
     }
     r = &state->uchan_records[state->uchan_record_count++];
     memset(r, 0, sizeof(*r));
-    snprintf(r->uuid, sizeof(r->uuid), "%s", uuid);
-    snprintf(r->chan, sizeof(r->chan), "%s", chan);
+    usnprintf(r->uuid, sizeof(r->uuid), "%s", uuid);
+    usnprintf(r->chan, sizeof(r->chan), "%s", chan);
   } else if (!hub_lww_accepts(ts, active, r->timestamp, r->is_active)) {
     return false;
   }
@@ -217,11 +218,11 @@ int hub_user_chan_count(hub_state_t *state, const char *uuid, bool *global) {
 }
 
 int hub_format_uflag(const hub_uflag_record_t *r, char *buf, size_t cap) {
-  return snprintf(buf, cap, "uf|%s|%s|%lld\n", r->uuid, r->flags, (long long)r->timestamp);
+  return usnprintf(buf, cap, "uf|%s|%s|%lld\n", r->uuid, r->flags, (long long)r->timestamp);
 }
 
 int hub_format_uchan(const hub_uchan_record_t *r, char *buf, size_t cap) {
-  return snprintf(buf, cap, "uc|%s|%s|%s|%lld\n", r->uuid, r->chan,
+  return usnprintf(buf, cap, "uc|%s|%s|%s|%lld\n", r->uuid, r->chan,
                   r->is_active ? "add" : "del", (long long)r->timestamp);
 }
 
@@ -308,10 +309,10 @@ void hub_access_remap_uuid(hub_state_t *state, const char *from, const char *to)
       hub_uflag_record_t *dst = hub_uflag_find(state, to);
       hub_uflag_record_t *src = &state->uflag_records[i];
       if (!dst) {
-        snprintf(src->uuid, sizeof(src->uuid), "%s", to);
+        usnprintf(src->uuid, sizeof(src->uuid), "%s", to);
       } else if (dst != src && hub_uflags_accepts(src->timestamp, src->flags, dst->timestamp,
                                                   dst->flags)) {
-        snprintf(dst->flags, sizeof(dst->flags), "%s", src->flags);
+        usnprintf(dst->flags, sizeof(dst->flags), "%s", src->flags);
         dst->timestamp = src->timestamp;
       }
     }
@@ -320,7 +321,7 @@ void hub_access_remap_uuid(hub_state_t *state, const char *from, const char *to)
       hub_uchan_record_t *src = &state->uchan_records[i];
       hub_uchan_record_t *dst = hub_uchan_find(state, to, src->chan);
       if (!dst) {
-        snprintf(src->uuid, sizeof(src->uuid), "%s", to);
+        usnprintf(src->uuid, sizeof(src->uuid), "%s", to);
       } else if (dst != src && hub_lww_accepts(src->timestamp, src->is_active, dst->timestamp,
                                                dst->is_active)) {
         dst->is_active = src->is_active;
@@ -421,14 +422,14 @@ void hub_user_chans(hub_state_t *state, const char *uuid, char *out, size_t cap)
   bool global = false;
   hub_user_chan_count(state, uuid, &global);
   if (global) {
-    snprintf(out, cap, "*");
+    usnprintf(out, cap, "*");
     return;
   }
   size_t o = 0;
   for (int i = 0; i < state->uchan_record_count; i++) {
     const hub_uchan_record_t *r = &state->uchan_records[i];
     if (!r->is_active || strcmp(r->uuid, uuid) != 0) continue;
-    int w = snprintf(out + o, cap - o, "%s%s", o ? "," : "", r->chan);
+    int w = usnprintf(out + o, cap - o, "%s%s", o ? "," : "", r->chan);
     if (w < 0 || (size_t)w >= cap - o) {
       out[o] = '\0';
       return;
@@ -476,7 +477,7 @@ int hub_access_chan_change(hub_state_t *state, const char *uuid, bool add, const
       bool r_star = strcmp(r->chan, "*") == 0;
       if (star ? !r_star : r_star) {
         char c[MAX_CHAN];
-        snprintf(c, sizeof(c), "%s", r->chan);
+        usnprintf(c, sizeof(c), "%s", r->chan);
         UC_EMIT(c, false);
       }
     }
@@ -487,7 +488,7 @@ int hub_access_chan_change(hub_state_t *state, const char *uuid, bool add, const
       hub_uchan_record_t *r = &state->uchan_records[i];
       if (!r->is_active || strcmp(r->uuid, uuid) != 0) continue;
       char c[MAX_CHAN];
-      snprintf(c, sizeof(c), "%s", r->chan);
+      usnprintf(c, sizeof(c), "%s", r->chan);
       UC_EMIT(c, false);
     }
     if (!hub_uchan_find(state, uuid, "*")) UC_EMIT("*", false);
@@ -516,7 +517,7 @@ static bool adrop_match(const hub_state_t *state, const char *uuid, time_t ts) {
 char *hub_admin_floor_restore(hub_state_t *state, const char *from_label, int *restored) {
   *restored = 0;
   char from[HUB_WHO_MAX];   /* hub_who's rotating slots must not overwrite it */
-  snprintf(from, sizeof(from), "%s", from_label ? from_label : "?");
+  usnprintf(from, sizeof(from), "%s", from_label ? from_label : "?");
   int cand[MAX_HUB_USER_RECORDS];
   time_t cts[MAX_HUB_USER_RECORDS];
   int nc = 0;
@@ -574,7 +575,7 @@ char *hub_admin_floor_restore(hub_state_t *state, const char *from_label, int *r
           continue;
         mr->is_active = true;
         mr->timestamp = hub_ts_add(mr->timestamp, 1);
-        w = snprintf(out + o, cap - o, "m|%s|%s|add|%lld|%lld\n", mr->uuid, mr->mask,
+        w = usnprintf(out + o, cap - o, "m|%s|%s|add|%lld|%lld\n", mr->uuid, mr->mask,
                      (long long)mr->last_used, (long long)mr->timestamp);
         if (w > 0 && (size_t)w < cap - o) o += (size_t)w;
       }

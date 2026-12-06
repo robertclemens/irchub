@@ -1,6 +1,7 @@
 /* sync_digest.c — hash-first hub anti-entropy (CMD_SYNC_DIGEST 0x94), 2.5.4.
  * See sync_digest.h; spec ircbot-testnet/proto/syncdigest/model.py. */
 #include "sync_digest.h"
+#include "utf8_cut.h"
 
 #include <openssl/evp.h>
 #include <stdio.h>
@@ -84,7 +85,7 @@ long sdg_digest(const char *packet, size_t len, char *out, size_t cap) {
     at += l + 1;
   }
   qsort(ls, cnt, sizeof(*ls), sdg_line_cmp);
-  int w = snprintf(out, cap, "v|1\n");
+  int w = usnprintf(out, cap, "v|1\n");
   if (w < 0 || (size_t)w >= cap) goto out;
   size_t at = (size_t)w;
   int kinds = 0;
@@ -102,8 +103,8 @@ long sdg_digest(const char *packet, size_t len, char *out, size_t cap) {
     if (EVP_DigestFinal_ex(ctx, h, &hl) != 1 || hl != 32) goto out;
     if (++kinds > SDG_KINDS_MAX) goto out;
     char hex[SDG_HEX + 1];
-    for (int k = 0; k < 32; k++) snprintf(hex + 2 * k, 3, "%02x", h[k]);
-    w = snprintf(out + at, cap - at, "s|%.*s|%zu|%s\n", (int)ls[i].klen, ls[i].kind, e - i, hex);
+    for (int k = 0; k < 32; k++) usnprintf(hex + 2 * k, 3, "%02x", h[k]);
+    w = usnprintf(out + at, cap - at, "s|%.*s|%zu|%s\n", (int)ls[i].klen, ls[i].kind, e - i, hex);
     if (w < 0 || (size_t)w >= cap - at) goto out;
     at += (size_t)w;
     i = e;
@@ -189,7 +190,7 @@ int sdg_mismatch(const sdg_entry_t *a, int na, const sdg_entry_t *b, int nb,
     }
     if (!differ) continue;
     if (n >= max) return -1;
-    snprintf(kinds[n++], SDG_KIND_MAX + 1, "%s", k);
+    usnprintf(kinds[n++], SDG_KIND_MAX + 1, "%s", k);
   }
   return n;
 }

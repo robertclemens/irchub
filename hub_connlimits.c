@@ -10,6 +10,7 @@
  * Main thread only, except hub_ssh_evict_pick which the console thread calls
  * on its own copies. */
 #include "hub.h"
+#include "utf8_cut.h"
 #include <stddef.h>
 #include <limits.h>
 
@@ -98,9 +99,9 @@ const char *hub_conn_cfg_name(int group, int idx) {
 }
 
 static void fmt_value(const cset_t *s, const int v[3], char *out, size_t cap) {
-  if (s->kind == K_INT) snprintf(out, cap, "%d", v[0]);
-  else if (s->kind == K_RATE) snprintf(out, cap, "%d:%d", v[0], v[1]);
-  else snprintf(out, cap, "%d:%d:%d", v[0], v[1], v[2]);
+  if (s->kind == K_INT) usnprintf(out, cap, "%d", v[0]);
+  else if (s->kind == K_RATE) usnprintf(out, cap, "%d:%d", v[0], v[1]);
+  else usnprintf(out, cap, "%d:%d:%d", v[0], v[1], v[2]);
 }
 
 bool hub_conn_cfg_get(const hub_conn_cfg_t *c, int group, const char *name, char *out,
@@ -139,7 +140,7 @@ int hub_conn_cfg_preauthip(const hub_conn_cfg_t *c) {
 static bool parse_value(const cset_t *s, const char *in, const int cur[3], int out[3]) {
   if (!in || !*in || strlen(in) > 40) return false;
   char buf[48];
-  snprintf(buf, sizeof(buf), "%s", in);
+  usnprintf(buf, sizeof(buf), "%s", in);
   int n = 0;
   char *save = NULL;
   for (char *p = strtok_r(buf, ":", &save); p; p = strtok_r(NULL, ":", &save)) {
@@ -171,13 +172,13 @@ hub_conn_set_t hub_conn_cfg_set(hub_conn_cfg_t *c, int group, const char *name,
     for (int k = 0; k < 3; k++) nv[k] = s->def[k];
   } else {
     if (!parse_value(s, value, cur, nv)) {
-      snprintf(why, whycap, "%s %s takes %s", group == HUB_CONN_SSH ? "ssh" : "conn", s->name,
+      usnprintf(why, whycap, "%s %s takes %s", group == HUB_CONN_SSH ? "ssh" : "conn", s->name,
                s->range);
       return HUB_CONN_BAD;
     }
     /* preauthip cannot exceed preauth */
     if (group == HUB_CONN_SSH && strcmp(s->name, "preauthip") == 0 && nv[0] > c->preauth) {
-      snprintf(why, whycap, "ssh preauthip takes 1 to %d (the preauth value)", c->preauth);
+      usnprintf(why, whycap, "ssh preauthip takes 1 to %d (the preauth value)", c->preauth);
       return HUB_CONN_BAD;
     }
   }
@@ -190,7 +191,7 @@ hub_conn_set_t hub_conn_cfg_set(hub_conn_cfg_t *c, int group, const char *name,
 bool hub_conn_cfg_load(hub_conn_cfg_t *c, int group, const char *body) {
   char buf[96];
   if (!body || strlen(body) >= sizeof(buf)) return false;
-  snprintf(buf, sizeof(buf), "%s", body);
+  usnprintf(buf, sizeof(buf), "%s", body);
   char *sep = strchr(buf, '|');
   if (!sep) return false;
   *sep = '\0';
@@ -207,7 +208,7 @@ size_t hub_conn_cfg_lines(const hub_conn_cfg_t *c, char *out, size_t cap) {
       if (SETS[i].group != g || hub_conn_cfg_is_default(c, g, SETS[i].name)) continue;
       char v[48];
       hub_conn_cfg_get(c, g, SETS[i].name, v, sizeof(v));
-      int w = snprintf(out + o, cap - o, "%s|%s|%s\n", g == HUB_CONN_SSH ? "ssh" : "conn",
+      int w = usnprintf(out + o, cap - o, "%s|%s|%s\n", g == HUB_CONN_SSH ? "ssh" : "conn",
                        SETS[i].name, v);
       if (w < 0 || (size_t)w >= cap - o) return (size_t)-1;
       o += (size_t)w;
@@ -251,7 +252,7 @@ static ssh_ip_t *ssh_find(ssh_ip_t *tab, int *count, const char *ip, time_t now)
     }
   }
   memset(&tab[slot], 0, sizeof(tab[slot]));
-  snprintf(tab[slot].ip, sizeof(tab[slot].ip), "%s", ip);
+  usnprintf(tab[slot].ip, sizeof(tab[slot].ip), "%s", ip);
   tab[slot].last_seen = now;
   tab[slot].win_start = now;
   return &tab[slot];
@@ -275,7 +276,7 @@ static int start_block(ssh_ip_t *e, const hub_conn_cfg_t *cfg, time_t now, const
   e->fail_n = 0;
   e->dropped = 0;
   e->strikes = strikes;
-  snprintf(e->reason, sizeof(e->reason), "%s", why);
+  usnprintf(e->reason, sizeof(e->reason), "%s", why);
   return (int)secs;
 }
 
@@ -363,11 +364,11 @@ int hub_ssh_evict_pick(const char *const *ips, const long long *start_ms, int n,
   char nk[KEYW] = "";
   if (new_ip) {
     char t[KEYW];
-    snprintf(nk, sizeof(nk), "%s", hub_limit_key(new_ip, t, sizeof(t)));
+    usnprintf(nk, sizeof(nk), "%s", hub_limit_key(new_ip, t, sizeof(t)));
   }
   for (int i = 0; i < n; i++) {
     char t[KEYW];
-    snprintf(key[i], KEYW, "%s", hub_limit_key(ips[i], t, sizeof(t)));
+    usnprintf(key[i], KEYW, "%s", hub_limit_key(ips[i], t, sizeof(t)));
   }
   for (int i = 0; i < n; i++) {
     int cnt = (new_ip && strcmp(key[i], nk) == 0) ? 1 : 0;

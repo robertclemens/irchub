@@ -6,6 +6,7 @@
  * (CMD_SERVER_REPORT), learning the network's name and flagging an entry
  * wrongnet. */
 #include "hub.h"
+#include "utf8_cut.h"
 
 #include <arpa/inet.h>
 #include <openssl/evp.h>
@@ -47,14 +48,14 @@ static bool linked_noted(const char *uuid, const char *network) {
     if (!slot && !g_linked[i].uuid[0]) slot = &g_linked[i];
   }
   if (!slot) slot = &g_linked[0]; /* full: more entries than the pool holds */
-  snprintf(slot->uuid, sizeof(slot->uuid), "%s", uuid);
-  snprintf(slot->net, sizeof(slot->net), "%s", network);
+  usnprintf(slot->uuid, sizeof(slot->uuid), "%s", uuid);
+  usnprintf(slot->net, sizeof(slot->net), "%s", network);
   return false;
 }
 
 static void announce(hub_state_t *state, const char *key, const char *value, time_t ts) {
   char line[POOL_N_LINE_MAX + POOL_S_LINE_MAX];
-  int w = snprintf(line, sizeof(line), "%s|%s|%lld\n", key, value, (long long)ts);
+  int w = usnprintf(line, sizeof(line), "%s|%s|%lld\n", key, value, (long long)ts);
   if (w > 0 && w < (int)sizeof(line)) hub_broadcast_sync_to_peers(state, line, -1);
   state->config_dirty = true;
   state->bot_config_pending = true;
@@ -68,8 +69,8 @@ static void net_get(const hub_state_t *state, const char *net_id, pool_net_t *ou
     return;
   }
   memset(out, 0, sizeof(*out));
-  snprintf(out->net_id, sizeof(out->net_id), "%s", net_id);
-  snprintf(out->label, sizeof(out->label), "%s", net_id);
+  usnprintf(out->net_id, sizeof(out->net_id), "%s", net_id);
+  usnprintf(out->label, sizeof(out->label), "%s", net_id);
   out->pace_gap = hub_pool_default_pace();
   *ts = 0;
 }
@@ -122,7 +123,7 @@ static pool_strikes_t *strikes_for(const char *uuid) {
   }
   pool_strikes_t *p = free_slot ? free_slot : oldest;
   memset(p, 0, sizeof(*p));
-  snprintf(p->uuid, sizeof(p->uuid), "%s", uuid);
+  usnprintf(p->uuid, sizeof(p->uuid), "%s", uuid);
   return p;
 }
 
@@ -139,7 +140,7 @@ static int strike(const char *uuid, const char *who, time_t now, bool *added) {
     for (int i = 0; i < POOL_STRIKE_BOTS && slot < 0; i++)
       if (!p->bot[i][0]) slot = i;
   if (slot < 0) slot = 0;
-  snprintf(p->bot[slot], sizeof(p->bot[slot]), "%s", who);
+  usnprintf(p->bot[slot], sizeof(p->bot[slot]), "%s", who);
   p->at[slot] = now;
   for (int i = 0; i < POOL_STRIKE_BOTS; i++) n += p->bot[i][0] != '\0';
   return n;
@@ -174,7 +175,7 @@ static bool printable_field(const char *s, size_t cap) {
 static void strike_forward(hub_state_t *state, int from_fd, const char *bot, const char *uuid,
                            const char *kind, const char *network, const char *server) {
   char fw[64 + POOL_UUID_LEN + POOL_NET_NAME_MAX + 300];
-  int n = snprintf(fw, sizeof(fw), "%s|%s|%s|%s|%.255s", bot, uuid, kind, network, server);
+  int n = usnprintf(fw, sizeof(fw), "%s|%s|%s|%s|%.*s", bot, uuid, kind, network, uprec(server, 255), server);
   if (n <= 0 || n >= (int)sizeof(fw)) return;
   for (int i = 0; i < state->client_count; i++) {
     hub_client_t *c = state->clients[i];
@@ -201,7 +202,7 @@ static void report_apply(hub_state_t *state, int from_fd, bool local, const char
     if (!net.name[0]) {
       /* The first bot to register names the network; then it is locked
        * (plan D6).  A +s admin can change it or add aliases. */
-      snprintf(net.name, sizeof(net.name), "%s", network);
+      usnprintf(net.name, sizeof(net.name), "%s", network);
       net.deleted = false;
       if (hub_pool_net_put(state, &net))
         hub_log_info("[POOL] Network %s learned as %s (from %s on %s)\n", net.net_id, network,
@@ -235,7 +236,7 @@ static void report_apply(hub_state_t *state, int from_fd, bool local, const char
     return;
   }
   s.state = POOL_WRONGNET;
-  snprintf(s.seen, sizeof(s.seen), "%s", network);
+  usnprintf(s.seen, sizeof(s.seen), "%s", network);
   if (hub_pool_srv_put(state, &s) && ++g_hub_stats.pool_flagged)
     hub_log_warning("[POOL] Server %s (%s) flagged wrong network: NETWORK=%s, expected %s "
                     "(%d bot%s); 'server clear' or a network alias undoes it\n",
@@ -279,7 +280,7 @@ void hub_pool_server_report(hub_state_t *state, hub_client_t *client, const char
   }
   g_hub_stats.pool_reports++;
   char who[160];
-  snprintf(who, sizeof(who), "%s", hub_who_client(state, client));
+  usnprintf(who, sizeof(who), "%s", hub_who_client(state, client));
   report_apply(state, client->fd, true, client->id, who, f[0], f[1], f[2], f[3]);
 }
 
@@ -294,9 +295,9 @@ void hub_pool_peer_report(hub_state_t *state, hub_client_t *peer, const char *pa
   }
   /* each name helper may share one static buffer: copy them one at a time */
   char bot_who[128], via[128], who[280];
-  snprintf(bot_who, sizeof(bot_who), "%s", hub_who(state, 'b', f[0]));
-  snprintf(via, sizeof(via), "%s", hub_who_client(state, peer));
-  snprintf(who, sizeof(who), "%s (via %s)", bot_who, via);
+  usnprintf(bot_who, sizeof(bot_who), "%s", hub_who(state, 'b', f[0]));
+  usnprintf(via, sizeof(via), "%s", hub_who_client(state, peer));
+  usnprintf(who, sizeof(who), "%s (via %s)", bot_who, via);
   report_apply(state, peer->fd, false, f[0], who, f[1], f[2], f[3], f[4]);
 }
 
@@ -326,7 +327,7 @@ static void learn_from_link(hub_state_t *state, const hub_client_t *client, cons
   time_t nts;
   net_get(state, s.net_id, &n, &nts);
   if (n.name[0]) return;
-  snprintf(n.name, sizeof(n.name), "%s", net);
+  usnprintf(n.name, sizeof(n.name), "%s", net);
   n.deleted = false;
   if (hub_pool_net_put(state, &n))
     hub_log_info("[POOL] Network %s learned as %s (from %s on %s)\n", n.net_id, net,
@@ -359,10 +360,10 @@ bool hub_pool_irc_link(hub_state_t *state, hub_client_t *client, const char *pay
   const char *why = nf == 5 && hub_pool_link_why_ok(f[4]) ? f[4] : "";
   bool changed = strcmp(client->bot_irc_entry, ent) != 0 || strcmp(client->bot_irc_link, f[2]) != 0 ||
                  strcmp(client->bot_irc_network, net) != 0 || strcmp(client->bot_irc_why, why) != 0;
-  snprintf(client->bot_irc_why, sizeof(client->bot_irc_why), "%s", why);
-  snprintf(client->bot_irc_entry, sizeof(client->bot_irc_entry), "%s", ent);
-  snprintf(client->bot_irc_link, sizeof(client->bot_irc_link), "%s", f[2]);
-  snprintf(client->bot_irc_network, sizeof(client->bot_irc_network), "%s", net);
+  usnprintf(client->bot_irc_why, sizeof(client->bot_irc_why), "%s", why);
+  usnprintf(client->bot_irc_entry, sizeof(client->bot_irc_entry), "%s", ent);
+  usnprintf(client->bot_irc_link, sizeof(client->bot_irc_link), "%s", f[2]);
+  usnprintf(client->bot_irc_network, sizeof(client->bot_irc_network), "%s", net);
   if (changed && ent[0] && net[0] && strcmp(f[2], "up") == 0) learn_from_link(state, client, ent, net);
   return changed;
 }
@@ -378,7 +379,7 @@ bool hub_pool_irc_src(hub_state_t *state, hub_client_t *client, const char *payl
     return false;
   }
   if (strcmp(client->bot_irc_src, src) == 0) return false;
-  snprintf(client->bot_irc_src, sizeof(client->bot_irc_src), "%s", src);
+  usnprintf(client->bot_irc_src, sizeof(client->bot_irc_src), "%s", src);
   return true;
 }
 
@@ -439,7 +440,7 @@ bool hub_bot_chan_state(hub_state_t *state, hub_client_t *client, const char *pa
   if (client->type != CLIENT_BOT || !client->authenticated || !hub_chan_state_ok(payload))
     return false;
   if (strcmp(client->bot_chan_state, payload) == 0) return false;
-  snprintf(client->bot_chan_state, sizeof(client->bot_chan_state), "%s", payload);
+  usnprintf(client->bot_chan_state, sizeof(client->bot_chan_state), "%s", payload);
   return true;
 }
 
@@ -460,17 +461,17 @@ static void view_add(view_bot_t *v, int *n, int cap, const char *bot, const char
   for (int i = 0; i < *n; i++)
     if (strcmp(v[i].bot, bot) == 0) {
       if (at < v[i].at) return;
-      snprintf(v[i].entry, sizeof(v[i].entry), "%s", entry);
-      snprintf(v[i].server, sizeof(v[i].server), "%s", server);
+      usnprintf(v[i].entry, sizeof(v[i].entry), "%s", entry);
+      usnprintf(v[i].server, sizeof(v[i].server), "%s", server);
       v[i].up = up;
       v[i].at = at;
       return;
     }
   if (*n >= cap) return;
   view_bot_t *b = &v[(*n)++];
-  snprintf(b->bot, sizeof(b->bot), "%s", bot);
-  snprintf(b->entry, sizeof(b->entry), "%s", entry);
-  snprintf(b->server, sizeof(b->server), "%s", server);
+  usnprintf(b->bot, sizeof(b->bot), "%s", bot);
+  usnprintf(b->entry, sizeof(b->entry), "%s", entry);
+  usnprintf(b->server, sizeof(b->server), "%s", server);
   b->up = up;
   b->at = at;
 }
@@ -502,7 +503,7 @@ static int view_build(hub_state_t *state, char *out, size_t cap) {
     int k = 0;
     while (k < ns && strcasecmp(srv[k], v[i].server) != 0) k++;
     if (k == ns) {
-      snprintf(srv[ns], sizeof(srv[ns]), "%s", v[i].server);
+      usnprintf(srv[ns], sizeof(srv[ns]), "%s", v[i].server);
       srv_up[ns++] = 0;
     }
     srv_up[k]++;
@@ -526,7 +527,7 @@ static int view_build(hub_state_t *state, char *out, size_t cap) {
     }
     for (int k = 0; k < ns; k++)
       if (mark[k]) up += srv_up[k];
-    int w = snprintf(out + off, cap - off, "E|%s|%d|%d\n", s.uuid, up, conn);
+    int w = usnprintf(out + off, cap - off, "E|%s|%d|%d\n", s.uuid, up, conn);
     if (w < 0 || (size_t)w >= cap - off) return -1;
     off += (size_t)w;
   }
@@ -548,7 +549,7 @@ static int view_build(hub_state_t *state, char *out, size_t cap) {
  *         counting each sibling's seat and its first (a connected bot does
  *         not move, and goes back to its first when it reconnects).  A bot
  *         with no server under it is unplaced: an empty order, it stays off
- *         IRC (a 2.5.4 bot, which cannot take one, gets its rank order).
+ *         IRC.
  *         max (soft, per server): a full server is no bot's first while
  *         another has room; past every max the overflow goes where it is
  *         least over for its weight.
@@ -596,10 +597,11 @@ typedef struct {
 
 typedef struct {
   char uuid[64];
-  char line[POOL_R_LINE_MAX];     /* to a 2.5.5 bot: the servers it may dial
-                                     now (n = 0: unplaced, or every server of
+  char line[POOL_R_LINE_MAX];     /* to the bot: the servers it may dial now
+                                     (n = 0: unplaced, or every server of
                                      its order full of its host for now)   */
-  char legacy[POOL_R_LINE_MAX];   /* to a 2.5.4 bot: never empty           */
+  char whole[POOL_R_LINE_MAX];    /* the whole order (its rank order when
+                                     unplaced): slot, server order <bot>   */
   bool first;                     /* placed: first_uuid is its first       */
   char first_uuid[POOL_UUID_LEN + 1];
 } ord_out_t;
@@ -625,8 +627,8 @@ static uint64_t fnv64(uint64_t h, const char *s) {
  * same input the bot's own hrw() used for its view-less order. */
 static uint64_t ord_hash(const char *bot, const char *srv, int k) {
   char in[160];
-  int n = k ? snprintf(in, sizeof(in), "%s|%s#%d", bot, srv, k)
-            : snprintf(in, sizeof(in), "%s|%s", bot, srv);
+  int n = k ? usnprintf(in, sizeof(in), "%s|%s#%d", bot, srv, k)
+            : usnprintf(in, sizeof(in), "%s|%s", bot, srv);
   unsigned char h[EVP_MAX_MD_SIZE];
   unsigned int hl = 0;
   if (n < 0 || (size_t)n >= sizeof(in) || !EVP_Digest(in, (size_t)n, h, &hl, EVP_sha256(), NULL) ||
@@ -645,10 +647,10 @@ static void ord_addr_key(const char *ip, char *out, size_t cap) {
   struct in_addr a4;
   if (!ip || !ip[0]) return;
   if (inet_pton(AF_INET, ip, &a4) == 1) {
-    snprintf(out, cap, "%s", ip);
+    usnprintf(out, cap, "%s", ip);
   } else if (inet_pton(AF_INET6, ip, &a6) == 1) {
     const unsigned char *b = a6.s6_addr;
-    snprintf(out, cap, "%x:%x:%x:%x::/64", (unsigned)(b[0] << 8 | b[1]),
+    usnprintf(out, cap, "%x:%x:%x:%x::/64", (unsigned)(b[0] << 8 | b[1]),
              (unsigned)(b[2] << 8 | b[3]), (unsigned)(b[4] << 8 | b[5]),
              (unsigned)(b[6] << 8 | b[7]));
   }
@@ -686,7 +688,7 @@ static void ord_origin(const char *mask, char *out, size_t cap) {
   struct in6_addr a6;
   if (strchr(at + 1, ':') && inet_pton(AF_INET6, at + 1, &a6) == 1) {
     const unsigned char *b = a6.s6_addr;
-    snprintf(out, cap, "%x:%x:%x:%x::/64", (unsigned)(b[0] << 8 | b[1]),
+    usnprintf(out, cap, "%x:%x:%x:%x::/64", (unsigned)(b[0] << 8 | b[1]),
              (unsigned)(b[2] << 8 | b[3]), (unsigned)(b[4] << 8 | b[5]),
              (unsigned)(b[6] << 8 | b[7]));
     return;
@@ -767,7 +769,7 @@ static int ord_inputs(const hub_state_t *state, ord_srv_t *srv, int *nsrv, ord_b
     const bot_config_t *b = &state->bots[i];
     if (!b->is_active || strlen(b->uuid) != POOL_UUID_LEN) continue;
     memset(&bots[nb], 0, sizeof(bots[nb]));
-    snprintf(bots[nb].uuid, sizeof(bots[nb].uuid), "%s", b->uuid);
+    usnprintf(bots[nb].uuid, sizeof(bots[nb].uuid), "%s", b->uuid);
     for (int j = 0; j < b->entry_count; j++)
       if (strcmp(b->entries[j].key, "h") == 0)
         ord_origin(b->entries[j].value, bots[nb].origin, sizeof(bots[nb].origin));
@@ -789,14 +791,14 @@ static int ord_inputs(const hub_state_t *state, ord_srv_t *srv, int *nsrv, ord_b
   *mph = ord_mph(state, *need, mph_set);
   uint64_t h = 14695981039346656037ULL;
   char num[48];
-  snprintf(num, sizeof(num), "g%d|m%d\n", *gap, *mph);
+  usnprintf(num, sizeof(num), "g%d|m%d\n", *gap, *mph);
   h = fnv64(h, num);
   for (int i = 0; i < ns; i++) {
-    snprintf(num, sizeof(num), "|%d|%d\n", srv[i].weight, srv[i].max);
+    usnprintf(num, sizeof(num), "|%d|%d\n", srv[i].weight, srv[i].max);
     h = fnv64(fnv64(h, srv[i].uuid), num);
   }
   for (int i = 0; i < nb; i++) {
-    snprintf(num, sizeof(num), "|%d\n", bots[i].seat);
+    usnprintf(num, sizeof(num), "|%d\n", bots[i].seat);
     h = fnv64(fnv64(fnv64(fnv64(fnv64(fnv64(h, bots[i].uuid), "|"), bots[i].origin), "|"),
                       bots[i].src), num);
   }
@@ -994,7 +996,7 @@ static void ord_caps(const ord_srv_t *srv, int ns, const ord_bot_t *bots, int nb
     const char *label = bots[b].origin[0] ? bots[b].origin : bots[b].src;
     if ((cnt > ns || unpl) && c.nhosts < MPH_HOSTS_MAX && label[0]) {
       hub_pool_cap_host_t *h = &c.hosts[c.nhosts++];
-      snprintf(h->origin, sizeof(h->origin), "%s", label);
+      usnprintf(h->origin, sizeof(h->origin), "%s", label);
       h->bots = cnt;
       h->unplaced = unpl;
     } else if (unpl && !label[0]) {
@@ -1012,7 +1014,7 @@ static void ord_caps(const ord_srv_t *srv, int ns, const ord_bot_t *bots, int nb
     size_t o = 0;
     for (int i = 0; i < c.nhosts && o + 1 < sizeof(hl); i++) {
       if (!c.hosts[i].unplaced) continue;
-      int w = snprintf(hl + o, sizeof(hl) - o, "%s%s (%d)", o ? ", " : "", c.hosts[i].origin,
+      int w = usnprintf(hl + o, sizeof(hl) - o, "%s%s (%d)", o ? ", " : "", c.hosts[i].origin,
                        c.hosts[i].unplaced);
       if (w < 0 || (size_t)w >= sizeof(hl) - o) break;
       o += (size_t)w;
@@ -1078,19 +1080,18 @@ static bool ord_refresh(hub_state_t *state, time_t now) {
           slot += same && x < b;
         }
       memcpy(next[nn].uuid, bots[b].uuid, sizeof(next[nn].uuid)); /* both [64] */
-      /* the order as sent to a 2.5.5 bot: the servers it may dial now */
+      /* the order as sent to the bot: the servers it may dial now */
       unsigned char dial[MAX_POOL_SERVERS];
       int ndial = 0;
       for (int p = 0; p < bots[b].n; p++)
         if (ord_seat_ok(bots, nb, b, bots[b].pos[p], mph)) dial[ndial++] = bots[b].pos[p];
       if (!ord_line(srv, dial, ndial, slot, slots, gap, next[nn].line, sizeof(next[nn].line)))
         continue;
-      /* a 2.5.4 bot dials what its order leaves out anyway and cannot take an
-       * empty one: the whole order, its rank order when unplaced */
-      if (!(bots[b].n ? ord_line(srv, bots[b].pos, bots[b].n, slot, slots, gap, next[nn].legacy,
-                                 sizeof(next[nn].legacy))
-                      : ord_line(srv, bots[b].rk, ns, 0, 1, gap, next[nn].legacy,
-                                 sizeof(next[nn].legacy))))
+      /* the whole order, its rank order when unplaced */
+      if (!(bots[b].n ? ord_line(srv, bots[b].pos, bots[b].n, slot, slots, gap, next[nn].whole,
+                                 sizeof(next[nn].whole))
+                      : ord_line(srv, bots[b].rk, ns, 0, 1, gap, next[nn].whole,
+                                 sizeof(next[nn].whole))))
         continue;
       next[nn].first = bots[b].first >= 0;
       if (bots[b].first >= 0)
@@ -1107,7 +1108,7 @@ static bool ord_refresh(hub_state_t *state, time_t now) {
   for (int i = 0; i < nn && !changed; i++)
     changed = strcmp(next[i].uuid, g_orders[i].uuid) != 0 ||
               strcmp(next[i].line, g_orders[i].line) != 0 ||
-              strcmp(next[i].legacy, g_orders[i].legacy) != 0;
+              strcmp(next[i].whole, g_orders[i].whole) != 0;
   if (changed) {
     memcpy(g_orders, next, sizeof(next[0]) * (size_t)nn);
     g_order_count = nn;
@@ -1131,9 +1132,9 @@ bool hub_pool_order_first(const char *bot_uuid, char *first, size_t cap, int *sl
   for (int i = 0; i < g_order_count; i++) {
     if (strcmp(g_orders[i].uuid, bot_uuid) != 0) continue;
     static pool_order_t o;
-    if (!pool_order_parse(g_orders[i].legacy, &o)) return false;
+    if (!pool_order_parse(g_orders[i].whole, &o)) return false;
     /* "" = unplaced */
-    snprintf(first, cap, "%s", g_orders[i].first ? g_orders[i].first_uuid : "");
+    usnprintf(first, cap, "%s", g_orders[i].first ? g_orders[i].first_uuid : "");
     if (slot) *slot = o.slot;
     if (slots) *slots = o.slots;
     return true;
@@ -1141,8 +1142,8 @@ bool hub_pool_order_first(const char *bot_uuid, char *first, size_t cap, int *sl
   return false;
 }
 
-/* A bot's whole order as computed (the 2.5.4 form: its rank order when
- * unplaced) and, per entry, whether the order a 2.5.5 bot is sent now keeps
+/* A bot's whole order as computed (its rank order when unplaced) and, per
+ * entry, whether the order the bot is sent now keeps
  * it (left out = its host at maxperhost there).  For `server order <bot>`:
  * nothing beyond what every hub already holds.  False when it has none. */
 bool hub_pool_order_list(const char *bot_uuid, char (*ids)[POOL_UUID_LEN + 1], bool *sent,
@@ -1151,7 +1152,7 @@ bool hub_pool_order_list(const char *bot_uuid, char (*ids)[POOL_UUID_LEN + 1], b
   for (int i = 0; i < g_order_count; i++) {
     if (strcmp(g_orders[i].uuid, bot_uuid) != 0) continue;
     static pool_order_t whole, line;
-    if (!pool_order_parse(g_orders[i].legacy, &whole) || !pool_order_parse(g_orders[i].line, &line))
+    if (!pool_order_parse(g_orders[i].whole, &whole) || !pool_order_parse(g_orders[i].line, &line))
       return false;
     for (int k = 0; k < whole.n && *n < max; k++) {
       memcpy(ids[*n], whole.ids[k], sizeof(ids[0]));
@@ -1200,7 +1201,7 @@ const char *hub_pool_bot_link(const hub_state_t *state, const char *bot_uuid, ch
   for (int i = 0; i < state->client_count; i++) {
     const hub_client_t *c = state->clients[i];
     if (c->type == CLIENT_BOT && c->authenticated && !c->retiring && strcmp(c->id, bot_uuid) == 0) {
-      snprintf(entry, cap, "%s", c->bot_irc_entry);
+      usnprintf(entry, cap, "%s", c->bot_irc_entry);
       return c->bot_irc_link;
     }
   }
@@ -1210,7 +1211,7 @@ const char *hub_pool_bot_link(const hub_state_t *state, const char *bot_uuid, ch
     const bot_roster_t *r = &state->roster[i];
     if (strcmp(r->bot_uuid, bot_uuid) != 0 || r->reported_at < at) continue;
     at = r->reported_at;
-    snprintf(entry, cap, "%s", r->irc_entry);
+    usnprintf(entry, cap, "%s", r->irc_entry);
     word = r->irc_link;
   }
   return word;
@@ -1256,10 +1257,10 @@ int hub_pool_order_bots(char (*uuids)[64], int max) {
   return n;
 }
 
-const char *hub_pool_order_line(const hub_state_t *state, const char *bot_uuid, bool capped) {
+const char *hub_pool_order_line(const hub_state_t *state, const char *bot_uuid) {
   (void)state;
   for (int i = 0; i < g_order_count; i++)
-    if (strcmp(g_orders[i].uuid, bot_uuid) == 0) return capped ? g_orders[i].line : g_orders[i].legacy;
+    if (strcmp(g_orders[i].uuid, bot_uuid) == 0) return g_orders[i].line;
   return NULL;
 }
 
@@ -1284,7 +1285,7 @@ void hub_pool_link_counts(const hub_state_t *state, int *up, int *on_pool) {
   for (int i = 0; i < state->client_count; i++) {
     const hub_client_t *c = state->clients[i];
     if (c->type != CLIENT_BOT || !c->authenticated || c->retiring) continue;
-    if (ns < (int)(sizeof(seen) / sizeof(seen[0]))) snprintf(seen[ns++], sizeof(seen[0]), "%s", c->id);
+    if (ns < (int)(sizeof(seen) / sizeof(seen[0]))) usnprintf(seen[ns++], sizeof(seen[0]), "%s", c->id);
     if (strcmp(c->bot_irc_link, "up") != 0) continue;
     (*up)++;
     *on_pool += c->bot_irc_entry[0] != '\0';
@@ -1294,7 +1295,7 @@ void hub_pool_link_counts(const hub_state_t *state, int *up, int *on_pool) {
     bool dup = false;
     for (int k = 0; k < ns && !dup; k++) dup = strcmp(seen[k], r->bot_uuid) == 0;
     if (dup) continue;
-    if (ns < (int)(sizeof(seen) / sizeof(seen[0]))) snprintf(seen[ns++], sizeof(seen[0]), "%s", r->bot_uuid);
+    if (ns < (int)(sizeof(seen) / sizeof(seen[0]))) usnprintf(seen[ns++], sizeof(seen[0]), "%s", r->bot_uuid);
     if (strcmp(r->irc_link, "up") != 0) continue;
     (*up)++;
     *on_pool += r->irc_entry[0] != '\0';
@@ -1309,7 +1310,7 @@ int hub_pool_idle_bots(const hub_state_t *state) {
   for (int i = 0; i < state->client_count; i++) {
     const hub_client_t *c = state->clients[i];
     if (c->type != CLIENT_BOT || !c->authenticated || c->retiring) continue;
-    if (ns < (int)(sizeof(seen) / sizeof(seen[0]))) snprintf(seen[ns++], sizeof(seen[0]), "%s", c->id);
+    if (ns < (int)(sizeof(seen) / sizeof(seen[0]))) usnprintf(seen[ns++], sizeof(seen[0]), "%s", c->id);
     n += strcmp(c->bot_irc_link, "idle") == 0;
   }
   for (int i = 0; i < state->roster_count; i++) {
@@ -1317,7 +1318,7 @@ int hub_pool_idle_bots(const hub_state_t *state) {
     bool dup = false;
     for (int k = 0; k < ns && !dup; k++) dup = strcmp(seen[k], r->bot_uuid) == 0;
     if (dup) continue;
-    if (ns < (int)(sizeof(seen) / sizeof(seen[0]))) snprintf(seen[ns++], sizeof(seen[0]), "%s", r->bot_uuid);
+    if (ns < (int)(sizeof(seen) / sizeof(seen[0]))) usnprintf(seen[ns++], sizeof(seen[0]), "%s", r->bot_uuid);
     n += strcmp(r->irc_link, "idle") == 0;
   }
   return n;

@@ -7,6 +7,7 @@
  * that keeps text from bots, peers and logs from reaching the terminal as
  * escape sequences.  No libssh, no hub_state_t. */
 #include "hub_console_fmt.h"
+#include "utf8_cut.h"
 #include "hub_addr.h"
 #include "field_codec.h"
 #include <ctype.h>
@@ -37,7 +38,7 @@ static void cbuf_addf(cbuf_t *b, const char *fmt, ...) {
   char tmp[512];
   va_list ap;
   va_start(ap, fmt);
-  int n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
+  int n = vusnprintf(tmp, sizeof(tmp), fmt, ap);
   va_end(ap);
   if (n > 0) cbuf_add(b, tmp, (size_t)n < sizeof(tmp) ? (size_t)n : sizeof(tmp) - 1);
 }
@@ -121,42 +122,6 @@ size_t console_sanitize(const char *in, size_t n, char *out, size_t cap) {
   }
   out[o] = '\0';
   return o;
-}
-
-/* Where a cut of s[0..len) must end so no UTF-8 character is split: len,
- * or the start of a trailing lead byte whose sequence runs past len.  The
- * Rust UI's utf8_cut is the same walk, so both hubs cut identically. */
-static size_t utf8_cut(const char *s, size_t len) {
-  const unsigned char *p = (const unsigned char *)s;
-  if (len == 0) return 0;
-  size_t i = len - 1;
-  int back = 0;
-  while (i > 0 && back < 3 && (p[i] & 0xC0) == 0x80) {
-    i--;
-    back++;
-  }
-  size_t need = p[i] >= 0xF0 && p[i] <= 0xF7 ? 4 : p[i] >= 0xE0 && p[i] < 0xF0 ? 3
-              : p[i] >= 0xC0 && p[i] < 0xE0 ? 2 : 1;
-  return i + need > len ? i : len;
-}
-
-/* snprintf for display text: a truncated result never ends in half a
- * character.  Returns what vsnprintf returns. */
-static int usnprintf(char *buf, size_t cap, const char *fmt, ...)
-    __attribute__((format(printf, 3, 4)));
-static int usnprintf(char *buf, size_t cap, const char *fmt, ...) {
-  va_list ap;
-  va_start(ap, fmt);
-  int r = vsnprintf(buf, cap, fmt, ap);
-  va_end(ap);
-  if (cap > 0 && r >= 0 && (size_t)r >= cap) buf[utf8_cut(buf, cap - 1)] = '\0';
-  return r;
-}
-
-/* %.*s length for "at most max bytes of s" without splitting a character. */
-static int uprec(const char *s, size_t max) {
-  size_t n = strnlen(s, max);
-  return (int)(n == max && s[n] ? utf8_cut(s, n) : n);
 }
 
 /* Terminal cells a code point takes: 0 for combining marks, 2 for the wide
@@ -765,8 +730,8 @@ static void flag_cmds(char f, char *out, size_t cap) {
     bool hit = !strcmp(fl, "a/o") ? f == 'a' || f == 'o' : fl[0] == f && !fl[1];
     if (!hit || o + 1 >= cap) continue;
     bool same = prev && !strcmp(prev, CMD_FLAGS[i].cmd);
-    int w = same ? snprintf(out + o, cap - o, ", %s", CMD_FLAGS[i].sub)
-                 : snprintf(out + o, cap - o, "%s%s %s", o ? " · " : "", CMD_FLAGS[i].cmd,
+    int w = same ? usnprintf(out + o, cap - o, ", %s", CMD_FLAGS[i].sub)
+                 : usnprintf(out + o, cap - o, "%s%s %s", o ? " · " : "", CMD_FLAGS[i].cmd,
                             CMD_FLAGS[i].sub);
     if (w > 0) o += (size_t)w < cap - o ? (size_t)w : cap - o - 1;
     prev = CMD_FLAGS[i].cmd;
@@ -1373,7 +1338,7 @@ static const char *tset_str(topic_set_t *s, const char *fmt, ...) {
   char *r = s->pool + s->used;
   va_list ap;
   va_start(ap, fmt);
-  int w = vsnprintf(r, room, fmt, ap);
+  int w = vusnprintf(r, room, fmt, ap);
   va_end(ap);
   if (w < 0) {
     r[0] = '\0';
@@ -1527,7 +1492,7 @@ static void audit(console_ui_t *ui, int level, const char *fmt, ...) {
   if (ui->audit_n >= MAX_AUDIT) return;
   va_list ap;
   va_start(ap, fmt);
-  vsnprintf(ui->audit_msg[ui->audit_n], sizeof(ui->audit_msg[0]), fmt, ap);
+  vusnprintf(ui->audit_msg[ui->audit_n], sizeof(ui->audit_msg[0]), fmt, ap);
   va_end(ap);
   ui->audit_lvl[ui->audit_n++] = level;
 }
@@ -1992,8 +1957,8 @@ static void parse_status(console_ui_t *ui, const char *data) {
     *eq = '\0';
     const char *v = eq + 1;
     if (!strcmp(f, "name")) console_sanitize(v, strlen(v), st.name, sizeof(st.name));
-    else if (!strcmp(f, "hubs")) sscanf(v, "%d/%d", &st.hubs_up, &st.hubs_total);
-    else if (!strcmp(f, "bots")) sscanf(v, "%d/%d", &st.bots_on, &st.bots_total);
+    else if (!strcmp(f, "hubs")) usscanf(v, "%d/%d", &st.hubs_up, &st.hubs_total);
+    else if (!strcmp(f, "bots")) usscanf(v, "%d/%d", &st.bots_on, &st.bots_total);
     else if (!strcmp(f, "upg")) console_sanitize(v, strlen(v), st.upg, sizeof(st.upg));
     else if (!strcmp(f, "frozen")) st.frozen = atoi(v) != 0;
     else if (!strcmp(f, "rollup")) st.rollup = atoi(v) != 0;
@@ -2035,7 +2000,7 @@ static bool request_run(console_ui_t *ui, const char *id) {
   memset(r, 0, sizeof(*r));
   r->kind = RQ_VIEW_RUN;
   char payload[96];
-  int n = snprintf(payload, sizeof(payload), "history|%s", id);
+  int n = usnprintf(payload, sizeof(payload), "history|%s", id);
   core_frame(ui, CMD_ADMIN_UPGRADE_STATUS, payload, (size_t)n);
   return true;
 }
@@ -2116,13 +2081,13 @@ typedef struct {
 static void sbl_name(sb_line_t *l, const char *name, int idx) {
   size_t o = strlen(l->s);
   if (idx < EVENT_NAMES_MAX)
-    snprintf(l->s + o, sizeof(l->s) - o, "%s%.40s", idx ? ", " : "", name);
+    usnprintf(l->s + o, sizeof(l->s) - o, "%s%.*s", idx ? ", " : "", uprec(name, 40), name);
 }
 
 /* " +N more" after the names when there were more than EVENT_NAMES_MAX. */
 static void sbl_more(sb_line_t *l, int n) {
   size_t o = strlen(l->s);
-  if (n > EVENT_NAMES_MAX) snprintf(l->s + o, sizeof(l->s) - o, " +%d more", n - EVENT_NAMES_MAX);
+  if (n > EVENT_NAMES_MAX) usnprintf(l->s + o, sizeof(l->s) - o, " +%d more", n - EVENT_NAMES_MAX);
 }
 
 /* What changed between two trees, as a line each (D14). */
@@ -3265,7 +3230,7 @@ static bool build_payload(console_ui_t *ui, const cmd_def_t *c, const words_t *w
       const char *word = a[i];
       if (!force && !strchr(a[i], '=') && i + 1 < na && pool_set_key(a[i], is_add) &&
           !strchr(a[i + 1], '=')) {
-        snprintf(joined, sizeof(joined), "%s=%s", a[i], a[i + 1]);
+        usnprintf(joined, sizeof(joined), "%s=%s", a[i], a[i + 1]);
         word = joined;
         i++;
       }
@@ -3758,8 +3723,8 @@ static void pre_reply(console_ui_t *ui, const pending_rq_t *rq, const char *text
     show_reply(ui, text, len, rq->words, FMT_MODE_NORMAL, false);
     const char *nm = rvs(t, "name") ? rv(t, "name") : rvs(t, "ip") ? rv(t, "ip") : pc->arg;
     char id[96];
-    if (rvs(t, "uuid")) usnprintf(id, sizeof(id), "%.8s", rv(t, "uuid"));
-    else hub_hostport_format(id, sizeof(id), rv(t, "ip"), rvi(t, "port", 0));
+    if (rvs(t, "uuid")) usnprintf(id, sizeof(id), "%.*s", uprec(rv(t, "uuid"), 8), rv(t, "uuid"));
+    else console_hostport(id, sizeof(id), rv(t, "ip"), rvi(t, "port", 0));
     /* a name was typed: the request names the hub by the uuid it resolved to */
     if (rvs(t, "uuid") && strlen(rv(t, "uuid")) < sizeof(ui->confirm_payload)) {
       ui->confirm_len = strlen(rv(t, "uuid"));
@@ -3963,16 +3928,16 @@ static void pre_reply(console_ui_t *ui, const pending_rq_t *rq, const char *text
     }
     char l1[200];
     if (rvs(r, "id"))
-      usnprintf(l1, sizeof(l1), "This hub leaves network %.8s (%s) for %.8s.", rv(r, "id"),
-                rv(r, "state") ? rv(r, "state") : "?", pc->arg);
+      usnprintf(l1, sizeof(l1), "This hub leaves network %.*s (%s) for %.*s.", uprec(rv(r, "id"), 8), rv(r, "id"),
+                rv(r, "state") ? rv(r, "state") : "?", uprec(pc->arg, 8), pc->arg);
     else
-      usnprintf(l1, sizeof(l1), "This hub joins network %.8s.", pc->arg);
+      usnprintf(l1, sizeof(l1), "This hub joins network %.*s.", uprec(pc->arg, 8), pc->arg);
     const char *lines[3] = {
         l1,
         "Its admins, opers, channels, servers and settings are dropped now; that network's arrive on the first link.",
         "This console stops working: log in again with an admin key of that network once it has linked."};
     warn_lines(ui, lines, 3);
-    usnprintf(q, sizeof(q), "Join network %.8s through %s? (y/N)", pc->arg,
+    usnprintf(q, sizeof(q), "Join network %.*s through %s? (y/N)", uprec(pc->arg, 8), pc->arg,
               pc->extra[0][0] ? pc->extra[0] : "that hub");
     break;
   }
@@ -5120,6 +5085,14 @@ static void copy_field(char *dst, size_t cap, const char *src) {
   dst[o] = '\0';
 }
 
+/* A row's depth comes off the wire: keep it in 0..TREE_DEPTH_MAX so the
+ * indent sums (depth * 2) cannot overflow. */
+#define TREE_DEPTH_MAX 99
+static int tree_depth(const char *s) {
+  int d = atoi(s);
+  return d < 0 ? 0 : d > TREE_DEPTH_MAX ? TREE_DEPTH_MAX : d;
+}
+
 static int parse_tree(const char *tree, trow_t *out, int max) {
   int n = 0;
   for (const char *p = tree; p && *p && n < max;) {
@@ -5144,7 +5117,7 @@ static int parse_tree(const char *tree, trow_t *out, int max) {
       memset(&t, 0, sizeof(t));
       t.type = f[0][0];
       if (t.type == 'H' && nf >= 9) {
-        t.depth = atoi(f[1]);
+        t.depth = tree_depth(f[1]);
         copy_field(t.name, sizeof(t.name), f[2]);
         copy_field(t.uuid, sizeof(t.uuid), f[3]);
         t.online = atoi(f[4]) != 0;
@@ -5154,7 +5127,7 @@ static int parse_tree(const char *tree, trow_t *out, int max) {
         if (nf >= 10) copy_field(t.cron, sizeof(t.cron), f[9]);
         out[n++] = t;
       } else if (t.type == 'B' && nf >= 9) {
-        t.depth = atoi(f[1]);
+        t.depth = tree_depth(f[1]);
         copy_field(t.name, sizeof(t.name), f[2]);
         copy_field(t.uuid, sizeof(t.uuid), f[3]);
         copy_field(t.ver, sizeof(t.ver), f[4]);

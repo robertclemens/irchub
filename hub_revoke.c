@@ -13,6 +13,7 @@
  *   a tie the greater value. */
 
 #include "hub_uhist.h"
+#include "utf8_cut.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -113,7 +114,7 @@ static bool cron_rec_put(hub_state_t *state, char kind, const char *uuid, int on
     if (state->cron_rec_count >= MAX_CRON_RECS) return false;
     i = state->cron_rec_count++;
     memset(&state->cron_recs[i], 0, sizeof(state->cron_recs[i]));
-    snprintf(state->cron_recs[i].uuid, sizeof(state->cron_recs[i].uuid), "%s", uuid);
+    usnprintf(state->cron_recs[i].uuid, sizeof(state->cron_recs[i].uuid), "%s", uuid);
     state->cron_recs[i].kind = kind;
   } else if (ts < state->cron_recs[i].ts ||
              (ts == state->cron_recs[i].ts && on <= state->cron_recs[i].on)) {
@@ -135,14 +136,14 @@ bool hub_cron_set_one(hub_state_t *state, char kind, const char *uuid, bool on, 
   time_t ts = hub_lww_next_ts(last);
   bool changed;
   if (!cron_rec_put(state, kind, uuid, on ? 1 : 0, ts, &changed)) return false;
-  snprintf(line, cap, "hs|cr.%c.%s|%d|%lld\n", kind, uuid, on ? 1 : 0, (long long)ts);
+  usnprintf(line, cap, "hs|cr.%c.%s|%d|%lld\n", kind, uuid, on ? 1 : 0, (long long)ts);
   return true;
 }
 
 int hub_gsetting_format(hub_state_t *state, const char *name, char *buf, size_t cap) {
   const gsetting_t *g = gs_find(name, strlen(name));
   if (!g || cap == 0) return -1;
-  return snprintf(buf, cap, "hs|%s|%d|%lld\n", g->name, *gs_val(state, g),
+  return usnprintf(buf, cap, "hs|%s|%d|%lld\n", g->name, *gs_val(state, g),
                   (long long)*gs_ts(state, g));
 }
 
@@ -170,7 +171,7 @@ bool hub_gsetting_ingest(hub_state_t *state, const char *rest, bool *changed) {
         !cron_uuid_ok(uuid, (size_t)(p1 - uuid)))
       return false;
     char u[64], *e;
-    snprintf(u, sizeof(u), "%.*s", (int)(p1 - uuid), uuid);
+    usnprintf(u, sizeof(u), "%.*s", (int)(p1 - uuid), uuid);
     errno = 0;
     long on = strtol(p1 + 1, &e, 10);
     if (e == p1 + 1 || *e != '|' || errno || on < 0 || on > 1) return false;
@@ -214,7 +215,7 @@ bool hub_gsetting_append(hub_state_t *state, char *buf, int max_len, int *off) {
     *off += w;
   }
   for (int i = 0; i < state->cron_rec_count; i++) {
-    int w = snprintf(buf + *off, (size_t)(max_len - *off), "hs|cr.%c.%s|%d|%lld\n",
+    int w = usnprintf(buf + *off, (size_t)(max_len - *off), "hs|cr.%c.%s|%d|%lld\n",
                      state->cron_recs[i].kind, state->cron_recs[i].uuid, state->cron_recs[i].on,
                      (long long)state->cron_recs[i].ts);
     if (w < 0 || w >= max_len - *off) return false;
@@ -357,7 +358,7 @@ bool hub_revoke_parse(const char *rest, hub_revoked_t *out) {
 }
 
 int hub_revoke_format(const hub_revoked_t *r, char *buf, size_t cap) {
-  return snprintf(buf, cap, "rv|%s|%s|%lld|%s|%lld|%lld\n", r->uuid, r->pub,
+  return usnprintf(buf, cap, "rv|%s|%s|%lld|%s|%lld|%lld\n", r->uuid, r->pub,
                   (long long)r->pub_ts, r->nick, (long long)r->wiped_ts,
                   (long long)r->del_ts);
 }

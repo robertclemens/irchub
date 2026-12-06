@@ -1,4 +1,5 @@
 #include "hub_uhist.h"
+#include "utf8_cut.h"
 #include <fcntl.h>
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
@@ -37,15 +38,6 @@ static void cfg_key_keep(hub_state_t *s, const unsigned char *salt, const unsign
   s->cfg_key_set = true;
 }
 
-void hub_get_config_pass(const hub_state_t *s, char *out, size_t len) {
-  if (len == 0) return;
-  size_t sz = sizeof(s->config_pass);
-  if (len < sz) sz = len;
-  memcpy(out, s->config_pass, sz);
-  if (sz < len) out[sz] = '\0';
-  else          out[len - 1] = '\0';
-}
-
 /* ---- a|/o| user record codec (docs/passwordless.md §3.1) ----
  *   uuid|name|pubkey|add/del|last_seen|ts|<reserved, empty>
  * pubkey may be empty (a user not given a key yet). */
@@ -68,7 +60,7 @@ static void plan_path_join(const char *path, int n, char *out, size_t cap) {
   size_t o = 0;
   out[0] = '\0';
   for (int i = 0; i < n; i++) {
-    int w = snprintf(out + o, cap - o, "%s%s", i ? "," : "", path + (size_t)i * 64);
+    int w = usnprintf(out + o, cap - o, "%s%s", i ? "," : "", path + (size_t)i * 64);
     if (w < 0 || (size_t)w >= cap - o) break;
     o += (size_t)w;
   }
@@ -160,7 +152,7 @@ bool hub_parse_user_record(const char *data, char type, hub_user_record_t *out) 
 
 int hub_format_user_record(const hub_user_record_t *u, char *buf, size_t len) {
   const char *pk = u->has_pubkey ? u->pubkey_b64 : "";
-  return snprintf(buf, len, "%c|%s|%s|%s|%s|%ld|%ld|\n", u->type, u->uuid,
+  return usnprintf(buf, len, "%c|%s|%s|%s|%s|%ld|%ld|\n", u->type, u->uuid,
                   u->name, pk, u->is_active ? "add" : "del",
                   (long)u->last_seen, (long)u->timestamp);
 }
@@ -192,7 +184,7 @@ int hub_plan_format(const upgrade_plan_t *pl, char *out, size_t cap) {
   char bp[MAX_UPGRADE_STEPS * 65], hp[MAX_UPGRADE_STEPS * 65];
   plan_path_join(&pl->bot_path[0][0], pl->bot_steps, bp, sizeof(bp));
   plan_path_join(&pl->hub_path[0][0], pl->hub_steps, hp, sizeof(hp));
-  int w = snprintf(out, cap,
+  int w = usnprintf(out, cap,
                    "%s|%s|%s|%s|%d|%s|%lld|%lld|%s|%s|%s|%s|%s|%d|%s|%d|%s|%s|%s|%s|%lld|%d|%d|%s|%s|%s|%s",
                    pl->bot_target, pl->hub_target, pl->variant, pl->kind, pl->step, pl->run_id,
                    (long long)pl->started, (long long)pl->progressed, pl->bot_from, pl->hub_from,
@@ -271,7 +263,7 @@ void hub_config_write(hub_state_t *state) {
   do {                                                                         \
     if (!overflow) {                                                           \
       written =                                                                \
-          snprintf(buffer + offset, (size_t)(estimated_size - offset),         \
+          usnprintf(buffer + offset, (size_t)(estimated_size - offset),         \
                    __VA_ARGS__);                                               \
       if (written < 0 || written >= (estimated_size - offset)) {               \
         overflow = true;                                                       \
@@ -386,7 +378,7 @@ void hub_config_write(hub_state_t *state) {
       memcpy(combined + ED25519_KEY_LEN,  state->peers[i].x25519_pub, X25519_KEY_LEN);
       char *b64 = base64_encode(combined, COMBINED_KEY_LEN);
       if (b64) {
-        snprintf(peer_pub_b64, sizeof(peer_pub_b64), "%s", b64);
+        usnprintf(peer_pub_b64, sizeof(peer_pub_b64), "%s", b64);
         secure_wipe(b64, strlen(b64));
         free(b64);
       }
@@ -554,13 +546,11 @@ void hub_config_write(hub_state_t *state) {
     memcpy(salt, state->cfg_key_salt, sizeof(salt));
     memcpy(key, state->cfg_key, sizeof(key));
   } else {
-    /* Decode XOR-obfuscated config password before use */
-    char plain_pass[MAX_PASS];
-    hub_get_config_pass(state, plain_pass, sizeof(plain_pass));
-    pbkdf2_ok = PKCS5_PBKDF2_HMAC(plain_pass, (int)strlen(plain_pass), salt,
-                                  SALT_SIZE, PBKDF2_ITERATIONS, EVP_sha256(),
+    /* The kept password in place (NUL-terminated by hub_set_config_pass):
+     * no plaintext copy on the stack. */
+    pbkdf2_ok = PKCS5_PBKDF2_HMAC(state->config_pass, (int)strlen(state->config_pass),
+                                  salt, SALT_SIZE, PBKDF2_ITERATIONS, EVP_sha256(),
                                   32, key);
-    secure_wipe(plain_pass, sizeof(plain_pass));
     if (pbkdf2_ok) cfg_key_keep(state, salt, key);
   }
   if (!pbkdf2_ok) {
@@ -608,7 +598,7 @@ void hub_config_write(hub_state_t *state) {
 
   // Write to temp file then rename (atomic operation)
   char tmp[64];
-  snprintf(tmp, sizeof(tmp), "%s.tmp", HUB_CONFIG_FILE);
+  usnprintf(tmp, sizeof(tmp), "%s.tmp", HUB_CONFIG_FILE);
   int tmp_fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
   FILE *fp = (tmp_fd >= 0) ? fdopen(tmp_fd, "wb") : NULL;
   if (!fp && tmp_fd >= 0) close(tmp_fd);
@@ -624,8 +614,12 @@ void hub_config_write(hub_state_t *state) {
             fflush(fp) == 0 && fsync(fileno(fp)) == 0;
     saved = fclose(fp) == 0 && saved;
     saved = saved && rename(tmp, HUB_CONFIG_FILE) == 0;
-    if (!saved) unlink(tmp);
-    else g_config_saves++;
+    if (!saved) {
+      unlink(tmp);
+    } else {
+      (void)fsync_parent(HUB_CONFIG_FILE);
+      g_config_saves++;
+    }
   }
   if (!saved)
     hub_log_error("[HUB] Config write failed: the previous config is kept\n");
@@ -805,23 +799,23 @@ static bool config_load(hub_state_t *state, const char *password) {
       } else if (strcmp(k, "port") == 0) {
         state->port = atoi(v);
       } else if (strcmp(k, "bind_ip") == 0) {
-        snprintf(state->bind_ip, sizeof(state->bind_ip), "%s", v);
+        usnprintf(state->bind_ip, sizeof(state->bind_ip), "%s", v);
       } else if (strcmp(k, "bind_ip6") == 0) {
-        snprintf(state->bind_ip6, sizeof(state->bind_ip6), "%s", v);
+        usnprintf(state->bind_ip6, sizeof(state->bind_ip6), "%s", v);
       } else if (strcmp(k, "uuid") == 0) {
-        snprintf(state->hub_uuid, sizeof(state->hub_uuid), "%s", v);
+        usnprintf(state->hub_uuid, sizeof(state->hub_uuid), "%s", v);
       } else if (strcmp(k, "public") == 0) {
         /* public|<ip>|<ts>: only ever a looked-up global IPv4 address */
         char ip[64] = "";
         long long at = 0;
-        if (sscanf(v, "%63[^|]|%lld", ip, &at) >= 1 && hub_pubip_is_global(ip)) {
-          snprintf(state->public_ip, sizeof(state->public_ip), "%s", ip);
+        if (usscanf(v, "%63[^|]|%lld", ip, &at) >= 1 && hub_pubip_is_global(ip)) {
+          usnprintf(state->public_ip, sizeof(state->public_ip), "%s", ip);
           state->public_ip_at = (time_t)(at > 0 ? at : 0);
         }
       } else if (strcmp(k, "hub_name") == 0) {
         // Only update if value is non-empty to prevent blanking out existing name
         if (v && v[0]) {
-          snprintf(state->hub_friendly_name, sizeof(state->hub_friendly_name), "%s", v);
+          usnprintf(state->hub_friendly_name, sizeof(state->hub_friendly_name), "%s", v);
         }
       } else if (strcmp(k, "log_level") == 0) {
         long lv = strtol(v, NULL, 10);
@@ -920,7 +914,7 @@ static bool config_load(hub_state_t *state, const char *password) {
         }
       } else if (strcmp(k, "lamport_seq") == 0) {
         unsigned long long loaded_seq = 0;
-        sscanf(v, "%llu", &loaded_seq);
+        usscanf(v, "%llu", &loaded_seq);
         /* Bump past max(saved_seq, time_based_floor) so seq stays monotonic
          * even if the clock or the saved value lagged. Shift left 10 bits
          * gives ~1024 seqs/second headroom before any real tick fires. */
@@ -962,11 +956,11 @@ static bool config_load(hub_state_t *state, const char *password) {
         } else if (state->peer_count < MAX_PEERS) {
           hub_peer_config_t *p = &state->peers[state->peer_count];
           memset(p, 0, sizeof(*p));
-          snprintf(p->ip, sizeof(p->ip), "%s", f[0]);
+          usnprintf(p->ip, sizeof(p->ip), "%s", f[0]);
           p->port = atoi(f[1]);
-          snprintf(p->uuid, sizeof(p->uuid), "%s", f[2]);
+          usnprintf(p->uuid, sizeof(p->uuid), "%s", f[2]);
           if (f[3][0])
-            snprintf(p->friendly_name, sizeof(p->friendly_name), "%s", f[3]);
+            usnprintf(p->friendly_name, sizeof(p->friendly_name), "%s", f[3]);
           p->has_pubkey = false;
           if (nf >= 5 && f[4][0]) {
             int dec_len = 0;
@@ -1126,8 +1120,8 @@ static bool config_load(hub_state_t *state, const char *password) {
           char *p3 = p2 ? strchr(p2+1, '|') : NULL; /* after action */
           char *p4 = p3 ? strchr(p3+1, '|') : NULL; /* after last_used */
           if (p1 && p2 && p3 && p4) {
-            snprintf(m->uuid,     sizeof(m->uuid),     "%.*s", (int)(p1-v),    v);
-            snprintf(m->mask,     sizeof(m->mask),     "%.*s", (int)(p2-p1-1), p1+1);
+            usnprintf(m->uuid,     sizeof(m->uuid),     "%.*s", (int)(p1-v),    v);
+            usnprintf(m->mask,     sizeof(m->mask),     "%.*s", (int)(p2-p1-1), p1+1);
             m->is_active = (strncmp(p2+1, "add", 3) == 0);
             m->last_used = (time_t)atoll(p3+1);
             m->timestamp = (time_t)atoll(p4+1);
@@ -1240,8 +1234,8 @@ static bool config_load(hub_state_t *state, const char *password) {
         if (incoming_wins) {
           /* Remap old winner's UUID → incoming's UUID */
           if (remap_count < MAX_HUB_USER_RECORDS) {
-            snprintf(uuid_remap[remap_count][0], 37, "%s", winner->uuid);
-            snprintf(uuid_remap[remap_count][1], 37, "%s", u->uuid);
+            usnprintf(uuid_remap[remap_count][0], 37, "%s", winner->uuid);
+            usnprintf(uuid_remap[remap_count][1], 37, "%s", u->uuid);
             remap_count++;
           }
           *winner = *u;
@@ -1249,8 +1243,8 @@ static bool config_load(hub_state_t *state, const char *password) {
         } else {
           /* Remap incoming's UUID → winner's UUID */
           if (remap_count < MAX_HUB_USER_RECORDS) {
-            snprintf(uuid_remap[remap_count][0], 37, "%s", u->uuid);
-            snprintf(uuid_remap[remap_count][1], 37, "%s", winner->uuid);
+            usnprintf(uuid_remap[remap_count][0], 37, "%s", u->uuid);
+            usnprintf(uuid_remap[remap_count][1], 37, "%s", winner->uuid);
             remap_count++;
           }
         }
@@ -1271,7 +1265,7 @@ static bool config_load(hub_state_t *state, const char *password) {
       /* Apply UUID remapping (known loser → winner) */
       for (int r = 0; r < remap_count; r++) {
         if (strcmp(m->uuid, uuid_remap[r][0]) == 0) {
-          snprintf(m->uuid, sizeof(m->uuid), "%s", uuid_remap[r][1]);
+          usnprintf(m->uuid, sizeof(m->uuid), "%s", uuid_remap[r][1]);
           break;
         }
       }

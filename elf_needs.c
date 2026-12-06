@@ -1,5 +1,6 @@
 /* elf_needs.c — see elf_needs.h.  Byte-identical in irchub and ircbot. */
 #include "elf_needs.h"
+#include "utf8_cut.h"
 
 #include <ctype.h>
 #include <fcntl.h>
@@ -93,9 +94,9 @@ static void en_dirs(en_dirs_t *ds) {
   const char *t = en_triplet();
   char b[EN_DIR_MAX + 1];
   if (t) {
-    snprintf(b, sizeof(b), "/lib/%s", t);
+    usnprintf(b, sizeof(b), "/lib/%s", t);
     en_dir_add(ds, b, strlen(b));
-    snprintf(b, sizeof(b), "/usr/lib/%s", t);
+    usnprintf(b, sizeof(b), "/usr/lib/%s", t);
     en_dir_add(ds, b, strlen(b));
   }
   static const char *const std_dirs[] = {"/lib64", "/usr/lib64", "/lib", "/usr/lib"};
@@ -118,10 +119,10 @@ bool en_find_lib(const char *soname, char *out, size_t out_size) {
   en_dirs(&ds);
   for (int i = 0; i < ds.n; i++) {
     char p[EN_DIR_MAX + EN_NAME_MAX + 2];
-    snprintf(p, sizeof(p), "%s/%s", ds.d[i], soname);
+    usnprintf(p, sizeof(p), "%s/%s", ds.d[i], soname);
     struct stat st;
     if (stat(p, &st) == 0 && S_ISREG(st.st_mode) && access(p, R_OK) == 0) {
-      snprintf(out, out_size, "%s", p);
+      usnprintf(out, out_size, "%s", p);
       return true;
     }
   }
@@ -248,7 +249,7 @@ bool en_check(const char *needs, char *why, size_t why_size) {
     soname[sl] = '\0';
     char path[EN_DIR_MAX + EN_NAME_MAX + 2];
     if (!en_find_lib(soname, path, sizeof(path))) {
-      if (why) snprintf(why, why_size, "%s (not found on this host)", soname);
+      if (why) usnprintf(why, why_size, "%s (not found on this host)", soname);
       ok = false;
       break;
     }
@@ -262,7 +263,7 @@ bool en_check(const char *needs, char *why, size_t why_size) {
         for (int d = 0; d < nd && !have; d++) have = strlen(defs[d]) == vl && memcmp(defs[d], v, vl) == 0;
         if (!have) {
           if (why)
-            snprintf(why, why_size, "%s with %.*s (not provided by %s)", soname, (int)vl, v, path);
+            usnprintf(why, why_size, "%s with %.*s (not provided by %s)", soname, (int)vl, v, path);
           ok = false;
         }
         v += vl + (plus ? 1 : 0);
@@ -302,7 +303,7 @@ bool en_glibc(char *out, size_t out_size) {
       if (!isdigit((unsigned char)*c) && *c != '.') num = false;
     if (num && (!best || en_glibc_cmp(v + 6, best + 6) > 0)) best = v;
   }
-  if (best) snprintf(out, out_size, "%s", best + 6);
+  if (best) usnprintf(out, out_size, "%s", best + 6);
   free(defs);
   return best != NULL;
 }

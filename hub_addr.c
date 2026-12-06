@@ -10,6 +10,7 @@
  * (glibc and static musl builds) and the Rust hub must show and store the
  * same bytes. */
 #include "hub.h"
+#include "utf8_cut.h"
 #include "hub_addr.h"
 
 #include <arpa/inet.h>
@@ -45,7 +46,7 @@ int hub_ip_format(int fam, const uint8_t a[16], char *out, size_t cap) {
   if (!a || !out || cap == 0) return -1;
   int w;
   if (fam == AF_INET) {
-    w = snprintf(out, cap, "%u.%u.%u.%u", a[0], a[1], a[2], a[3]);
+    w = usnprintf(out, cap, "%u.%u.%u.%u", a[0], a[1], a[2], a[3]);
     return w > 0 && (size_t)w < cap ? w : -1;
   }
   if (fam != AF_INET6) return -1;
@@ -71,11 +72,11 @@ int hub_ip_format(int fam, const uint8_t a[16], char *out, size_t cap) {
   size_t o = 0;
   for (int i = 0; i < 8; i++) {
     if (i == best) {
-      w = snprintf(out + o, cap - o, "::");
+      w = usnprintf(out + o, cap - o, "::");
       i += best_len - 1;
     } else {
       bool after_gap = best >= 0 && i == best + best_len;
-      w = snprintf(out + o, cap - o, "%s%x", i == 0 || after_gap ? "" : ":", g[i]);
+      w = usnprintf(out + o, cap - o, "%s%x", i == 0 || after_gap ? "" : ":", g[i]);
     }
     if (w < 0 || (size_t)w >= cap - o) return -1;
     o += (size_t)w;
@@ -147,7 +148,7 @@ const char *hub_limit_key(const char *ip, char *out, size_t cap) {
   memset(a + 8, 0, 8);
   char t[HUB_IP_TEXT_MAX];
   if (hub_ip_format(AF_INET6, a, t, sizeof(t)) < 0) return ip;
-  int w = snprintf(out, cap, "%s/64", t);
+  int w = usnprintf(out, cap, "%s/64", t);
   return (w > 0 && (size_t)w < cap) ? out : ip;
 }
 
@@ -274,8 +275,8 @@ bool hub_ip_acl_parse(const char *in, hub_ip_acl_t *out) {
   char buf[HUB_IP_TEXT_MAX];
   if (hub_ip_format(fam, a, buf, sizeof(buf)) < 0) return false;
   int w = prefix == bits
-        ? snprintf(out->pattern, sizeof(out->pattern), "%s", buf)
-        : snprintf(out->pattern, sizeof(out->pattern), "%s/%d", buf, prefix);
+        ? usnprintf(out->pattern, sizeof(out->pattern), "%s", buf)
+        : usnprintf(out->pattern, sizeof(out->pattern), "%s/%d", buf, prefix);
   return w > 0 && w < (int)sizeof(out->pattern);
 }
 

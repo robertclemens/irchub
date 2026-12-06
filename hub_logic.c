@@ -1,4 +1,5 @@
 #include "hub_uhist.h"
+#include "utf8_cut.h"
 #include "hub_console.h"
 #include "hub_reply.h"
 #include "cfg_delta.h"
@@ -200,10 +201,10 @@ queued_msg_t *queued_msg_new(uint8_t cmd, lane_t lane,
 void queued_msg_set_coalesce(queued_msg_t *m, const char *origin_hub_uuid,
                              uint64_t lamport_seq, const char *coalesce_key) {
   if (origin_hub_uuid)
-    snprintf(m->origin_hub_uuid, sizeof(m->origin_hub_uuid), "%s", origin_hub_uuid);
+    usnprintf(m->origin_hub_uuid, sizeof(m->origin_hub_uuid), "%s", origin_hub_uuid);
   m->lamport_seq = lamport_seq;
   if (coalesce_key)
-    snprintf(m->coalesce_key, sizeof(m->coalesce_key), "%s", coalesce_key);
+    usnprintf(m->coalesce_key, sizeof(m->coalesce_key), "%s", coalesce_key);
 }
 
 void queued_msg_free(queued_msg_t *m) {
@@ -230,7 +231,7 @@ static void queued_msg_replace_payload(queued_msg_t *dst, queued_msg_t *src) {
   dst->cfg_frame   = src->cfg_frame;
   /* Origin hub may differ if a peer's update overwrote a local-origin one;
    * the new origin "wins" because newer seq belongs to it. */
-  snprintf(dst->origin_hub_uuid, sizeof(dst->origin_hub_uuid),
+  usnprintf(dst->origin_hub_uuid, sizeof(dst->origin_hub_uuid),
            "%s", src->origin_hub_uuid);
   src->payload = NULL;
   src->payload_len = 0;
@@ -771,7 +772,7 @@ static void record_recent_purge(hub_state_t *state, time_t cutoff, const char *i
         slot = i;
   }
   state->recent_purges[slot].cutoff = cutoff;
-  snprintf(state->recent_purges[slot].id, sizeof(state->recent_purges[slot].id),
+  usnprintf(state->recent_purges[slot].id, sizeof(state->recent_purges[slot].id),
            "%s", id);
   state->recent_purges[slot].received_at = now;
 }
@@ -811,12 +812,12 @@ bool hub_broadcast_purge(hub_state_t *state, time_t cutoff) {
     return false;
   }
   for (size_t i = 0; i < sizeof(rnd); i++)
-    snprintf(id + 2 * i, 3, "%02x", rnd[i]);
+    usnprintf(id + 2 * i, 3, "%02x", rnd[i]);
   /* Seen here too: the copies peers forward back are not run again. */
   record_recent_purge(state, cutoff, id);
 
   char msg[64];
-  snprintf(msg, sizeof(msg), "PURGE|%lld|%s\n", (long long)cutoff, id);
+  usnprintf(msg, sizeof(msg), "PURGE|%lld|%s\n", (long long)cutoff, id);
   hub_broadcast_sync_to_peers(state, msg, -1);
   return true;
 }
@@ -880,7 +881,7 @@ static ip_rate_limit_t* find_or_create_ip_limit(hub_state_t *state, const char *
     if (!fresh) return entry;
     if (slot == state->ip_limits_count) state->ip_limits_count++;
     memset(entry, 0, sizeof(*entry));
-    snprintf(entry->ip, sizeof(entry->ip), "%s", ip);
+    usnprintf(entry->ip, sizeof(entry->ip), "%s", ip);
     entry->first_seen = now;
     entry->churn_window_start = now;
     return entry;
@@ -898,7 +899,7 @@ void hub_known_ip_note(hub_state_t *state, const char *ip) {
     if (slot < 0 || (state->known_ip_count < MAX_KNOWN_IPS &&
                      strcmp(state->known_ips[slot].ip, ip) != 0))
         slot = state->known_ip_count++;
-    snprintf(state->known_ips[slot].ip, sizeof(state->known_ips[slot].ip), "%s", ip);
+    usnprintf(state->known_ips[slot].ip, sizeof(state->known_ips[slot].ip), "%s", ip);
     state->known_ips[slot].last_ok = now;
 }
 
@@ -967,7 +968,7 @@ bool hub_startup_admit(hub_state_t *state, const char *ip) {
     }
     if (drop) {
         char why[96];
-        snprintf(why, sizeof(why), "unknown address, %d connections not yet authenticated", open);
+        usnprintf(why, sizeof(why), "unknown address, %d connections not yet authenticated", open);
         startup_refused(state, now, ip, why);
     }
     return !drop;
@@ -1051,7 +1052,7 @@ static int ip_block_start(hub_state_t *state, ip_rate_limit_t *entry, time_t now
     entry->block_start = now;
     entry->dropped = 0;
     entry->strikes = strikes;
-    snprintf(entry->reason, sizeof(entry->reason), "%s", why);
+    usnprintf(entry->reason, sizeof(entry->reason), "%s", why);
     return (int)secs;
 }
 
@@ -1215,7 +1216,7 @@ static void record_failed_auth(hub_state_t *state, const char *ip, const char *w
         int secs = ip_block_start(state, entry, now, cc->fail_block, true, why, n);
         char rep_[48] = "";
         if (entry->level > 0)
-            snprintf(rep_, sizeof(rep_), ", block %d within 24 h", entry->level + 1);
+            usnprintf(rep_, sizeof(rep_), ", block %d within 24 h", entry->level + 1);
         hub_log_warning("[AUTH_BLOCK] IP %s blocked for %d seconds: %d strike%s (%s)%s\n",
                 ip, secs, n, n == 1 ? "" : "s", why, rep_);
         entry->failed_auth_count = 0;
@@ -1275,13 +1276,13 @@ bool hub_peer_add(hub_state_t *state, const char *ip_in, int port, const char *u
    * resolves names (it runs on the event loop). */
   char ip[HUB_IP_TEXT_MAX];
   if (!ip_in || !hub_ip_canon(ip_in, ip, sizeof(ip))) {
-    snprintf(msg, cap, "%.64s is not an IPv4 or IPv6 address", ip_in ? ip_in : "");
+    usnprintf(msg, cap, "%.*s is not an IPv4 or IPv6 address", uprec(ip_in ? ip_in : "", 64), ip_in ? ip_in : "");
     *code = "peer.bad_address";
     *hint = usage;
     return false;
   }
   if (port < 1 || port > 65535) {
-    snprintf(msg, cap, "port must be 1-65535");
+    usnprintf(msg, cap, "port must be 1-65535");
     *code = "peer.bad_port";
     return false;
   }
@@ -1289,38 +1290,39 @@ bool hub_peer_add(hub_state_t *state, const char *ip_in, int port, const char *u
    * send the admin looking for a slot the add never needed. */
   for (int i = 0; uuid && uuid[0] && i < state->peer_count; i++)
     if (state->peers[i].uuid[0] && strcmp(state->peers[i].uuid, uuid) == 0) {
-      snprintf(msg, cap, "a hub with that uuid is already linked (#%d %.63s)", i + 1,
-               state->peers[i].friendly_name[0] ? state->peers[i].friendly_name
+      usnprintf(msg, cap, "a hub with that uuid is already linked (#%d %.*s)", i + 1,
+               uprec(state->peers[i].friendly_name[0] ? state->peers[i].friendly_name
+                                                : state->peers[i].ip, 63), state->peers[i].friendly_name[0] ? state->peers[i].friendly_name
                                                 : state->peers[i].ip);
       *code = "peer.exists";
       *hint = "hub list";
       return false;
     }
   if (state->peer_count >= MAX_PEERS) {
-    snprintf(msg, cap, "hub table full (MAX_PEERS = %d)", MAX_PEERS);
+    usnprintf(msg, cap, "hub table full (MAX_PEERS = %d)", MAX_PEERS);
     *code = "peer.full";
     *hint = "hub del to make room";
     return false;
   }
   if (!key_b64 || !key_b64[0]) {
-    snprintf(msg, cap, "a hub needs its public key");
+    usnprintf(msg, cap, "a hub needs its public key");
     *code = "peer.no_key";
     *hint = "the 88-character key from that hub's hub show";
     return false;
   }
   unsigned char key[COMBINED_KEY_LEN];
   if (!hub_peer_key_decode(key_b64, key)) {
-    snprintf(msg, cap, "the key must be 88 base64 characters of a 64-byte public key");
+    usnprintf(msg, cap, "the key must be 88 base64 characters of a 64-byte public key");
     *code = "peer.bad_key";
     *hint = "the key from that hub's hub show";
     return false;
   }
   hub_peer_config_t *np = &state->peers[state->peer_count];
   memset(np, 0, sizeof(*np));
-  snprintf(np->ip, sizeof(np->ip), "%.63s", ip);
+  usnprintf(np->ip, sizeof(np->ip), "%.*s", uprec(ip, 63), ip);
   np->port = port;
-  if (uuid && uuid[0]) snprintf(np->uuid, sizeof(np->uuid), "%s", uuid);
-  if (name && name[0]) snprintf(np->friendly_name, sizeof(np->friendly_name), "%s", name);
+  if (uuid && uuid[0]) usnprintf(np->uuid, sizeof(np->uuid), "%s", uuid);
+  if (name && name[0]) usnprintf(np->friendly_name, sizeof(np->friendly_name), "%s", name);
   memcpy(np->ed_pub, key, ED25519_KEY_LEN);
   memcpy(np->x25519_pub, key + ED25519_KEY_LEN, X25519_KEY_LEN);
   np->has_pubkey = true;
@@ -1662,7 +1664,7 @@ bool handle_bot_authentication(hub_state_t *state, hub_client_t *client,
       return false;
     }
 
-    snprintf(client->id, sizeof(client->id), "%s", uuid);
+    usnprintf(client->id, sizeof(client->id), "%s", uuid);
     client->bot_auth_state = BOT_AUTH_CHALLENGE_SENT;
     client->last_seen = time(NULL);
 
@@ -1730,7 +1732,7 @@ bool handle_bot_authentication(hub_state_t *state, hub_client_t *client,
     }
 
     unsigned char info[96];
-    int info_len = snprintf((char *)info, sizeof(info),
+    int info_len = usnprintf((char *)info, sizeof(info),
                             "irchub-bot-session-v1|%s", client->id);
     bool ok = hub_crypto_hkdf_sha256(shared, 32,
                                      client->challenge, 32,
@@ -1811,7 +1813,6 @@ bool handle_bot_authentication(hub_state_t *state, hub_client_t *client,
      * leaving it invisible to the mesh until the periodic refresh. */
     hub_roster_mark_dirty(state, true);
     roster_evict_moved(state, client->id, state->hub_uuid, 0, 0);
-    hub_presence_event(state);
 
     hub_log_info("[HUB] %s authenticated (Curve25519)\n", hub_who_client(state, client));
     return true;
@@ -1873,7 +1874,7 @@ static void hub_state_add_bot_memory(hub_state_t *state, const char *uuid,
     int idx = state->bot_count++;
     bot_config_t *b = &state->bots[idx];
     memset(b, 0, sizeof(bot_config_t));
-    snprintf(b->uuid, sizeof(b->uuid), "%s", uuid);
+    usnprintf(b->uuid, sizeof(b->uuid), "%s", uuid);
     /* A new registration is live.  is_active follows the 'd' entry alone,
      * so it must be set here (the memset leaves it false). */
     b->is_active = true;
@@ -1905,7 +1906,7 @@ void hub_broadcast_mesh_state(hub_state_t *state) {
    * ("[v6]:port" for IPv6, 2.5.5 H4: process_mesh_state reads both). */
   char self_hp[HUB_HOSTPORT_MAX];
   hub_hostport_format(self_hp, sizeof(self_hp), state->bind_ip, state->port);
-  written = snprintf(payload + offset, (size_t)(MAX_BUFFER - offset), "%s:%s:%s|",
+  written = usnprintf(payload + offset, (size_t)(MAX_BUFFER - offset), "%s:%s:%s|",
                      self_hp,
                      state->hub_uuid[0] ? state->hub_uuid : "-",
                      state->hub_friendly_name[0] ? state->hub_friendly_name : "-");
@@ -1931,7 +1932,7 @@ void hub_broadcast_mesh_state(hub_state_t *state) {
     // Format: ip:port:is_up:uuid:friendly_name, (ip:port as host:port text)
     char peer_hp[HUB_HOSTPORT_MAX];
     hub_hostport_format(peer_hp, sizeof(peer_hp), state->peers[i].ip, state->peers[i].port);
-    written = snprintf(payload + offset, (size_t)(MAX_BUFFER - offset), "%s:%d:%s:%s,",
+    written = usnprintf(payload + offset, (size_t)(MAX_BUFFER - offset), "%s:%d:%s:%s,",
                        peer_hp, is_up,
                        state->peers[i].uuid[0] ? state->peers[i].uuid : "-",
                        state->peers[i].friendly_name[0] ? state->peers[i].friendly_name : "-");
@@ -1953,20 +1954,20 @@ void hub_broadcast_mesh_state(hub_state_t *state) {
         continue;
 
       memset(work_buf, 0, MAX_BUFFER);
-      snprintf(work_buf, MAX_BUFFER, "%.*s", MAX_BUFFER - 1, body + 1);
+      usnprintf(work_buf, MAX_BUFFER, "%.*s", MAX_BUFFER - 1, body + 1);
 
       char *saveptr;
       char *block = strtok_r(work_buf, ";", &saveptr);
 
       while (block) {
         char owner_chk[256];
-        if (sscanf(block, "%255[^|]", owner_chk) == 1) {
+        if (usscanf(block, "%255[^|]", owner_chk) == 1) {
           char my_sig[128];
           hub_hostport_format(my_sig, sizeof(my_sig), state->bind_ip, state->port);
 
           if (strcmp(owner_chk, my_sig) != 0) {
             char search_sig[260];
-            snprintf(search_sig, sizeof(search_sig), "%s|", owner_chk);
+            usnprintf(search_sig, sizeof(search_sig), "%s|", owner_chk);
 
             if (strstr(payload, search_sig) == NULL) {
               int blk_len = (int)strlen(block);
@@ -2016,7 +2017,7 @@ void hub_broadcast_mesh_state(hub_state_t *state) {
 
   char final_packet[MAX_BUFFER];
 
-  written = snprintf(final_packet, sizeof(final_packet), "%d:%d:%d:%s|%s",
+  written = usnprintf(final_packet, sizeof(final_packet), "%d:%d:%d:%s|%s",
                      connected_peers, state->peer_count, active_bots,
                      bot_uuid_list[0] ? bot_uuid_list : "-", payload);
   if (written < 0 || written >= (int)sizeof(final_packet)) {
@@ -2034,7 +2035,7 @@ void hub_broadcast_mesh_state(hub_state_t *state) {
    * 5-second gossip into the most recent payload if a peer is briefly
    * backed up, so we never queue stale snapshots ahead of fresh ones. */
   char coalesce[80];
-  snprintf(coalesce, sizeof(coalesce), "%s|mesh_state", state->hub_uuid);
+  usnprintf(coalesce, sizeof(coalesce), "%s|mesh_state", state->hub_uuid);
 
   for (int i = 0; i < state->client_count; i++) {
     hub_client_t *c = state->clients[i];
@@ -2056,7 +2057,7 @@ static void process_mesh_state(hub_state_t *state, hub_client_t *c,
                                char *payload) {
   int remote_conn = 0, remote_total = 0, remote_bots = 0;
 
-  if (sscanf(payload, "%d:%d:%d", &remote_conn, &remote_total, &remote_bots) >=
+  if (usscanf(payload, "%d:%d:%d", &remote_conn, &remote_total, &remote_bots) >=
       2) {
     for (int i = 0; i < state->peer_count; i++) {
       if (state->peers[i].connected && state->peers[i].fd == c->fd) {
@@ -2090,11 +2091,11 @@ static void process_mesh_state(hub_state_t *state, hub_client_t *c,
             const char *bar = strchr(mesh_start, '|');
             if (rb && rb[1] == ':' && (!bar || rb < bar)) {
               remote_ip[0] = '\0';
-              fields = 1 + sscanf(rb + 2, "%d:%63[^:]:%63[^|]",
+              fields = 1 + usscanf(rb + 2, "%d:%63[^:]:%63[^|]",
                                   &remote_port, remote_uuid, remote_name);
             }
           } else {
-            fields = sscanf(mesh_start, "%255[^:]:%d:%63[^:]:%63[^|]",
+            fields = usscanf(mesh_start, "%255[^:]:%d:%63[^:]:%63[^|]",
                             remote_ip, &remote_port, remote_uuid, remote_name);
           }
 
@@ -2105,7 +2106,7 @@ static void process_mesh_state(hub_state_t *state, hub_client_t *c,
           if (fields >= 4 && remote_name[0] && strcmp(remote_name, "-") != 0 &&
               hub_name_valid(remote_name)) {
             if (strcmp(state->peers[i].friendly_name, remote_name) != 0) {
-              snprintf(state->peers[i].friendly_name,
+              usnprintf(state->peers[i].friendly_name,
                       sizeof(state->peers[i].friendly_name), "%s", remote_name);
               hub_log_debug("[MESH] Updated peer friendly_name to: %s\n", remote_name);
               config_updated = true;
@@ -2118,7 +2119,7 @@ static void process_mesh_state(hub_state_t *state, hub_client_t *c,
            * (that hub's own handshake then checked the wrong key) and wrote
            * the unchecked text into the config's peer| line. */
           if (fields >= 3 && !state->peers[i].uuid[0] && hub_uuid_shape(remote_uuid)) {
-            snprintf(state->peers[i].uuid, sizeof(state->peers[i].uuid), "%s", remote_uuid);
+            usnprintf(state->peers[i].uuid, sizeof(state->peers[i].uuid), "%s", remote_uuid);
             hub_log_debug("[MESH] Updated peer UUID to: %s\n", hub_who(state, 'h', remote_uuid));
             config_updated = true;
           }
@@ -2139,7 +2140,8 @@ static void process_mesh_state(hub_state_t *state, hub_client_t *c,
  *
  * Three hops, none of which touch the config store:
  *   1. bot  -> hub   CMD_BOT_PRESENCE  its version, IRC server, start time
- *   2. hub <-> hub   CMD_BOT_ROSTER    the bots connected to THIS hub
+ *   2. hub <-> hub   CMD_PRESENCE2     the bots connected to THIS hub (v2
+ *                                      records + detail items, hub_presence2.c)
  *   3. hub  -> bot   CMD_BOT_TREE      the assembled tree, DFS pre-order
  *
  * Everything here is volatile and TTL'd.  A bot that disconnects stops being
@@ -2212,12 +2214,11 @@ static mesh_hub_t *mesh_hub_get(hub_state_t *state, const char *uuid) {
   }
   h = &state->mesh_hubs[state->mesh_hub_count++];
   memset(h, 0, sizeof(*h));
-  snprintf(h->uuid, sizeof(h->uuid), "%s", uuid);
-  h->gen = -1;
+  usnprintf(h->uuid, sizeof(h->uuid), "%s", uuid);
   return h;
 }
 
-/* Same links, same order: what a hub's l| lines render in the tree.
+/* Same links, same order: what a hub's l items render in the tree.
  * old_n < 0 is "no list before", which is always a change. */
 static bool mesh_links_equal(const mesh_link_t *a, int old_n,
                              const mesh_link_t *b, int new_n) {
@@ -2283,25 +2284,6 @@ static void roster_evict_moved(hub_state_t *state, const char *bot_uuid,
   }
 }
 
-/* Every chunk 0..`last_chunk` of hub `mh`'s round has been applied: its bots the
- * round did not list have left it. */
-static void roster_round_done(hub_state_t *state, const mesh_hub_t *mh, int last_chunk) {
-  if (last_chunk < 0 || last_chunk >= 64) return;
-  uint64_t all = last_chunk == 63 ? ~0ULL : (1ULL << (last_chunk + 1)) - 1;
-  if ((mh->chunks_seen & all) != all) return;
-  for (int i = 0; i < state->roster_count;) {
-    bot_roster_t *e = &state->roster[i];
-    if (strcmp(e->hub_uuid, mh->uuid) == 0 && e->gen != mh->gen) {
-      hub_log_debug("[PRESENCE] %s left %s\n", hub_who(state, 'b', e->bot_uuid),
-                    hub_who(state, 'h', e->hub_uuid));
-      state->roster[i] = state->roster[--state->roster_count];
-      state->tree_dirty = true;
-      continue;
-    }
-    i++;
-  }
-}
-
 static void roster_upsert(hub_state_t *state, const bot_roster_t *in) {
   /* A deleted bot, reported by a hub that has not heard yet. */
   if (hub_revoke_find(state, in->bot_uuid)) return;
@@ -2329,15 +2311,7 @@ static void roster_upsert(hub_state_t *state, const bot_roster_t *in) {
                    strcmp(e->variant, in->variant) != 0 ||
                    strcmp(e->server, in->server) != 0 ||
                    e->connected_at != in->connected_at;
-    /* Phase 4: a report with no counter (a p2 reconcile, which does not carry
-     * it this release) must not wipe one the legacy gossip already learned. */
-    uint64_t keep_ord = e->link_ord;
-    char keep_src[sizeof(e->src)];
-    memcpy(keep_src, e->src, sizeof(keep_src));
     *e = *in;
-    if (in->link_ord == 0 && keep_ord > 0) e->link_ord = keep_ord;
-    /* 2.5.5: a legacy row has no IRC source; it keeps the one p2 brought */
-    if (!in->src_set) memcpy(e->src, keep_src, sizeof(e->src));
     e->p2_stamp = state->p2 ? ++state->p2->stamp_ctr : 0;
     hub_p2_roster_touched(state, in->hub_uuid);
     if (changed) state->tree_dirty = true;
@@ -2416,17 +2390,16 @@ int hub_roster_p2_reconcile(hub_state_t *state, const p2_rec_t *rec) {
     if (have) continue;
     bot_roster_t e;
     memset(&e, 0, sizeof(e));
-    snprintf(e.hub_uuid, sizeof(e.hub_uuid), "%s", rec->origin);
-    snprintf(e.hub_name, sizeof(e.hub_name), "%s", mh && mh->name[0] ? mh->name : rec->origin);
-    snprintf(e.bot_uuid, sizeof(e.bot_uuid), "%s", rec->bots[b].id);
+    usnprintf(e.hub_uuid, sizeof(e.hub_uuid), "%s", rec->origin);
+    usnprintf(e.hub_name, sizeof(e.hub_name), "%s", mh && mh->name[0] ? mh->name : rec->origin);
+    usnprintf(e.bot_uuid, sizeof(e.bot_uuid), "%s", rec->bots[b].id);
     bot_nick_from_config(state, e.bot_uuid, e.nick, sizeof(e.nick));
     time_t now = time(NULL);
     e.link_since = rec->bots[b].since > 0 && rec->bots[b].since <= now
                        ? (time_t)rec->bots[b].since : 0;
     e.reported_at = now;
-    e.gen = mh ? mh->gen : 0;
     roster_upsert(state, &e);
-    /* Added (it was absent): still "older" than any round. */
+    /* Added (it was absent): stamped with the record. */
     for (int i = 0; i < state->roster_count; i++) {
       if (strcmp(state->roster[i].hub_uuid, rec->origin) != 0 ||
           strcmp(state->roster[i].bot_uuid, rec->bots[b].id) != 0)
@@ -2441,20 +2414,20 @@ int hub_roster_p2_reconcile(hub_state_t *state, const p2_rec_t *rec) {
 
 /* ---------- presence v2 detail (G1): items <-> the view ---------- */
 
-/* Item bodies: fields joined by '|', each cleaned like a legacy roster field,
+/* Item bodies: fields joined by '|', each cleaned like a roster field,
  * "-" for empty.  h name|started|version|variant|cron|key · l name|online|pos ·
  * b nick|version|server|started|variant|link_since|ip|cron|link_ord ·
  * i net|entry|link|network · j chans */
 static void p2_body_add(char *body, size_t cap, size_t *o, const char *field) {
   char clean[P2_BODY_MAX + 1];
   roster_clean(clean, sizeof(clean), field);
-  int w = snprintf(body + *o, cap - *o, "%s%s", *o ? "|" : "", clean[0] ? clean : "-");
+  int w = usnprintf(body + *o, cap - *o, "%s%s", *o ? "|" : "", clean[0] ? clean : "-");
   if (w > 0 && (size_t)w < cap - *o) *o += (size_t)w;
 }
 
 static void p2_body_num(char *body, size_t cap, size_t *o, long long v) {
   char n[24];
-  snprintf(n, sizeof(n), "%lld", v);
+  usnprintf(n, sizeof(n), "%lld", v);
   p2_body_add(body, cap, o, n);
 }
 
@@ -2472,7 +2445,7 @@ bool hub_roster_p2_own(hub_state_t *state, p2_items_t *out) {
   p2_body_add(body, cap, &o, hub_update_cron_status());
   char kh[ED25519_KEY_LEN * 2 + 1]; /* our key: bot move to a hub no peer of the bot's hub */
   for (int i = 0; i < ED25519_KEY_LEN; i++)
-    snprintf(kh + 2 * i, sizeof(kh) - (size_t)(2 * i), "%02x", state->hub_ed25519_pub[i]);
+    usnprintf(kh + 2 * i, sizeof(kh) - (size_t)(2 * i), "%02x", state->hub_ed25519_pub[i]);
   p2_body_add(body, cap, &o, kh);
   bool ok = hub_p2_items_set(out, 'h', state->hub_uuid, body) >= 0;
   for (int p = 0; ok && p < state->peer_count; p++) {
@@ -2501,7 +2474,7 @@ bool hub_roster_p2_own(hub_state_t *state, p2_items_t *out) {
     p2_body_add(body, cap, &o, c->ip);
     p2_body_add(body, cap, &o, c->bot_cron);
     char ord[24];
-    snprintf(ord, sizeof(ord), "%llu", (unsigned long long)c->bot_link_ord);
+    usnprintf(ord, sizeof(ord), "%llu", (unsigned long long)c->bot_link_ord);
     p2_body_add(body, cap, &o, ord);
     p2_body_add(body, cap, &o, c->bot_irc_src); /* 2.5.5: maxperhost source */
     if (hub_p2_items_set(out, 'b', c->id, body) < 0) continue;
@@ -2563,7 +2536,7 @@ typedef struct {
 
 static bool p2_hdr_parse(const char *body, p2_hdr_t *h) {
   char work[P2_BODY_MAX + 1];
-  snprintf(work, sizeof(work), "%s", body);
+  usnprintf(work, sizeof(work), "%s", body);
   char *f[P2_BODY_FIELDS_MAX];
   if (p2_body_fields(work, f) < 5) return false;
   roster_clean(h->name, sizeof(h->name), f[0]);
@@ -2585,11 +2558,11 @@ static void p2_peer_remote_note(hub_state_t *state, const char *uuid, const p2_h
       state->tree_dirty = true;
     }
     if (strcmp(pc->remote_version, h->version) != 0) {
-      snprintf(pc->remote_version, sizeof(pc->remote_version), "%s", h->version);
+      usnprintf(pc->remote_version, sizeof(pc->remote_version), "%s", h->version);
       state->tree_dirty = true;
     }
     if (strcmp(pc->remote_variant, h->variant) != 0) {
-      snprintf(pc->remote_variant, sizeof(pc->remote_variant), "%s", h->variant);
+      usnprintf(pc->remote_variant, sizeof(pc->remote_variant), "%s", h->variant);
       state->tree_dirty = true;
     }
     break;
@@ -2626,7 +2599,7 @@ static int p2_link_pos_cmp(const void *a, const void *b) {
 }
 
 /* Presence v2 detail: origin `rec` is current, so its items write the view
- * the legacy round wrote (mesh map header and links, its bots' rows); the
+ * (mesh map header and links, its bots' rows); the
  * record still decides which bots it has (hub_roster_p2_reconcile). */
 void hub_roster_p2_detail(hub_state_t *state, const p2_rec_t *rec) {
   if (state->hub_uuid[0] && strcmp(rec->origin, state->hub_uuid) == 0) return;
@@ -2642,10 +2615,10 @@ void hub_roster_p2_detail(hub_state_t *state, const p2_rec_t *rec) {
           strcmp(mh->variant, h.variant) != 0 || strcmp(mh->cron, h.cron) != 0 ||
           (sane_start && mh->started != (time_t)h.started))
         state->tree_dirty = true;
-      snprintf(mh->name, sizeof(mh->name), "%s", h.name);
-      snprintf(mh->version, sizeof(mh->version), "%s", h.version);
-      snprintf(mh->variant, sizeof(mh->variant), "%s", h.variant);
-      snprintf(mh->cron, sizeof(mh->cron), "%s", h.cron);
+      usnprintf(mh->name, sizeof(mh->name), "%s", h.name);
+      usnprintf(mh->version, sizeof(mh->version), "%s", h.version);
+      usnprintf(mh->variant, sizeof(mh->variant), "%s", h.variant);
+      usnprintf(mh->cron, sizeof(mh->cron), "%s", h.cron);
       if (sane_start) mh->started = (time_t)h.started;
       mh->reported_at = now;
     }
@@ -2657,7 +2630,7 @@ void hub_roster_p2_detail(hub_state_t *state, const p2_rec_t *rec) {
   for (int i = 0; i < l->n && nl < P2_MAX_ITEMS; i++) {
     if (l->v[i].op != 'l') continue;
     char work[P2_BODY_MAX + 1];
-    snprintf(work, sizeof(work), "%s", l->v[i].body);
+    usnprintf(work, sizeof(work), "%s", l->v[i].body);
     char *f[P2_BODY_FIELDS_MAX];
     if (p2_body_fields(work, f) < 3) continue;
     long long pos = p2_body_ll(f[2]);
@@ -2673,7 +2646,7 @@ void hub_roster_p2_detail(hub_state_t *state, const p2_rec_t *rec) {
     for (int k = 0; k < nl && n < MAX_PEERS; k++) {
       const p2_item_t *it = &l->v[order[k][1]];
       char work[P2_BODY_MAX + 1];
-      snprintf(work, sizeof(work), "%s", it->body);
+      usnprintf(work, sizeof(work), "%s", it->body);
       char *f[P2_BODY_FIELDS_MAX];
       p2_body_fields(work, f);
       mesh_link_t *L = &links[n];
@@ -2695,15 +2668,15 @@ void hub_roster_p2_detail(hub_state_t *state, const p2_rec_t *rec) {
     const p2_item_t *bi = p2_item_of(l, 'b', bu);
     if (!bi) continue;
     char work[P2_BODY_MAX + 1];
-    snprintf(work, sizeof(work), "%s", bi->body);
+    usnprintf(work, sizeof(work), "%s", bi->body);
     char *f[P2_BODY_FIELDS_MAX];
     int nf = p2_body_fields(work, f);
     if (nf < 9) continue;
     bot_roster_t e;
     memset(&e, 0, sizeof(e));
-    snprintf(e.hub_uuid, sizeof(e.hub_uuid), "%s", rec->origin);
-    snprintf(e.hub_name, sizeof(e.hub_name), "%s", mh && mh->name[0] ? mh->name : rec->origin);
-    snprintf(e.bot_uuid, sizeof(e.bot_uuid), "%s", bu);
+    usnprintf(e.hub_uuid, sizeof(e.hub_uuid), "%s", rec->origin);
+    usnprintf(e.hub_name, sizeof(e.hub_name), "%s", mh && mh->name[0] ? mh->name : rec->origin);
+    usnprintf(e.bot_uuid, sizeof(e.bot_uuid), "%s", bu);
     roster_clean(e.nick, sizeof(e.nick), f[0]);
     roster_clean(e.version, sizeof(e.version), f[1]);
     roster_clean(e.server, sizeof(e.server), f[2]);
@@ -2714,36 +2687,32 @@ void hub_roster_p2_detail(hub_state_t *state, const p2_rec_t *rec) {
     e.link_since = (since > 0 && (time_t)since <= now) ? (time_t)since : 0;
     if (f[6][0] && strlen(f[6]) <= ROSTER_IP_MAX &&
         strspn(f[6], "0123456789abcdefABCDEF:.") == strlen(f[6]))
-      snprintf(e.ip, sizeof(e.ip), "%s", f[6]);
+      usnprintf(e.ip, sizeof(e.ip), "%s", f[6]);
     roster_clean(e.cron, sizeof(e.cron), f[7]);
     long long ord = p2_body_ll(f[8]);
     e.link_ord = ord > 0 ? (uint64_t)ord : 0;
     /* 10th field (2.5.5): the bot's IRC vhost, a literal or nothing */
-    if (nf >= 10) {
-      e.src_set = true;
-      if (f[9][0] && !hub_ip_canon(f[9], e.src, sizeof(e.src))) e.src[0] = '\0';
-    }
+    if (nf >= 10 && f[9][0] && !hub_ip_canon(f[9], e.src, sizeof(e.src))) e.src[0] = '\0';
     const p2_item_t *ii = p2_item_of(l, 'i', bu);
     if (ii) {
       char iw[P2_BODY_MAX + 1];
-      snprintf(iw, sizeof(iw), "%s", ii->body);
+      usnprintf(iw, sizeof(iw), "%s", ii->body);
       char *g[P2_BODY_FIELDS_MAX];
       int ng = p2_body_fields(iw, g);
       if (ng >= 4 && hub_pool_link_word_ok(g[2]) && (!g[1][0] || strlen(g[1]) == POOL_UUID_LEN)) {
         roster_clean(e.irc_entry, sizeof(e.irc_entry), g[1]);
-        snprintf(e.irc_link, sizeof(e.irc_link), "%s", g[2]);
+        usnprintf(e.irc_link, sizeof(e.irc_link), "%s", g[2]);
         if (g[3][0] && strlen(g[3]) <= POOL_NET_NAME_MAX && pool_net_name_ok(g[3]))
-          snprintf(e.irc_network, sizeof(e.irc_network), "%s", g[3]);
+          usnprintf(e.irc_network, sizeof(e.irc_network), "%s", g[3]);
         /* field 5 (2.5.5): why off its first; absent or unknown = none */
         if (ng >= 5 && hub_pool_link_why_ok(g[4]))
-          snprintf(e.irc_why, sizeof(e.irc_why), "%s", g[4]);
+          usnprintf(e.irc_why, sizeof(e.irc_why), "%s", g[4]);
       }
     }
     const p2_item_t *ji = p2_item_of(l, 'j', bu);
     if (ji && strlen(ji->body) < CHAN_STATE_MAX && hub_chan_state_ok(ji->body))
-      snprintf(e.chan_state, sizeof(e.chan_state), "%s", ji->body);
+      usnprintf(e.chan_state, sizeof(e.chan_state), "%s", ji->body);
     e.reported_at = now;
-    e.gen = mh ? mh->gen : 0;
     roster_upsert(state, &e);
   }
 }
@@ -2764,7 +2733,7 @@ static void process_bot_presence(hub_state_t *state, hub_client_t *client,
    * field caps is truncated by roster_clean, never rejected, so a newer bot
    * advertising more never drops off the tree entirely. */
   char work[BOT_PRESENCE_MAX + 1];
-  int plen = snprintf(work, sizeof(work), "%s", payload ? payload : "");
+  int plen = usnprintf(work, sizeof(work), "%s", payload ? payload : "");
   bool cut = plen < 0 || plen >= (int)sizeof(work); /* the counter rode past the cut */
   char *p1 = strchr(work, '|');
   if (p1) {
@@ -2834,12 +2803,12 @@ static void process_bot_presence(hub_state_t *state, hub_client_t *client,
                  client->bot_started != (time_t)started ||
                  client->bot_link_ord != (uint64_t)link_ord;
   client->bot_link_ord = (uint64_t)link_ord;
-  snprintf(client->bot_version, sizeof(client->bot_version), "%s", version);
+  usnprintf(client->bot_version, sizeof(client->bot_version), "%s", version);
   if (held && client->hl_checked) cfg_hold_release(state, client);
-  snprintf(client->bot_server, sizeof(client->bot_server), "%s", server);
-  snprintf(client->bot_variant, sizeof(client->bot_variant), "%s", variant);
+  usnprintf(client->bot_server, sizeof(client->bot_server), "%s", server);
+  usnprintf(client->bot_variant, sizeof(client->bot_variant), "%s", variant);
   if (strcmp(client->bot_cron, cron) != 0) {
-    snprintf(client->bot_cron, sizeof(client->bot_cron), "%s", cron);
+    usnprintf(client->bot_cron, sizeof(client->bot_cron), "%s", cron);
     state->tree_dirty = true;
   }
   client->bot_started = (time_t)started;
@@ -2849,7 +2818,6 @@ static void process_bot_presence(hub_state_t *state, hub_client_t *client,
             version[0] ? version : "?", variant[0] ? variant : "?",
             server[0] ? server : "(no server)");
     hub_roster_mark_dirty(state, true);
-    hub_presence_event(state); /* gossip the change now, damped */
   }
 
   /* A committed node coming back on the target version is the authoritative
@@ -2865,7 +2833,7 @@ static void process_bot_presence(hub_state_t *state, hub_client_t *client,
   char want[8] = "";
   if (state->follow_id[0] &&
       !upgrade_sel_lookup(state->follow_sel, client->id, want, sizeof(want)))
-    snprintf(want, sizeof(want), "%s", state->follow_bot_variant);
+    usnprintf(want, sizeof(want), "%s", state->follow_bot_variant);
   if (state->follow_id[0] && version[0] &&
       hub_update_version_cmp(version, state->follow_target) == 0 &&
       (!want[0] || strcmp(variant, want) == 0)) {
@@ -2873,7 +2841,7 @@ static void process_bot_presence(hub_state_t *state, hub_client_t *client,
     if (origin) {
       /* A bot that reports ready itself is only "back". */
       char p[192];
-      snprintf(p, sizeof(p), "%s|%s|back|%s|", state->follow_id, client->id,
+      usnprintf(p, sizeof(p), "%s|%s|back|%s|", state->follow_id, client->id,
                version);
       peer_send_urgent(state, origin, CMD_UPGRADE_RESULT, p);
     }
@@ -2894,590 +2862,6 @@ static void bot_nick_from_config(hub_state_t *state, const char *uuid,
     }
     return;
   }
-}
-
-/* One roster frame to every authenticated peer except `skip` (NULL: all).
- * Deliberately NOT coalesced: a large roster is chunked into several frames
- * and coalescing on one key would collapse them into whichever arrived last.
- * Best-effort on the BULK lane — a dropped frame just means those bots
- * refresh on the next tick. */
-static void roster_send_to_peers(hub_state_t *state, const char *frame,
-                                 int len, const hub_client_t *skip,
-                                 const mesh_hub_t *origin, const hub_client_t *only) {
-  for (int i = 0; i < state->client_count; i++) {
-    hub_client_t *c = state->clients[i];
-    if (c->type != CLIENT_HUB || !c->authenticated || c == skip) continue;
-    if (only && c != only) continue;
-    /* Split horizon for a relayed frame: a peer that IS the origin, or that
-     * the origin says it is linked to right now, already has it first hand.
-     * On a full mesh this leaves nothing to relay at all. */
-    if (origin) {
-      const char *cu = upgrade_peer_uuid(state, c);
-      bool direct = cu[0] && strcmp(cu, origin->uuid) == 0;
-      for (int l = 0; l < origin->link_count && !direct; l++)
-        direct = origin->links[l].online && cu[0] &&
-                 strcmp(origin->links[l].uuid, cu) == 0;
-      if (direct) continue;
-    }
-    /* Ahead of bulk syncs: after a heal the link list must not wait behind one. */
-    queued_msg_t *m = queued_msg_new(CMD_BOT_ROSTER, LANE_DELTA,
-                                     (const unsigned char *)frame, len);
-    if (!m) continue;
-    if (!peer_enqueue(c, m))
-      hub_log_warning("[PRESENCE] roster enqueue failed for peer %s\n", c->ip);
-  }
-}
-
-/* Start one gossip frame: the header lines every frame repeats, the relay
- * line, and — on the first chunk only — this hub's peer links.  Returns the
- * offset rows start at, or -1 if it cannot fit. */
-static int roster_frame_begin(hub_state_t *state, char *frame, int cap,
-                              long long gen, int chunk, bool last) {
-  int off = snprintf(frame, (size_t)cap, "h|%s|%s|%lld|%s\nv|%s\ng|%lld|%d|%d|%d\n",
-                     state->hub_uuid[0] ? state->hub_uuid : "-",
-                     state->hub_friendly_name[0] ? state->hub_friendly_name
-                                                 : "-",
-                     (long long)state->hub_started, HUB_VERSION,
-                     HUB_UPDATE_VARIANT, gen, chunk, ROSTER_RELAY_HOPS, last ? 1 : 0);
-  if (off <= 0 || off >= cap) return -1;
-  /* A line of its own, like v|: older hubs skip a line they do not know. */
-  if (hub_update_cron_status()[0]) {
-    int cw = snprintf(frame + off, (size_t)(cap - off), "c|%s\n", hub_update_cron_status());
-    if (cw <= 0 || cw >= cap - off) return -1;
-    off += cw;
-  }
-  if (chunk != 0) return off;
-  for (int p = 0; p < state->peer_count; p++) {
-    const hub_peer_config_t *peer = &state->peers[p];
-    if (!peer->uuid[0]) continue;
-    char pname[64];
-    roster_clean(pname, sizeof(pname),
-                 peer->friendly_name[0] ? peer->friendly_name : peer->ip);
-    int w = snprintf(frame + off, (size_t)(cap - off), "l|%s|%s|%d\n", peer->uuid,
-                     pname[0] ? pname : "-",
-                     peer_is_linked(state, peer) ? 1 : 0);
-    if (w <= 0 || w >= cap - off) return -1;
-    off += w;
-  }
-  return off;
-}
-
-/* Gossip the bots connected to THIS hub out to the peers.  Chunked to a byte
- * budget: each frame repeats the h| header and carries whole rows only, so a
- * receiver can apply any frame on its own without waiting for the rest.
- *
- * Frame shape:
- *   h|<hub_uuid>|<name>|<started>|<hub_version>
- *   v|<hub_variant>                          (this hub's code base: c / rs)
- *   g|<gen>|<chunk>|<ttl>|<last>             (relay control, see below; last=1 on
- *                                            the round's final chunk)
- *   l|<peer_uuid>|<peer_name>|<online>       (first chunk only, per peer)
- *   b|<bot_uuid>|<nick>|<version>|<server>|<started>|<variant>
- * The hub's variant is a line of its own, not a sixth h| field: a hub that
- * predates it reads everything after the version's '|' into the version
- * (roster_clean drops the '|'), which would read as "2.4.0c" and stall any
- * upgrade run waiting on "2.4.0".  Older hubs skip an unknown line, which is
- * also why g| and l| are lines of their own.  The b| variant can ride last
- * because older hubs split five fields and atoll() the start time, which
- * stops at the '|'.
- *
- * g| makes the gossip multi-hop: a hub that receives a frame it has not seen
- * (origin, gen, chunk) passes it on with ttl-1, so every hub hears every
- * other hub however the peers are wired.  l| is what lets a receiver draw
- * the mesh deeper than its own peers. */
-/* One gossip round, chunked.  `total` < 0 only counts the frames it would send;
- * otherwise it sends them, the frame numbered total-1 marked last.  Returns the
- * frames (to be) sent, or -1. */
-static int roster_round(hub_state_t *state, long long gen, int total,
-                        const hub_client_t *only) {
-  char frame[ROSTER_FRAME_BUDGET];
-  bool send = total >= 0;
-  int chunk = 0;
-  int offset = roster_frame_begin(state, frame, sizeof(frame), gen, chunk, total == 1);
-  if (offset < 0) return -1;
-  int rows = 0, frames = 0;
-
-  for (int i = 0; i < state->client_count; i++) {
-    hub_client_t *c = state->clients[i];
-    if (c->type != CLIENT_BOT || !c->authenticated || c->retiring) continue;
-
-    char nick[MAX_NICK];
-    bot_nick_from_config(state, c->id, nick, sizeof(nick));
-    /* + the i| and j| riders */
-    char row[TREE_ROW_MAX + CRON_STATUS_MAX + 48 + 128 + POOL_NET_NAME_MAX + CHAN_STATE_MAX + 48];
-    /* 7th field: when the bot linked to this hub; 8th: the bot's address as
-     * this hub sees it; 9th: its crontab status; 10th (phase 4): the bot's
-     * link-order counter (a hub that predates any of them stops reading before
-     * it). */
-    int rl = snprintf(row, sizeof(row), "b|%s|%s|%s|%s|%lld|%s|%lld|%s|%s|%llu\n", c->id,
-                      nick[0] ? nick : "-",
-                      c->bot_version[0] ? c->bot_version : "-",
-                      c->bot_server[0] ? c->bot_server : "-",
-                      (long long)c->bot_started,
-                      c->bot_variant[0] ? c->bot_variant : "-",
-                      (long long)c->connected_at, c->ip[0] ? c->ip : "-",
-                      c->bot_cron[0] ? c->bot_cron : "-",
-                      (unsigned long long)c->bot_link_ord);
-    if (rl <= 0 || rl >= (int)sizeof(row)) continue; /* unrepresentable row */
-    /* Server pool: the IRC link's entry and state, on the row's heels so a
-     * chunk never splits the two (an older hub skips the i| tag). */
-    if (c->bot_irc_link[0]) {
-      int il = snprintf(row + rl, sizeof(row) - (size_t)rl, "i|%s|%s|%s|%s|%s|\n", c->id,
-                        POOL_DEFAULT_NET, c->bot_irc_entry[0] ? c->bot_irc_entry : "-",
-                        c->bot_irc_link, c->bot_irc_network[0] ? c->bot_irc_network : "-");
-      if (il > 0 && il < (int)sizeof(row) - rl) rl += il;
-      else row[rl] = '\0';
-    }
-    /* bot show's channels line (an older hub skips the j| tag) */
-    if (c->bot_chan_state[0]) {
-      int jl = snprintf(row + rl, sizeof(row) - (size_t)rl, "j|%s|%s|\n", c->id, c->bot_chan_state);
-      if (jl > 0 && jl < (int)sizeof(row) - rl) rl += jl;
-      else row[rl] = '\0';
-    }
-
-    if (offset + rl >= (int)sizeof(frame) && rows > 0) { /* full: flush */
-      if (send) roster_send_to_peers(state, frame, offset, NULL, NULL, only);
-      frames++;
-      chunk++;
-      offset = roster_frame_begin(state, frame, sizeof(frame), gen, chunk, chunk == total - 1);
-      if (offset < 0) return -1;
-      rows = 0;
-    }
-    if (offset + rl >= (int)sizeof(frame)) continue; /* still won't fit */
-    memcpy(frame + offset, row, (size_t)rl);
-    offset += rl;
-    rows++;
-  }
-
-  /* Always send a final frame, even carrying no bots: the header doubles as
-   * this hub's liveness and uptime beacon, which is what lets a peer show an
-   * empty hub in the tree with a real uptime instead of a blank. */
-  if (rows > 0 || frames == 0) {
-    if (send) roster_send_to_peers(state, frame, offset, NULL, NULL, only);
-    frames++;
-  }
-  return frames;
-}
-
-/* Gossip the bots connected to THIS hub out to the peers, as one round: the
- * receivers drop this hub's bots the round no longer lists (see roster_round_done). */
-/* Test builds only: IRCHUB_TEST_LEGACY_ROSTER=off sends no legacy round, so a
- * suite run proves presence v2 carries everything on its own (G1). */
-static bool roster_legacy_off(void) {
-#ifdef IRC_TEST_HOOKS
-  const char *v = getenv("IRCHUB_TEST_LEGACY_ROSTER");
-  return v && strcmp(v, "off") == 0;
-#else
-  return false;
-#endif
-}
-
-static void hub_gossip_bot_roster(hub_state_t *state) {
-  if (state->peer_count == 0) return;
-  if (roster_legacy_off()) {
-    state->last_presence_gossip = time(NULL);
-    state->presence_event_due = false;
-    return;
-  }
-  time_t now = time(NULL);
-  /* Generations only ever grow, across restarts too (wall-clock based), so a
-   * receiver can tell a new round from a late copy of an old one. */
-  long long gen = (long long)now * 1000;
-  if (gen <= state->roster_gen) gen = state->roster_gen + 1;
-  state->roster_gen = gen;
-  int total = roster_round(state, gen, -1, NULL);
-  if (total > 0) roster_round(state, gen, total, NULL);
-  state->last_presence_gossip = now;
-  state->presence_event_due = false;
-}
-
-/* A peer link just authenticated: one round of our own, to it alone and past
- * the damping.  A hub that restarted knows nothing of us until our gossip
- * reaches it — not our bots, and not that we answer a roll call (k|), so its
- * upgrade gates would fall back to the gossip check for up to a full
- * BOT_PRESENCE_INTERVAL.  A fresh generation, so it relays and replaces like
- * any round; the other peers' damping clock is left alone. */
-void hub_roster_send_to_peer(hub_state_t *state, const hub_client_t *peer) {
-  if (!peer || peer->type != CLIENT_HUB || !peer->authenticated || roster_legacy_off()) return;
-  long long gen = (long long)time(NULL) * 1000;
-  if (gen <= state->roster_gen) gen = state->roster_gen + 1;
-  state->roster_gen = gen;
-  int total = roster_round(state, gen, -1, peer);
-  if (total > 0) roster_round(state, gen, total, peer);
-}
-
-/* Read the h| and g| lines of a roster frame without touching it.  Returns
- * true when the frame carries a g| relay line. */
-static bool roster_frame_peek(const char *payload, char *origin, size_t ocap,
-                              long long *started, long long *gen, int *chunk,
-                              int *ttl, bool *last) {
-  bool have_g = false;
-  origin[0] = '\0';
-  *started = 0;
-  *last = false;
-  for (const char *line = payload; line && *line;) {
-    const char *nl = strchr(line, '\n');
-    size_t len = nl ? (size_t)(nl - line) : strlen(line);
-    char buf[256];
-    if (len < sizeof(buf)) {
-      memcpy(buf, line, len);
-      buf[len] = '\0';
-      if (strncmp(buf, "h|", 2) == 0 && !origin[0]) {
-        char tmp[64] = "", st[24] = "";
-        if (wire_field(buf + 2, 0, tmp, sizeof(tmp)))
-          roster_clean(origin, ocap, tmp);
-        if (wire_field(buf + 2, 2, st, sizeof(st))) *started = atoll(st);
-      } else if (strncmp(buf, "g|", 2) == 0 && !have_g) {
-        char g[24] = "", c[12] = "", t[12] = "";
-        if (wire_field(buf + 2, 0, g, sizeof(g)) &&
-            wire_field(buf + 2, 1, c, sizeof(c)) &&
-            wire_field(buf + 2, 2, t, sizeof(t)) && g[0]) {
-          *gen = atoll(g);
-          *chunk = atoi(c);
-          *ttl = atoi(t);
-          char l[4] = "";
-          *last = wire_field(buf + 2, 3, l, sizeof(l)) && l[0] == '1';
-          have_g = true;
-        }
-      }
-    }
-    line = nl ? nl + 1 : NULL;
-  }
-  return have_g;
-}
-
-/* The same frame with its g| ttl replaced, for the next hop.  Returns the new
- * length, or -1. */
-static int roster_frame_rettl(const char *payload, char *out, int cap,
-                              long long gen, int chunk, int ttl, bool last) {
-  int off = 0;
-  for (const char *line = payload; line && *line;) {
-    const char *nl = strchr(line, '\n');
-    size_t len = nl ? (size_t)(nl - line) : strlen(line);
-    int w;
-    if (strncmp(line, "g|", 2) == 0)
-      w = snprintf(out + off, (size_t)(cap - off), "g|%lld|%d|%d|%d\n", gen, chunk, ttl,
-                   last ? 1 : 0);
-    else
-      w = snprintf(out + off, (size_t)(cap - off), "%.*s\n", (int)len, line);
-    if (w <= 0 || w >= cap - off) return -1;
-    off += w;
-    line = nl ? nl + 1 : NULL;
-  }
-  return off;
-}
-
-/* A hub told us which bots are on it — a peer about itself, or any hub
- * further out, relayed.  `from` is the peer link it arrived on. */
-static void process_bot_roster(hub_state_t *state, hub_client_t *from,
-                               char *payload) {
-  char hub_uuid[64] = "", hub_name[64] = "";
-  time_t now = time(NULL);
-  char *saveptr = NULL;
-
-  /* Relay bookkeeping first, on the untouched frame. */
-  char origin[64];
-  long long o_started = 0, gen = 0;
-  int chunk = 0, ttl = 0;
-  bool last = false;
-  bool relayable = roster_frame_peek(payload, origin, sizeof(origin),
-                                     &o_started, &gen, &chunk, &ttl, &last);
-  if (!origin[0] || strcmp(origin, "-") == 0) return;
-  if (state->hub_uuid[0] && strcmp(origin, state->hub_uuid) == 0)
-    return; /* our own gossip, back around a cycle */
-  mesh_hub_t *mh = mesh_hub_get(state, origin);
-  if (relayable && mh) {
-    /* A restarted origin starts its generations over from its clock, so a
-     * new start time resets the window rather than reading as stale. */
-    if (o_started > 0 && mh->started > 0 && (time_t)o_started != mh->started) {
-      mh->gen = -1;
-      mh->chunks_seen = 0;
-    }
-    if (gen < mh->gen) return; /* a late copy of an older round */
-    uint64_t bit = (chunk >= 0 && chunk < 64) ? (1ULL << chunk) : 0;
-    if (gen == mh->gen && (!bit || (mh->chunks_seen & bit))) return;
-    if (gen > mh->gen) {
-      mh->gen = gen;
-      mh->chunks_seen = 0;
-    }
-    mh->chunks_seen |= bit;
-  }
-  char *relay = NULL;
-  int relay_len = -1;
-  if (relayable && mh && ttl > 1 && ttl <= ROSTER_RELAY_HOPS) {
-    relay = malloc(ROSTER_FRAME_BUDGET + 64);
-    if (relay)
-      relay_len = roster_frame_rettl(payload, relay, ROSTER_FRAME_BUDGET + 64,
-                                     gen, chunk, ttl - 1, last);
-  }
-  /* G1: an origin whose v2 detail is current writes the view from its items
-   * (hub_roster_p2_detail); its legacy round is still relayed for 2.5.4 hubs
-   * and still refuses a direct peer below the floor, but writes nothing. */
-  bool v2 = hub_p2_detail_current(state, origin);
-  bool links_reset = false;
-  /* The link list this frame replaces: re-rendering every bot's tree is only
-   * worth it when the list really changed, not on every gossip round. */
-  mesh_link_t old_links[MAX_PEERS];
-  int old_link_count = -1;
-
-  for (char *line = strtok_r(payload, "\n", &saveptr); line;
-       line = strtok_r(NULL, "\n", &saveptr)) {
-    if (strncmp(line, "h|", 2) == 0) {
-      char *f1 = strchr(line + 2, '|');
-      if (!f1) continue;
-      *f1 = '\0';
-      char *f2 = strchr(f1 + 1, '|');
-      long long started = 0;
-      char hub_ver[ROSTER_VERSION_MAX + 1] = "";
-      if (f2) {
-        *f2 = '\0';
-        char *f3 = strchr(f2 + 1, '|');
-        if (f3) { *f3 = '\0'; roster_clean(hub_ver, sizeof(hub_ver), f3 + 1); }
-        started = atoll(f2 + 1);
-      }
-      roster_clean(hub_uuid, sizeof(hub_uuid), line + 2);
-      roster_clean(hub_name, sizeof(hub_name), f1 + 1);
-      if (!hub_uuid[0]) continue;
-      bool sane_start = started > 0 && (time_t)started <= now;
-      /* The header doubles as the remote hub's uptime and version beacon.
-       * Clamp rather than trust: a peer's clock skew would render as a
-       * negative uptime. */
-      if (!v2 && mh && strcmp(mh->uuid, hub_uuid) == 0) {
-        if (strcmp(mh->name, hub_name) != 0 ||
-            strcmp(mh->version, hub_ver) != 0 ||
-            (sane_start && mh->started != (time_t)started))
-          state->tree_dirty = true;
-        snprintf(mh->name, sizeof(mh->name), "%s", hub_name);
-        snprintf(mh->version, sizeof(mh->version), "%s", hub_ver);
-        if (sane_start) mh->started = (time_t)started;
-        mh->reported_at = now;
-      }
-      for (int p = 0; p < state->peer_count && !v2; p++) {
-        if (!state->peers[p].uuid[0] ||
-            strcmp(state->peers[p].uuid, hub_uuid) != 0)
-          continue;
-        if (sane_start && state->peers[p].remote_started != (time_t)started) {
-          state->peers[p].remote_started = (time_t)started;
-          state->tree_dirty = true;
-        }
-        if (strcmp(state->peers[p].remote_version, hub_ver) != 0) {
-          snprintf(state->peers[p].remote_version,
-                   sizeof(state->peers[p].remote_version), "%s", hub_ver);
-          state->tree_dirty = true;
-        }
-        break;
-      }
-      /* D4 of the 2.5.1 plan: a direct peer below MESH_MIN_VERSION loses
-       * its link once its own roster header names its version (relayed
-       * headers of hubs further away are only shown). */
-      if (hub_ver[0] && hub_update_version_cmp(hub_ver, MESH_MIN_VERSION) < 0 &&
-          strcmp(hub_uuid, upgrade_peer_uuid(state, from)) == 0) {
-        hub_log_warning("[MESH] Peer %s (%s) runs %s: link refused; upgrade it by "
-                        "hand to %s\n", hub_name, from->ip, hub_ver, MESH_MIN_VERSION);
-        from->refused = true;
-        free(relay);
-        return;
-      }
-      /* Review 6: every direct peer offers CMD_LINK_SEQ on connect. */
-      if (hub_ver[0] && !from->link_offered &&
-          strcmp(hub_uuid, upgrade_peer_uuid(state, from)) == 0) {
-        hub_log_warning("[MESH] Peer %s (%s) runs %s but never offered the sequenced link "
-                        "framing (a frame stripped on the way?): link dropped\n",
-                        hub_name, from->ip, hub_ver);
-        from->refused = true;
-        free(relay);
-        return;
-      }
-      /* Same authoritative signal the bots give through their presence: a
-       * hub node of a run we drive is done when it reappears in the gossip on
-       * the target version.  Its CMD_UPGRADE_RESULT can be lost — several
-       * hops more of it, now that a run reaches the whole mesh — but this
-       * gossip cannot, or the hub is not on the mesh at all.  Relayed gossip
-       * counts too: that is how a hub several hops out reports in.
-       * No roll-up here: a peer hub is never rolled up by a PREPARE from its
-       * neighbour.  A peer cannot tell a single-node roll-up PREPARE from a
-       * run's, so it would fan the frame out to the whole mesh — and every
-       * hub holding the plan would do the same to every other, which is the
-       * storm a hub-and-bot net produced. */
-      /* No variant here: it follows on the v| line, so a hub asked to switch
-       * build at the same version is proven by its RESULT alone. */
-      hub_upgrade_note_presence(state, hub_uuid, hub_ver, "");
-      continue;
-    }
-    if (strncmp(line, "v|", 2) == 0) {
-      /* The code base of the hub whose h| header this frame opened with. */
-      if (v2 || !hub_uuid[0] || strcmp(hub_uuid, "-") == 0) continue;
-      char hv[ROSTER_VARIANT_MAX + 1];
-      roster_clean(hv, sizeof(hv), line + 2);
-      if (mh && strcmp(mh->uuid, hub_uuid) == 0 && strcmp(mh->variant, hv) != 0) {
-        snprintf(mh->variant, sizeof(mh->variant), "%s", hv);
-        state->tree_dirty = true;
-      }
-      for (int p = 0; p < state->peer_count; p++) {
-        if (!state->peers[p].uuid[0] ||
-            strcmp(state->peers[p].uuid, hub_uuid) != 0)
-          continue;
-        if (strcmp(state->peers[p].remote_variant, hv) != 0) {
-          snprintf(state->peers[p].remote_variant,
-                   sizeof(state->peers[p].remote_variant), "%s", hv);
-          state->tree_dirty = true;
-        }
-        break;
-      }
-      continue;
-    }
-    if (strncmp(line, "c|", 2) == 0) {
-      /* The production crontab line of the hub whose h| header opened it. */
-      if (v2 || !mh || strcmp(mh->uuid, hub_uuid) != 0) continue;
-      char hc[CRON_STATUS_MAX + 1];
-      roster_clean(hc, sizeof(hc), line + 2);
-      if (strcmp(mh->cron, hc) != 0) {
-        snprintf(mh->cron, sizeof(mh->cron), "%s", hc);
-        state->tree_dirty = true;
-      }
-      continue;
-    }
-    if (strncmp(line, "k|", 2) == 0) continue; /* capabilities: every hub answers a roll call */
-    if (strncmp(line, "i|", 2) == 0) {
-      /* Server pool: a bot's IRC link, right after its b| row (upserted above). */
-      if (v2 || !hub_uuid[0] || strcmp(hub_uuid, "-") == 0) continue;
-      char bu[64] = "", ent[POOL_UUID_LEN + 2] = "", lk[POOL_LINK_WORD_MAX + 1] = "";
-      if (!wire_field(line + 2, 0, bu, sizeof(bu)) || !wire_field(line + 2, 2, ent, sizeof(ent)) ||
-          !wire_field(line + 2, 3, lk, sizeof(lk)))
-        continue;
-      if (!hub_pool_link_word_ok(lk) || (strcmp(ent, "-") != 0 && strlen(ent) != POOL_UUID_LEN))
-        continue;
-      for (int r = 0; r < state->roster_count; r++) {
-        bot_roster_t *e = &state->roster[r];
-        if (strcmp(e->bot_uuid, bu) != 0 || strcmp(e->hub_uuid, hub_uuid) != 0) continue;
-        roster_clean(e->irc_entry, sizeof(e->irc_entry), strcmp(ent, "-") ? ent : "");
-        snprintf(e->irc_link, sizeof(e->irc_link), "%s", lk);
-        /* field 4 (2.5.4): NETWORK=; absent or bad reads as unknown */
-        char nw[POOL_NET_NAME_MAX + 1] = ""; /* wire_field refuses a longer field */
-        bool has_nw = wire_field(line + 2, 4, nw, sizeof(nw)) && strcmp(nw, "-") != 0 &&
-                      pool_net_name_ok(nw);
-        snprintf(e->irc_network, sizeof(e->irc_network), "%s", has_nw ? nw : "");
-        break;
-      }
-      continue;
-    }
-    if (strncmp(line, "j|", 2) == 0) {
-      /* bot show's channels line, right after its b| row */
-      if (v2 || !hub_uuid[0] || strcmp(hub_uuid, "-") == 0) continue;
-      char bu[64] = "";
-      char *list = malloc(CHAN_STATE_MAX + 2);
-      if (!list) continue;
-      if (wire_field(line + 2, 0, bu, sizeof(bu)) &&
-          wire_field(line + 2, 1, list, CHAN_STATE_MAX + 2) && hub_chan_state_ok(list)) {
-        for (int r = 0; r < state->roster_count; r++) {
-          bot_roster_t *e = &state->roster[r];
-          if (strcmp(e->bot_uuid, bu) != 0 || strcmp(e->hub_uuid, hub_uuid) != 0) continue;
-          snprintf(e->chan_state, sizeof(e->chan_state), "%s", list);
-          break;
-        }
-      }
-      free(list);
-      continue;
-    }
-    if (strncmp(line, "l|", 2) == 0) {
-      /* The origin's peer links, first chunk of a round only: the list
-       * replaces what we had, so a link it dropped disappears. */
-      if (v2 || !relayable || chunk != 0 || !mh || strcmp(mh->uuid, hub_uuid) != 0)
-        continue;
-      if (!links_reset) {
-        old_link_count = mh->have_links ? mh->link_count : -1;
-        if (old_link_count > 0)
-          memcpy(old_links, mh->links, sizeof(mesh_link_t) * (size_t)old_link_count);
-        mh->link_count = 0;
-        mh->have_links = true;
-        mh->links_at = now;
-        links_reset = true;
-      }
-      char lu[64] = "", ln[64] = "", lo[4] = "";
-      if (!wire_field(line + 2, 0, lu, sizeof(lu)) ||
-          !wire_field(line + 2, 1, ln, sizeof(ln)) ||
-          !wire_field(line + 2, 2, lo, sizeof(lo)))
-        continue;
-      if (mh->link_count >= MAX_PEERS) continue;
-      mesh_link_t *L = &mh->links[mh->link_count];
-      roster_clean(L->uuid, sizeof(L->uuid), lu);
-      if (!L->uuid[0]) continue;
-      roster_clean(L->name, sizeof(L->name), ln);
-      L->online = lo[0] == '1';
-      mh->link_count++;
-      continue;
-    }
-    if (v2 || strncmp(line, "b|", 2) != 0) continue;
-    /* A row before its header has no hub to hang off — ignore it rather than
-     * guess, so a malformed frame cannot graft bots onto the wrong branch. */
-    if (!hub_uuid[0] || strcmp(hub_uuid, "-") == 0) continue;
-    /* Never let a peer report bots as belonging to US: our own branch is
-     * built from our live client list and nothing else. */
-    if (state->hub_uuid[0] && strcmp(hub_uuid, state->hub_uuid) == 0) continue;
-
-    /* Five fields from any hub; a sixth (the bot's code base), a seventh
-     * (when it linked to that hub) and an eighth (its address) from one that
-     * knows them. */
-    char *fields[10] = {NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
-    char *cur = line + 2;
-    int n = 0;
-    while (n < 10) {
-      fields[n++] = cur;
-      char *sep = strchr(cur, '|');
-      if (!sep) break;
-      *sep = '\0';
-      cur = sep + 1;
-    }
-    if (n < 5 || !fields[0] || !fields[0][0]) continue;
-
-    bot_roster_t e;
-    memset(&e, 0, sizeof(e));
-    snprintf(e.hub_uuid, sizeof(e.hub_uuid), "%s", hub_uuid);
-    snprintf(e.hub_name, sizeof(e.hub_name), "%s",
-             hub_name[0] ? hub_name : hub_uuid);
-    roster_clean(e.bot_uuid, sizeof(e.bot_uuid), fields[0]);
-    if (!e.bot_uuid[0]) continue;
-    if (strcmp(fields[1], "-") != 0) roster_clean(e.nick, sizeof(e.nick), fields[1]);
-    if (strcmp(fields[2], "-") != 0) roster_clean(e.version, sizeof(e.version), fields[2]);
-    if (strcmp(fields[3], "-") != 0) roster_clean(e.server, sizeof(e.server), fields[3]);
-    if (n >= 6 && strcmp(fields[5], "-") != 0)
-      roster_clean(e.variant, sizeof(e.variant), fields[5]);
-    if (n >= 9 && strcmp(fields[8], "-") != 0)
-      roster_clean(e.cron, sizeof(e.cron), fields[8]);
-    long long started = atoll(fields[4]);
-    /* Clamp a peer's clock skew rather than trusting it: a future start time
-     * would render as a negative uptime. */
-    e.connected_at = (started > 0 && (time_t)started <= now) ? (time_t)started : 0;
-    if (n >= 7) {
-      long long since = atoll(fields[6]);
-      e.link_since = (since > 0 && (time_t)since <= now) ? (time_t)since : 0;
-    }
-    if (n >= 10 && fields[9][0]) {
-      char *end = NULL;
-      errno = 0;
-      unsigned long long v = strtoull(fields[9], &end, 10);
-      if (!errno && end && !*end && end != fields[9]) e.link_ord = (uint64_t)v;
-    }
-    /* Display only, but still a peer's word: an IPv4/IPv6 literal or nothing. */
-    if (n >= 8 && fields[7][0] && strcmp(fields[7], "-") != 0 &&
-        strlen(fields[7]) <= ROSTER_IP_MAX &&
-        strspn(fields[7], "0123456789abcdefABCDEF:.") == strlen(fields[7]))
-      snprintf(e.ip, sizeof(e.ip), "%s", fields[7]);
-    e.reported_at = now;
-    e.gen = relayable && mh && strcmp(hub_uuid, origin) == 0 ? gen : 0;
-    roster_upsert(state, &e);
-  }
-  if (!v2 && relayable && mh && last) roster_round_done(state, mh, chunk);
-
-  if (links_reset && !mesh_links_equal(old_links, old_link_count, mh->links,
-                                        mh->link_count))
-    state->tree_dirty = true;
-
-  /* Pass it on after applying it, so the split horizon uses the links this
-   * very frame just reported. */
-  if (relay && relay_len > 0)
-    roster_send_to_peers(state, relay, relay_len, from, mh, NULL);
-  free(relay);
 }
 
 /* One hub node of the tree while it is being laid out. */
@@ -3561,7 +2945,7 @@ static int hub_build_tree(hub_state_t *state, char *buf, int max_len) {
    * count and never looks past it.  The old uptime field is always 0: a tree
    * that says the same thing is then the same bytes, and an unchanged tree is
    * not pushed again (hub_push_tree_to_bots). */
-  written = snprintf(buf, (size_t)max_len, "H|0|%s|%s|1|0|%s|%s|%lld|%s\n",
+  written = usnprintf(buf, (size_t)max_len, "H|0|%s|%s|1|0|%s|%s|%lld|%s\n",
                      state->hub_friendly_name[0] ? state->hub_friendly_name
                                                  : "hub",
                      state->hub_uuid[0] ? state->hub_uuid : "-",
@@ -3585,7 +2969,7 @@ static int hub_build_tree(hub_state_t *state, char *buf, int max_len) {
     if (!tree_uset_add(listed, c->id, -1)) continue;
     char nick[MAX_NICK];
     bot_nick_from_config(state, c->id, nick, sizeof(nick));
-    written = snprintf(buf + offset, (size_t)(max_len - offset),
+    written = usnprintf(buf + offset, (size_t)(max_len - offset),
                        "B|1|%s|%s|%s|%s|0|%s|%lld|%s\n",
                        nick[0] ? nick : "-", c->id,
                        c->bot_version[0] ? c->bot_version : "-",
@@ -3611,7 +2995,7 @@ static int hub_build_tree(hub_state_t *state, char *buf, int max_len) {
   int nth = 0;
   for (int p = 0; p < state->peer_count && nth < TREE_HUBS; p++) {
     hub_peer_config_t *peer = &state->peers[p];
-    snprintf(th[nth].uuid, sizeof(th[nth].uuid), "%s",
+    usnprintf(th[nth].uuid, sizeof(th[nth].uuid), "%s",
              peer->uuid[0] ? peer->uuid : "-");
     roster_clean(th[nth].name, sizeof(th[nth].name),
                  peer->friendly_name[0] ? peer->friendly_name : peer->ip);
@@ -3631,7 +3015,7 @@ static int hub_build_tree(hub_state_t *state, char *buf, int max_len) {
         if (L->online != (pass == 0) ||
             tree_hub_placed(state, th, nth, L->uuid))
           continue;
-        snprintf(th[nth].uuid, sizeof(th[nth].uuid), "%s", L->uuid);
+        usnprintf(th[nth].uuid, sizeof(th[nth].uuid), "%s", L->uuid);
         const mesh_hub_t *lh = mesh_hub_find(state, L->uuid);
         roster_clean(th[nth].name, sizeof(th[nth].name),
                      lh && lh->name[0] ? lh->name : L->name);
@@ -3668,7 +3052,7 @@ static int hub_build_tree(hub_state_t *state, char *buf, int max_len) {
       if (!ver[0]) ver = mh->version;
       if (!var[0]) var = mh->variant;
     }
-    written = snprintf(buf + offset, (size_t)(max_len - offset),
+    written = usnprintf(buf + offset, (size_t)(max_len - offset),
                        "H|%d|%s|%s|%d|0|%s|%s|%lld|%s\n", th[i].depth,
                        th[i].name[0] ? th[i].name : "peer",
                        puuid[0] ? puuid : "-", th[i].online ? 1 : 0,
@@ -3684,7 +3068,7 @@ static int hub_build_tree(hub_state_t *state, char *buf, int max_len) {
         if (hub_p2_hub_gone(state, puuid)) break; /* unreachable now: hide at once */
         if (max_len - offset <= TREE_ROW_MAX) break;
         if (!tree_uset_add(listed, e->bot_uuid, -1)) continue;
-        written = snprintf(buf + offset, (size_t)(max_len - offset),
+        written = usnprintf(buf + offset, (size_t)(max_len - offset),
                            "B|%d|%s|%s|%s|%s|0|%s|%lld|%s\n", th[i].depth + 1,
                            e->nick[0] ? e->nick : "-", e->bot_uuid,
                            e->version[0] ? e->version : "-",
@@ -3728,7 +3112,7 @@ static int hub_build_tree(hub_state_t *state, char *buf, int max_len) {
         roster_clean(nick, sizeof(nick), b->entries[k].value);
       }
     }
-    written = snprintf(buf + offset, (size_t)(max_len - offset), "D|%s|%s|%lld\n",
+    written = usnprintf(buf + offset, (size_t)(max_len - offset), "D|%s|%s|%lld\n",
                        nick[0] ? nick : "-", b->uuid, (long long)last_seen);
     if (written < 0 || written >= max_len - offset) break;
     offset += written;
@@ -3821,7 +3205,7 @@ static int hub_build_tree_delta(const char *oldt, int oldlen, const char *newt, 
   int no = tree_parse_rows(oldt, oldlen, oldr, MAX_TREE_ROWS);
   int nn = tree_parse_rows(newt, newlen, newr, MAX_TREE_ROWS);
   if (!tree_rows_keyed(oldr, no, oldk) || !tree_rows_keyed(newr, nn, newk)) goto done;
-  o = snprintf(out, (size_t)outcap, "%016llx\n", (unsigned long long)fnv);
+  o = usnprintf(out, (size_t)outcap, "%016llx\n", (unsigned long long)fnv);
   bool ok = o > 0 && o < outcap;
   /* The deletions, and `w` = the old rows that stay (in order). */
   int nw = 0;
@@ -3830,7 +3214,7 @@ static int hub_build_tree_delta(const char *oldt, int oldlen, const char *newt, 
       w[nw++] = oldr[i];
       continue;
     }
-    int wr = snprintf(out + o, (size_t)(outcap - o), "-|%s\n", oldr[i].uuid);
+    int wr = usnprintf(out + o, (size_t)(outcap - o), "-|%s\n", oldr[i].uuid);
     if (wr < 0 || wr >= outcap - o) ok = false;
     else o += wr;
   }
@@ -3842,7 +3226,7 @@ static int hub_build_tree_delta(const char *oldt, int oldlen, const char *newt, 
         memcmp(w[j].line, newr[j].line, (size_t)newr[j].len) == 0)
       continue;
     const char *anchor = j == 0 ? "^" : newr[j - 1].uuid;
-    int wr = snprintf(out + o, (size_t)(outcap - o), "+|%s|%.*s\n", anchor, newr[j].len,
+    int wr = usnprintf(out + o, (size_t)(outcap - o), "+|%s|%.*s\n", anchor, newr[j].len,
                       newr[j].line);
     if (wr < 0 || wr >= outcap - o) {
       ok = false;
@@ -3895,7 +3279,7 @@ void hub_bot_ping_payload(const hub_state_t *state, const hub_client_t *c, char 
   size_t at = 0;
   if (state->tree_last && state->tree_last_len > 0 &&
       c->tree_sent_valid && c->tree_sent_seq == state->tree_seq && !tree_frame_queued(c)) {
-    int n = snprintf(out, cap, "t|%016llx", (unsigned long long)state->tree_last_fnv);
+    int n = usnprintf(out, cap, "t|%016llx", (unsigned long long)state->tree_last_fnv);
     if (n < 0 || (size_t)n >= cap) {
       out[0] = '\0';
       return;
@@ -3905,7 +3289,7 @@ void hub_bot_ping_payload(const hub_state_t *state, const hub_client_t *c, char 
   if (c->cfg_base && !c->cfg_queued && !c->cfg_owed) {
     char hex[CFGD_HASH_HEX + 1];
     cfg_hex(c->cfg_base_hash, hex);
-    int n = snprintf(out + at, cap - at, "%sc|%s", at ? "\n" : "", hex);
+    int n = usnprintf(out + at, cap - at, "%sc|%s", at ? "\n" : "", hex);
     if (n < 0 || (size_t)n >= cap - at) out[at] = '\0';
   }
 }
@@ -3930,7 +3314,7 @@ static void hub_send_whole_tree(hub_state_t *state, hub_client_t *c, const char 
   c->tree_sent_valid = true;
   c->tree_sent_seq = seq;
   char coalesce[160];
-  snprintf(coalesce, sizeof(coalesce), "%s|bot_tree|%s", state->hub_uuid, c->id);
+  usnprintf(coalesce, sizeof(coalesce), "%s|bot_tree|%s", state->hub_uuid, c->id);
   queued_msg_set_coalesce(m, state->hub_uuid, hub_next_lamport_seq(state), coalesce);
   if (!peer_enqueue(c, m)) {
     c->tree_sent_valid = false;
@@ -4032,66 +3416,27 @@ static void hub_tree_pull(hub_state_t *state, hub_client_t *c) {
   state->tree_dirty = true;
 }
 
-/* How long event gossip holds after `burst` event gossips in a row: 1, 2, 4, 8, 16,
- * then PRESENCE_HOLD_MAX seconds. */
-int hub_presence_hold(int burst) {
-  if (burst < 0) burst = 0;
-  if (burst >= 5) return PRESENCE_HOLD_MAX;
-  int hold = 1 << burst;
-  return hold > PRESENCE_HOLD_MAX ? PRESENCE_HOLD_MAX : hold;
-}
-
-/* A bot linked or left, or a peer link changed: gossip it as soon as the damping
- * allows (hub_presence_tick). */
-void hub_presence_event(hub_state_t *state) { state->presence_event_due = true; }
-
 void hub_presence_tick(hub_state_t *state, time_t now) {
   if (state->hub_started == 0) state->hub_started = now;
 
   hub_roster_expire(state, now);
   hub_p2_tick(state); /* presence v2 records, reachability (phase 1) */
 
-  /* A peer link that came up or went down is news for everyone's tree and for
-   * every forwarder's split horizon (hub_broadcast_sync_to_peers): gossip it
-   * now rather than on the next interval. */
+  /* A peer link that came up or went down is news for everyone's tree (the
+   * presence v2 items carry it within P2_DREFRESH_MS). */
   uint32_t mask = 0;
   for (int p = 0; p < state->peer_count && p < MAX_PEERS; p++)
     if (peer_is_linked(state, &state->peers[p])) mask |= 1u << p;
-  if (mask != state->gossip_link_mask) {
+  if (mask != state->link_mask) {
     /* A link went down: see SYNC_RESYNC_AFTER_LINK_LOSS. */
-    if (state->gossip_link_mask & ~mask)
+    if (state->link_mask & ~mask)
       state->resync_due_at = now + SYNC_RESYNC_AFTER_LINK_LOSS;
-    state->gossip_link_mask = mask;
-    hub_presence_event(state);
-    /* Once more shortly: the first round can go out on a duplicate link the far
-     * end then closes (both ends dialled). */
-    state->gossip_again_at = now + PRESENCE_LINK_REGOSSIP;
+    state->link_mask = mask;
     state->tree_dirty = true;
-  }
-  if (state->gossip_again_at && now >= state->gossip_again_at) {
-    state->gossip_again_at = 0;
-    hub_presence_event(state);
   }
   if (state->resync_due_at && now >= state->resync_due_at) {
     state->resync_due_at = 0;
     hub_request_sync_from_peers(state);
-  }
-
-  /* Presence v2 runs alongside today's rounds for one release (plan §8.4):
-   * v2 gossips who is where, these rounds keep carrying it too and the roster
-   * details (nick, version, capabilities) on their own cadence. */
-  int round = BOT_PRESENCE_INTERVAL;
-  if (now - state->last_presence_gossip >= round) {
-    hub_gossip_bot_roster(state);
-  } else if (state->presence_event_due && now >= state->presence_hold_until) {
-    hub_gossip_bot_roster(state);
-    /* Damping: an event gossip close on the last one doubles the next hold. */
-    state->presence_burst = state->presence_last_event &&
-                                    now - state->presence_last_event < PRESENCE_FLAP_WINDOW
-                                ? state->presence_burst + 1
-                                : 0;
-    state->presence_last_event = now;
-    state->presence_hold_until = now + hub_presence_hold(state->presence_burst);
   }
 
   /* Pulls held by the TREE_PULL_MIN_GAP throttle, once the gap is over. */
@@ -4121,18 +3466,9 @@ void hub_presence_tick(hub_state_t *state, time_t now) {
   }
 }
 
-/* The opcode a config broadcast goes to peer `c` under: CMD_PEER_BCAST when
- * its gossip shows it knows the opcode (it sends l| lines), else the
- * CMD_PEER_SYNC every hub understands. */
-static uint8_t sync_bcast_opcode(hub_state_t *state, const hub_client_t *c) {
-  const char *cu = upgrade_peer_uuid(state, c);
-  const mesh_hub_t *mh = cu[0] ? mesh_hub_find(state, cu) : NULL;
-  return (mh && mh->have_links) ? CMD_PEER_BCAST : CMD_PEER_SYNC;
-}
-
 /* The mesh-map record of the peer on `from_fd`, if its link report is fresh
  * enough to trust for a split horizon (sent the moment a link changes,
- * refreshed every BOT_PRESENCE_INTERVAL), else NULL. */
+ * refreshed every P2_DOVERLAY_MS from its presence items), else NULL. */
 static const mesh_hub_t *split_horizon_sender(hub_state_t *state, int from_fd) {
   for (int i = 0; i < state->client_count; i++) {
     hub_client_t *c = state->clients[i];
@@ -4264,7 +3600,7 @@ static void sync_trace_first(char *out, size_t size, const char *payload) {
 static void sync_trace_name(char *list, size_t size, const hub_client_t *c) {
   size_t o = strlen(list);
   if (o < size)
-    snprintf(list + o, size - o, "%s%s", o ? ", " : "", c->id[0] ? c->id : c->ip);
+    usnprintf(list + o, size - o, "%s%s", o ? ", " : "", c->id[0] ? c->id : c->ip);
 }
 
 /* One config payload to every authenticated peer except `exclude_fd`.
@@ -4281,7 +3617,7 @@ static void sync_send_to_peers(hub_state_t *state, const char *payload,
     return;
 
   /* The sender's links, if we may trust them: its report is fresh (sent the
-   * moment a link changes, refreshed every BOT_PRESENCE_INTERVAL).  A peer it
+   * moment a link changes, refreshed every P2_DOVERLAY_MS).  A peer it
    * is linked to right now got this frame from it directly.  A copy lost to a
    * link that dropped in the moment before its gossip said so is what the
    * resync after a link loss (SYNC_RESYNC_AFTER_LINK_LOSS) and the periodic
@@ -4304,7 +3640,7 @@ static void sync_send_to_peers(hub_state_t *state, const char *payload,
       sync_trace_name(to, sizeof(to), c);
     else
       sync_trace_name(held, sizeof(held), c);
-    hub_peer_enqueue_sync(state, c, sync_bcast_opcode(state, c), lane, payload, coalesce, seq);
+    hub_peer_enqueue_sync(state, c, CMD_PEER_BCAST, lane, payload, coalesce, seq);
   }
   if (skipped)
     hub_log_debug("[MESH] Forward skipped %d peer(s) the sender reaches itself\n",
@@ -4383,7 +3719,7 @@ void hub_anti_entropy_round(hub_state_t *state, const char *full) {
       sd_send(c, dg);
       g_hub_stats.sd_tx++;
     } else {
-      hub_peer_enqueue_sync(state, c, sync_bcast_opcode(state, c), lane, full, NULL, 0);
+      hub_peer_enqueue_sync(state, c, CMD_PEER_BCAST, lane, full, NULL, 0);
     }
   }
   free(dg);
@@ -4402,7 +3738,7 @@ static bool sd_note_stuck(hub_state_t *state, hub_client_t *c, char bad[][SDG_KI
     for (int i = 0; i < c->sd_stuck_n; i++)
       if (strcmp(c->sd_stuck[i].kind, bad[b]) == 0) n = c->sd_stuck[i].n + 1;
     if (keep >= SYNC_DIGEST_KINDS_MAX) break;
-    snprintf(c->sd_stuck[keep].kind, sizeof(c->sd_stuck[keep].kind), "%s", bad[b]);
+    usnprintf(c->sd_stuck[keep].kind, sizeof(c->sd_stuck[keep].kind), "%s", bad[b]);
     c->sd_stuck[keep].n = n;
     keep++;
     if (n >= SYNC_DIGEST_STUCK && !stuck) {
@@ -4465,10 +3801,10 @@ static void process_sync_digest(hub_state_t *state, hub_client_t *peer, const ch
     sd_push(state, peer, full, kinds, nb, false);
     char *pull = malloc(SYNC_DIGEST_MAX);
     if (pull) {
-      size_t at = (size_t)snprintf(pull, SYNC_DIGEST_MAX, "r|");
+      size_t at = (size_t)usnprintf(pull, SYNC_DIGEST_MAX, "r|");
       for (int i = 0; i < nb; i++)
-        at += (size_t)snprintf(pull + at, SYNC_DIGEST_MAX - at, "%s%s", i ? "," : "", kinds[i]);
-      snprintf(pull + at, SYNC_DIGEST_MAX - at, "\n");
+        at += (size_t)usnprintf(pull + at, SYNC_DIGEST_MAX - at, "%s%s", i ? "," : "", kinds[i]);
+      usnprintf(pull + at, SYNC_DIGEST_MAX - at, "\n");
       sd_send(peer, pull);
       free(pull);
     }
@@ -4594,7 +3930,7 @@ static void config_push_sync(hub_state_t *state, char *buf, int *off,
   char line[MAX_BUFFER / 8];  /* longest record line (B|) is < 1.1 KB */
   va_list ap;
   va_start(ap, fmt);
-  int w = vsnprintf(line, sizeof(line), fmt, ap);
+  int w = vusnprintf(line, sizeof(line), fmt, ap);
   va_end(ap);
   if (w <= 0 || w >= (int)sizeof(line)) return;  /* bounded fields: never */
   if (*off + w >= MAX_BUFFER) {
@@ -4651,7 +3987,7 @@ static void bot_hl_store(hub_state_t *state, hub_client_t *client, const char *v
   long long ts = (long long)hub_lww_next_ts(cur ? cur->timestamp : 0);
   if (!hub_storage_update_entry(state, client->id, "hl", v, "", "", (time_t)ts)) return;
   char line[HK_LINE_MAX + 8];
-  int n = snprintf(line, sizeof(line), "b|%s|hl|%s|%lld\n", client->id, v, ts);
+  int n = usnprintf(line, sizeof(line), "b|%s|hl|%s|%lld\n", client->id, v, ts);
   if (n > 0 && (size_t)n < sizeof(line)) hub_broadcast_sync_to_peers(state, line, client->fd);
   state->config_dirty = true;
 }
@@ -4781,7 +4117,7 @@ static void process_bot_config_push(hub_state_t *state, hub_client_t *client,
   }
 
   char work_buf[MAX_BUFFER];
-  snprintf(work_buf, sizeof(work_buf), "%s", payload);
+  usnprintf(work_buf, sizeof(work_buf), "%s", payload);
 
   char *saveptr;
   char *line = strtok_r(work_buf, "\n", &saveptr);
@@ -4872,22 +4208,22 @@ static void process_bot_config_push(hub_state_t *state, hub_client_t *client,
       int parsed;
 
       /* Try new 5-field: chan|key|modes|op|ts */
-      parsed = sscanf(data, "%64[^|]|%30[^|]|%d|%7[^|]|%lld",
+      parsed = usscanf(data, "%64[^|]|%30[^|]|%d|%7[^|]|%lld",
                       chan, key, &modes_val, op, &ts);
       if (parsed < 5) {
         /* Try new 5-field without key: chan||modes|op|ts */
         modes_val = 0;
-        parsed = sscanf(data, "%64[^|]||%d|%7[^|]|%lld",
+        parsed = usscanf(data, "%64[^|]||%d|%7[^|]|%lld",
                         chan, &modes_val, op, &ts);
         if (parsed >= 4) {
           key[0] = '\0';
         } else {
           /* Old 4-field: chan|key|op|ts */
           modes_val = 0;
-          parsed = sscanf(data, "%64[^|]|%30[^|]|%7[^|]|%lld",
+          parsed = usscanf(data, "%64[^|]|%30[^|]|%7[^|]|%lld",
                           chan, key, op, &ts);
           if (parsed < 3) {
-            parsed = sscanf(data, "%64[^|]||%7[^|]|%lld", chan, op, &ts);
+            parsed = usscanf(data, "%64[^|]||%7[^|]|%lld", chan, op, &ts);
             key[0] = '\0';
           }
         }
@@ -4906,9 +4242,9 @@ static void process_bot_config_push(hub_state_t *state, hub_client_t *client,
         /* Build extra as "key|modes" so storage value = "chan|key|modes|op" */
         char extra[80];
         if (key[0])
-          snprintf(extra, sizeof(extra), "%s|%d", key, modes_val);
+          usnprintf(extra, sizeof(extra), "%s|%d", key, modes_val);
         else
-          snprintf(extra, sizeof(extra), "|%d", modes_val);
+          usnprintf(extra, sizeof(extra), "|%d", modes_val);
 
         bool accepted = hub_storage_update_global_entry(state, "c", chan, extra, op, ts);
         hub_log_debug("[HUB] Channel %s: ts=%lld op=%s modes=%d -> %s\n",
@@ -4979,9 +4315,9 @@ static void process_bot_config_push(hub_state_t *state, hub_client_t *client,
         if (p1&&p2&&p3&&p4) {
           char uuid[37], mask_s[MAX_MASK_LEN], act[8];
           long long last_used, ts;
-          snprintf(uuid,   sizeof(uuid),   "%.*s",(int)(p1-data),data);
-          snprintf(mask_s, sizeof(mask_s), "%.*s",(int)(p2-p1-1),p1+1);
-          snprintf(act,    sizeof(act),    "%.*s",(int)(p3-p2-1),p2+1);
+          usnprintf(uuid,   sizeof(uuid),   "%.*s",(int)(p1-data),data);
+          usnprintf(mask_s, sizeof(mask_s), "%.*s",(int)(p2-p1-1),p1+1);
+          usnprintf(act,    sizeof(act),    "%.*s",(int)(p3-p2-1),p2+1);
           last_used = atoll(p3+1);
           ts        = atoll(p4+1);
           bool is_active = (strncmp(act,"add",3)==0);
@@ -4998,8 +4334,8 @@ static void process_bot_config_push(hub_state_t *state, hub_client_t *client,
               (is_active || !hub_purge_floor_blocks(state, (time_t)ts))) {
             found_m = &state->mask_records[state->mask_record_count++];
             memset(found_m,0,sizeof(*found_m));
-            snprintf(found_m->uuid,sizeof(found_m->uuid),"%s",uuid);
-            snprintf(found_m->mask,sizeof(found_m->mask),"%s",mask_s);
+            usnprintf(found_m->uuid,sizeof(found_m->uuid),"%s",uuid);
+            usnprintf(found_m->mask,sizeof(found_m->mask),"%s",mask_s);
           }
           if (found_m && hub_lww_accepts(ts, is_active, found_m->timestamp,
                                          found_m->is_active)) {
@@ -5034,17 +4370,17 @@ static void process_bot_config_push(hub_state_t *state, hub_client_t *client,
             (in.is_active || !hub_purge_floor_blocks(state, in.timestamp))) {
           found_u = &state->user_records[state->user_record_count++];
           memset(found_u, 0, sizeof(*found_u));
-          snprintf(found_u->uuid, sizeof(found_u->uuid), "%s", in.uuid);
+          usnprintf(found_u->uuid, sizeof(found_u->uuid), "%s", in.uuid);
         }
         if (found_u && hub_lww_accepts(in.timestamp, in.is_active,
                                        found_u->timestamp, found_u->is_active)) {
-          snprintf(found_u->name, sizeof(found_u->name), "%s", in.name);
+          usnprintf(found_u->name, sizeof(found_u->name), "%s", in.name);
           found_u->type      = type;
           found_u->is_active = in.is_active;
           if (in.last_seen > found_u->last_seen) found_u->last_seen = in.last_seen;
           found_u->timestamp = in.timestamp;
           if (in.has_pubkey) {
-            snprintf(found_u->pubkey_b64, sizeof(found_u->pubkey_b64), "%s",
+            usnprintf(found_u->pubkey_b64, sizeof(found_u->pubkey_b64), "%s",
                      in.pubkey_b64);
             found_u->has_pubkey = true;
           }
@@ -5063,7 +4399,7 @@ static void process_bot_config_push(hub_state_t *state, hub_client_t *client,
       // Hostmask: h|nick!user@host|timestamp
       char hostmask[256];
       long long ts;
-      if (sscanf(data, "%255[^|]|%lld", hostmask, &ts) == 2) {
+      if (usscanf(data, "%255[^|]|%lld", hostmask, &ts) == 2) {
         bool accepted = hub_storage_update_entry(state, client->id, "h", hostmask, "", "", ts);
         hub_log_debug("[HUB] Hostmask %s: ts=%lld -> %s\n", hostmask, ts, accepted ? "ACCEPTED" : "REJECTED");
         if (accepted) {
@@ -5080,7 +4416,7 @@ static void process_bot_config_push(hub_state_t *state, hub_client_t *client,
       /* %31 not %32: a 32-char field + NUL would write 33 bytes into nick[32]
        * (1-byte stack overflow).  Reachable by any authenticated bot via an
        * 'n|' config-push record. */
-      if (sscanf(data, "%31[^|]|%lld", nick, &ts) == 2) {
+      if (usscanf(data, "%31[^|]|%lld", nick, &ts) == 2) {
         bool accepted = hub_storage_update_entry(state, client->id, "n", nick, "", "", ts);
         hub_log_debug("[HUB] Nick %s: ts=%lld -> %s\n", nick, ts, accepted ? "ACCEPTED" : "REJECTED");
         if (accepted) {
@@ -5157,7 +4493,7 @@ void hub_generate_sync_packet(hub_state_t *state, char *buffer, int max_len) {
       break;
 
     // Format: key|value|timestamp (same as config file format)
-    written = snprintf(buffer + offset, (size_t)(max_len - offset), "%s|%s|%ld\n",
+    written = usnprintf(buffer + offset, (size_t)(max_len - offset), "%s|%s|%ld\n",
                        e->key, e->value, (long)e->timestamp);
     if (written < 0 || written >= (max_len - offset))
       break;
@@ -5180,7 +4516,7 @@ void hub_generate_sync_packet(hub_state_t *state, char *buffer, int max_len) {
   for (int i = 0; i < state->mask_record_count; i++) {
     hub_mask_record_t *m = &state->mask_records[i];
     if (max_len - offset <= 1) break;
-    written = snprintf(buffer + offset, (size_t)(max_len - offset),
+    written = usnprintf(buffer + offset, (size_t)(max_len - offset),
                        "m|%s|%s|%s|%ld|%ld\n",
                        m->uuid, m->mask,
                        m->is_active ? "add" : "del",
@@ -5194,7 +4530,7 @@ void hub_generate_sync_packet(hub_state_t *state, char *buffer, int max_len) {
 
   /* Include network opt flag string (peers must converge on this). */
   if (max_len - offset > 1 && state->opt_flags_ts > 0) {
-    written = snprintf(buffer + offset, (size_t)(max_len - offset), "opt|%s|%ld\n",
+    written = usnprintf(buffer + offset, (size_t)(max_len - offset), "opt|%s|%ld\n",
                        state->opt_flags[0] ? state->opt_flags : "",
                        (long)state->opt_flags_ts);
     if (written > 0 && written < (max_len - offset)) offset += written;
@@ -5216,11 +4552,11 @@ void hub_generate_sync_packet(hub_state_t *state, char *buffer, int max_len) {
 
       // Special handling for "seen" and "t" - omit value field
       if (strcmp(b->entries[j].key, "seen") == 0 || strcmp(b->entries[j].key, "t") == 0) {
-        written = snprintf(buffer + offset, (size_t)(max_len - offset), "b|%s|%s|%ld\n",
+        written = usnprintf(buffer + offset, (size_t)(max_len - offset), "b|%s|%s|%ld\n",
                            b->uuid, b->entries[j].key,
                            (long)b->entries[j].timestamp);
       } else {
-        written = snprintf(buffer + offset, (size_t)(max_len - offset), "b|%s|%s|%s|%ld\n",
+        written = usnprintf(buffer + offset, (size_t)(max_len - offset), "b|%s|%s|%s|%ld\n",
                            b->uuid, b->entries[j].key, b->entries[j].value,
                            (long)b->entries[j].timestamp);
       }
@@ -5256,7 +4592,7 @@ static bool store_global_entry_raw(hub_state_t *state, const char *key,
     config_entry_t *g = &state->global_entries[i];
     /* A channel keeps the spelling of its first writer (D39). */
     char norm[sizeof(g->value)];
-    snprintf(norm, sizeof(norm), "%s", value);
+    usnprintf(norm, sizeof(norm), "%s", value);
     if (strcmp(key, "c") == 0) {
       const char *bar = strchr(value, '|');
       size_t sl = strcspn(g->value, "|");
@@ -5267,7 +4603,7 @@ static bool store_global_entry_raw(hub_state_t *state, const char *key,
     }
     if (hub_lww_accepts(ts, hub_global_value_active(norm), g->timestamp,
                         hub_global_value_active(g->value))) {
-      snprintf(g->value, sizeof(g->value), "%s", norm);
+      usnprintf(g->value, sizeof(g->value), "%s", norm);
       g->timestamp = ts;
       if (strcmp(key, "c") == 0 && !hub_global_value_active(norm)) {
         char chan[MAX_CHAN];
@@ -5287,10 +4623,10 @@ static bool store_global_entry_raw(hub_state_t *state, const char *key,
   if (!hub_global_value_active(value) && hub_purge_floor_blocks(state, ts))
     return false;
   if (hub_global_room(state, key)) {
-    snprintf(state->global_entries[state->global_entry_count].key,
+    usnprintf(state->global_entries[state->global_entry_count].key,
              sizeof(state->global_entries[state->global_entry_count].key), "%s",
              key);
-    snprintf(state->global_entries[state->global_entry_count].value,
+    usnprintf(state->global_entries[state->global_entry_count].value,
              sizeof(state->global_entries[state->global_entry_count].value),
              "%s", value);
     state->global_entries[state->global_entry_count].timestamp = ts;
@@ -5414,7 +4750,7 @@ static void process_peer_sync(hub_state_t *state, char *payload,
   char from[HUB_WHO_MAX] = "?";
   for (int i = 0; i < state->client_count; i++)
     if (state->clients[i]->fd == origin_fd)
-      snprintf(from, sizeof(from), "%s", hub_who_client(state, state->clients[i]));
+      usnprintf(from, sizeof(from), "%s", hub_who_client(state, state->clients[i]));
 
   while (line) {
     g_hub_stats.sync_records++;
@@ -5461,7 +4797,7 @@ static void process_peer_sync(hub_state_t *state, char *payload,
         updates++;
         bot_push_updates++;
         if (fwd_offset < (int)sync_cap - UC_LINE_MAX) {
-          int wfwd = snprintf(forward_buf + fwd_offset, sync_cap - (size_t)fwd_offset,
+          int wfwd = usnprintf(forward_buf + fwd_offset, sync_cap - (size_t)fwd_offset,
                               "%s\n", line);
           if (wfwd > 0) fwd_offset += wfwd;
         }
@@ -5478,7 +4814,7 @@ static void process_peer_sync(hub_state_t *state, char *payload,
         bot_push_updates++;
         state->config_dirty = true;
         if (fwd_offset < (int)sync_cap - K_LINE_MAX) {
-          int wfwd = snprintf(forward_buf + fwd_offset, sync_cap - (size_t)fwd_offset,
+          int wfwd = usnprintf(forward_buf + fwd_offset, sync_cap - (size_t)fwd_offset,
                               "%s\n", line);
           if (wfwd > 0) fwd_offset += wfwd;
         }
@@ -5501,7 +4837,7 @@ static void process_peer_sync(hub_state_t *state, char *payload,
           updates++;
           bot_push_updates++;
           if (fwd_offset < (int)sync_cap - 64) {
-            int wfwd = snprintf(forward_buf + fwd_offset,
+            int wfwd = usnprintf(forward_buf + fwd_offset,
                                 sync_cap - (size_t)fwd_offset,
                                 "%s\n", line);
             if (wfwd > 0) fwd_offset += wfwd;
@@ -5518,7 +4854,7 @@ static void process_peer_sync(hub_state_t *state, char *payload,
       if (hub_gsetting_ingest(state, line + 3, &changed) && changed) {
         updates++;
         if (fwd_offset < (int)sync_cap - HS_LINE_MAX) {
-          int wfwd = snprintf(forward_buf + fwd_offset, sync_cap - (size_t)fwd_offset,
+          int wfwd = usnprintf(forward_buf + fwd_offset, sync_cap - (size_t)fwd_offset,
                               "%s\n", line);
           if (wfwd > 0) fwd_offset += wfwd;
         }
@@ -5613,10 +4949,10 @@ static void process_peer_sync(hub_state_t *state, char *payload,
                           hub_access_remap_uuid(state, ex->uuid, uuid);
                           for (int mi=0; mi<state->mask_record_count; mi++)
                             if (strcmp(state->mask_records[mi].uuid, ex->uuid) == 0)
-                              snprintf(state->mask_records[mi].uuid, 37, "%s", uuid);
+                              usnprintf(state->mask_records[mi].uuid, 37, "%s", uuid);
                           /* Update the user record's own UUID so the next sync
                            * finds it by UUID lookup and skips the name collision path */
-                          snprintf(ex->uuid, sizeof(ex->uuid), "%s", uuid);
+                          usnprintf(ex->uuid, sizeof(ex->uuid), "%s", uuid);
                           state->config_dirty = true;
                           found_u = ex;
                         } else {
@@ -5632,18 +4968,18 @@ static void process_peer_sync(hub_state_t *state, char *payload,
                       (in.is_active || !hub_purge_floor_blocks(state, in.timestamp))) {
                     found_u=&state->user_records[state->user_record_count++];
                     memset(found_u,0,sizeof(*found_u));
-                    snprintf(found_u->uuid,sizeof(found_u->uuid),"%s",uuid);
+                    usnprintf(found_u->uuid,sizeof(found_u->uuid),"%s",uuid);
                   }
                   if (!discard_incoming && found_u &&
                       hub_lww_accepts((time_t)ts, in.is_active,
                                       found_u->timestamp, found_u->is_active)) {
-                    snprintf(found_u->name, sizeof(found_u->name), "%s", uname);
+                    usnprintf(found_u->name, sizeof(found_u->name), "%s", uname);
                     found_u->type      = key[0];
                     found_u->is_active = in.is_active;
                     if (last_seen > found_u->last_seen) found_u->last_seen = last_seen;
                     found_u->timestamp = ts;
                     if (in.has_pubkey) {
-                      snprintf(found_u->pubkey_b64, sizeof(found_u->pubkey_b64),
+                      usnprintf(found_u->pubkey_b64, sizeof(found_u->pubkey_b64),
                                "%s", in.pubkey_b64);
                       found_u->has_pubkey = true;
                     }
@@ -5676,9 +5012,9 @@ static void process_peer_sync(hub_state_t *state, char *payload,
                 if (pp1&&pp2&&pp3&&pp4) {
                   char uuid[37], mask_s[MAX_MASK_LEN], act[8];
                   long long last_used, ts;
-                  snprintf(uuid,   sizeof(uuid),   "%.*s",(int)(pp1-vstart),vstart);
-                  snprintf(mask_s, sizeof(mask_s), "%.*s",(int)(pp2-pp1-1),pp1+1);
-                  snprintf(act,    sizeof(act),    "%.*s",(int)(pp3-pp2-1),pp2+1);
+                  usnprintf(uuid,   sizeof(uuid),   "%.*s",(int)(pp1-vstart),vstart);
+                  usnprintf(mask_s, sizeof(mask_s), "%.*s",(int)(pp2-pp1-1),pp1+1);
+                  usnprintf(act,    sizeof(act),    "%.*s",(int)(pp3-pp2-1),pp2+1);
                   last_used = atoll(pp3+1); ts = atoll(pp4+1);
                   bool is_active = (strncmp(act,"add",3)==0);
                   /* Reject masks for unknown user UUIDs */
@@ -5700,8 +5036,8 @@ static void process_peer_sync(hub_state_t *state, char *payload,
                       (is_active || !hub_purge_floor_blocks(state, (time_t)ts))) {
                     found_m=&state->mask_records[state->mask_record_count++];
                     memset(found_m,0,sizeof(*found_m));
-                    snprintf(found_m->uuid,sizeof(found_m->uuid),"%s",uuid);
-                    snprintf(found_m->mask,sizeof(found_m->mask),"%s",mask_s);
+                    usnprintf(found_m->uuid,sizeof(found_m->uuid),"%s",uuid);
+                    usnprintf(found_m->mask,sizeof(found_m->mask),"%s",mask_s);
                   }
                   if (found_m && hub_lww_accepts(ts, is_active, found_m->timestamp,
                                                  found_m->is_active)) {
@@ -5712,7 +5048,7 @@ static void process_peer_sync(hub_state_t *state, char *payload,
                     updates++;
                     bot_push_updates++; /* mask record — bots need this */
                     if (fwd_offset < (int)sync_cap - 200) {
-                      int w = snprintf(forward_buf+fwd_offset,
+                      int w = usnprintf(forward_buf+fwd_offset,
                                        sync_cap-(size_t)fwd_offset,
                                        "%s\n", line);
                       if (w>0) fwd_offset += w;
@@ -5753,7 +5089,7 @@ static void process_peer_sync(hub_state_t *state, char *payload,
                   bot_push_updates++; /* channel/password/global — bots need this */
                   // Forward to other peers
                   if (sync_cap - (size_t)fwd_offset > 1200) {
-                    int w = snprintf(forward_buf + fwd_offset,
+                    int w = usnprintf(forward_buf + fwd_offset,
                                      sync_cap - (size_t)fwd_offset,
                                      "%s|%s|%lld\n", key, val, ts);
                     if (w > 0 && w < (int)(sync_cap - (size_t)fwd_offset)) {
@@ -5789,14 +5125,14 @@ static void process_peer_sync(hub_state_t *state, char *payload,
         /* seen/t entries are 3-field: b|uuid|key|timestamp (no value).
          * When p3 is NULL the timestamp sits at p2+1 and value is empty. */
         if (!p3 && (strcmp(p1 + 1, "seen") == 0 || strcmp(p1 + 1, "t") == 0)) {
-          snprintf(uuid, sizeof(uuid), "%s", ptr);
-          snprintf(key,  sizeof(key),  "%s", p1 + 1);
+          usnprintf(uuid, sizeof(uuid), "%s", ptr);
+          usnprintf(key,  sizeof(key),  "%s", p1 + 1);
           val[0] = '\0';
           ts = atoll(p2 + 1);
           if (hub_storage_update_entry(state, uuid, key, "", "", "", ts)) {
             updates++;
             if (sync_cap - (size_t)fwd_offset > 200) {
-              int w = snprintf(forward_buf + fwd_offset,
+              int w = usnprintf(forward_buf + fwd_offset,
                                sync_cap - (size_t)fwd_offset,
                                "b|%s|%s|%lld\n", uuid, key, ts);
               if (w > 0 && w < (int)(sync_cap - (size_t)fwd_offset))
@@ -5808,9 +5144,9 @@ static void process_peer_sync(hub_state_t *state, char *payload,
         }
         if (p3) {
           *p3 = 0;
-          snprintf(uuid, sizeof(uuid), "%s", ptr);
-          snprintf(key, sizeof(key), "%s", p1 + 1);
-          snprintf(val, sizeof(val), "%s", p2 + 1);
+          usnprintf(uuid, sizeof(uuid), "%s", ptr);
+          usnprintf(key, sizeof(key), "%s", p1 + 1);
+          usnprintf(val, sizeof(val), "%s", p2 + 1);
           ts = atoll(p3 + 1);
 
           // For c/m/o keys, parse the combined value format.  The split
@@ -5879,7 +5215,7 @@ static void process_peer_sync(hub_state_t *state, char *payload,
               bot_push_updates++;
 
             if (sync_cap - (size_t)fwd_offset > 1200) {
-              int w = snprintf(forward_buf + fwd_offset,
+              int w = usnprintf(forward_buf + fwd_offset,
                                sync_cap - (size_t)fwd_offset,
                                "b|%s|%s|%s|%lld\n", uuid, key, val, ts);
               if (w > 0 && w < (int)(sync_cap - (size_t)fwd_offset)) {
@@ -6016,7 +5352,7 @@ int hub_execute_purge(hub_state_t *state, time_t cutoff, reply_t *tombs) {
       purged_count++;
       char name[256];
       size_t n = strcspn(g->value, "|");
-      snprintf(name, sizeof(name), "%.*s", (int)(n < 255 ? n : 255), g->value);
+      usnprintf(name, sizeof(name), "%.*s", (int)(n < 255 ? n : 255), g->value);
       purge_note(tombs, g->key[0] == 'c' ? "channel" : g->key[0] == 'm' ? "mask" :
                  g->key[0] == 'C' ? "chanset" : g->key[0] == 'B' ? "ban" : "oper",
                  NULL, name, g->timestamp);
@@ -6137,7 +5473,7 @@ write_and_notify:
    * The PURGE frame is queued behind the (coalesced) config push on the same
    * lane, so a pre-purge config still queued cannot re-add what it purged. */
   char purge_msg[64];
-  int purge_len = snprintf(purge_msg, sizeof(purge_msg), "PURGE|%lld\n",
+  int purge_len = usnprintf(purge_msg, sizeof(purge_msg), "PURGE|%lld\n",
                            (long long)cutoff);
   hub_broadcast_config_to_bots(state, purge_msg);
   for (int i = 0; purge_len > 0 && i < state->client_count; i++) {
@@ -6289,10 +5625,10 @@ const char *hub_who(const hub_state_t *state, char kind, const char *uuid) {
   const char *word = kind == 'b' ? "bot" : kind == 'h' ? "hub" : kind == 'u' ? "user" : "?";
   const char *name = state && uuid && uuid[0] ? who_name(state, kind, uuid, &word) : NULL;
   if (kind == 0 && !name) /* nothing knows it, not even what it is */
-    snprintf(out, HUB_WHO_MAX, "? (%.63s)", uuid && uuid[0] ? uuid : "?");
+    usnprintf(out, HUB_WHO_MAX, "? (%.*s)", uprec(uuid && uuid[0] ? uuid : "?", 63), uuid && uuid[0] ? uuid : "?");
   else
-    snprintf(out, HUB_WHO_MAX, "%s %.63s (%.63s)", word, name ? name : "?",
-             uuid && uuid[0] ? uuid : "?");
+    usnprintf(out, HUB_WHO_MAX, "%s %.*s (%.*s)", word, uprec(name ? name : "?", 63), name ? name : "?",
+             uprec(uuid && uuid[0] ? uuid : "?", 63), uuid && uuid[0] ? uuid : "?");
   return who_clean(out);
 }
 
@@ -6305,12 +5641,12 @@ const char *hub_who_client(const hub_state_t *state, const hub_client_t *c) {
     for (int i = 0; state && i < state->peer_count; i++)
       if (state->peers[i].connected && state->peers[i].fd == c->fd)
         uuid = state->peers[i].uuid;
-    snprintf(out, HUB_WHO_MAX, "hub %.63s (%.63s)", c->id[0] ? c->id : "?",
-             uuid[0] ? uuid : "?");
+    usnprintf(out, HUB_WHO_MAX, "hub %.*s (%.*s)", uprec(c->id[0] ? c->id : "?", 63), c->id[0] ? c->id : "?",
+             uprec(uuid[0] ? uuid : "?", 63), uuid[0] ? uuid : "?");
   } else if (c->type == CLIENT_ADMIN && strncmp(c->id, "ADMIN:", 6) == 0) {
-    snprintf(out, HUB_WHO_MAX, "admin %s", c->id + 6);
+    usnprintf(out, HUB_WHO_MAX, "admin %s", c->id + 6);
   } else {
-    snprintf(out, HUB_WHO_MAX, "%s", c->id[0] ? c->id : c->ip);
+    usnprintf(out, HUB_WHO_MAX, "%s", c->id[0] ? c->id : c->ip);
   }
   return who_clean(out);
 }
@@ -6487,7 +5823,7 @@ static void reply_peer(hub_state_t *state, reply_t *r, int i, bool detail) {
     if (strcmp(e->hub_uuid, p->uuid) != 0) continue;
     bots++;
     if (detail && lo + strlen(e->nick) + 2 < sizeof(list))
-      lo += (size_t)snprintf(list + lo, sizeof(list) - lo, "%s%s", lo ? "," : "",
+      lo += (size_t)usnprintf(list + lo, sizeof(list) - lo, "%s%s", lo ? "," : "",
                              e->nick[0] ? e->nick : e->bot_uuid);
   }
   if (c) reply_kvi(r, "bots", bots);
@@ -6551,7 +5887,7 @@ static bool configured_full_mesh(hub_state_t *state) {
   return true;
 }
 
-/* link|a|b|b_name|state: every link a hub reported (its roster gossip), and
+/* link|a|b|b_name|state: every link a hub reported (its presence l items), and
  * this hub's own; a pair nobody reported is "unknown" by its absence. */
 static void reply_links_of(hub_state_t *state, reply_t *r, const char *uuid) {
   const mesh_hub_t *mh = mesh_hub_find(state, uuid);
@@ -6568,8 +5904,8 @@ static void reply_links_of(hub_state_t *state, reply_t *r, const char *uuid) {
 /* A hub's name as the hub del preview shows it: its friendly name, else the
  * first 8 characters of its uuid. */
 static void refs_hub_name(const char *name, const char *uuid, char *out, size_t cap) {
-  if (name && name[0]) snprintf(out, cap, "%s", name);
-  else snprintf(out, cap, "%.8s", uuid ? uuid : "?");
+  if (name && name[0]) usnprintf(out, cap, "%s", name);
+  else usnprintf(out, cap, "%.*s", uprec(uuid ? uuid : "?", 8), uuid ? uuid : "?");
 }
 
 /* hub del's preview (CMD_ADMIN_PEER_REFS): who still knows hub `sel` once
@@ -6610,8 +5946,8 @@ static int move_hub_find(const hub_state_t *state, const char *to, char uuid[64]
     bool by_uuid = strcmp(m->uuid, to) == 0;
     if (!by_uuid && !(m->name[0] && strcasecmp(m->name, to) == 0)) continue;
     if (by_uuid || n == 0) {
-      snprintf(uuid, 64, "%s", m->uuid);
-      snprintf(name, 64, "%s", m->name[0] ? m->name : m->uuid);
+      usnprintf(uuid, 64, "%s", m->uuid);
+      usnprintf(name, 64, "%s", m->name[0] ? m->name : m->uuid);
     }
     if (by_uuid) return 1;
     n++;
@@ -6633,7 +5969,7 @@ static bool move_hub_key(const hub_state_t *state, int pi, const char *uuid,
   const p2_item_t *it = l ? p2_item_of(l, 'h', uuid) : NULL;
   if (!it) return false;
   char work[P2_BODY_MAX + 1];
-  snprintf(work, sizeof(work), "%s", it->body);
+  usnprintf(work, sizeof(work), "%s", it->body);
   char *f[P2_BODY_FIELDS_MAX];
   if (p2_body_fields(work, f) < 6 || strlen(f[5]) != (size_t)ED25519_KEY_LEN * 2 ||
       strspn(f[5], "0123456789abcdef") != (size_t)ED25519_KEY_LEN * 2)
@@ -6661,7 +5997,7 @@ static void bot_move_act(hub_state_t *state, const char *by, const bot_config_t 
   if (strcmp(kind, "hub") == 0 && !to[0]) {
     time_t since = c->connected_at;
     char ip[64];
-    snprintf(ip, sizeof(ip), "%s", c->ip);
+    usnprintf(ip, sizeof(ip), "%s", c->ip);
     hub_log_warning("[HUB] %s: dropping bot %s's link (bot move hub)\n", by, who);
     hub_disconnect_client(state, c);
     reply_ok(r, "bot.kicked");
@@ -6675,7 +6011,7 @@ static void bot_move_act(hub_state_t *state, const char *by, const bot_config_t 
   if (strcmp(kind, "hub") == 0) {
     bool self = strcasecmp(to, hub_display_name(state)) == 0 || strcmp(to, state->hub_uuid) == 0;
     if (self) {
-      snprintf(msg, sizeof(msg), "%.64s is already on %.64s", who, hub_display_name(state));
+      usnprintf(msg, sizeof(msg), "%.*s is already on %.*s", uprec(who, 64), who, uprec(hub_display_name(state), 64), hub_display_name(state));
       reply_err(r, "bot.move_refused", msg, NULL);
       return;
     }
@@ -6685,19 +6021,19 @@ static void bot_move_act(hub_state_t *state, const char *by, const bot_config_t 
     char tu[64] = "", tn[64] = "";
     int pi = peer_find(state, to);
     if (pi >= 0) {
-      snprintf(tu, sizeof(tu), "%s", state->peers[pi].uuid);
-      snprintf(tn, sizeof(tn), "%s",
+      usnprintf(tu, sizeof(tu), "%s", state->peers[pi].uuid);
+      usnprintf(tn, sizeof(tn), "%s",
                state->peers[pi].friendly_name[0] ? state->peers[pi].friendly_name : to);
     } else {
       int n = move_hub_find(state, to, tu, tn);
       if (n == 0) {
-        snprintf(msg, sizeof(msg), "no hub %.64s anywhere in the mesh: none with that uuid or name",
-                 to);
+        usnprintf(msg, sizeof(msg), "no hub %.*s anywhere in the mesh: none with that uuid or name",
+                 uprec(to, 64), to);
         reply_err(r, "peer.not_found", msg, "hub list");
         return;
       }
       if (n > 1) {
-        snprintf(msg, sizeof(msg), "more than one hub is called %.64s", to);
+        usnprintf(msg, sizeof(msg), "more than one hub is called %.*s", uprec(to, 64), to);
         reply_err(r, "bot.move_refused", msg, "bot move <bot> hub <uuid>");
         return;
       }
@@ -6707,11 +6043,11 @@ static void bot_move_act(hub_state_t *state, const char *by, const bot_config_t 
     bool reach = linked || hub_p2_hub_reachable(state, tu);
     bool have_key = move_hub_key(state, pi, tu, key);
     const char *why = !reach      ? "it is not reachable from the bot's hub"
-                      : !have_key ? "the bot's hub holds no key for it (a hub before 2.5.5?)"
+                      : !have_key ? "the bot's hub holds no key for it"
                       : !bot_hl_has(b, key) ? "it is not in the bot's hub list"
                                             : NULL;
     if (why) {
-      snprintf(msg, sizeof(msg), "%.64s cannot move to %.64s: %s", who, tn, why);
+      usnprintf(msg, sizeof(msg), "%.*s cannot move to %.*s: %s", uprec(who, 64), who, uprec(tn, 64), tn, why);
       reply_err(r, "bot.move_refused", msg, "hub list");
       return;
     }
@@ -6735,32 +6071,32 @@ static void bot_move_act(hub_state_t *state, const char *by, const bot_config_t 
   }
   pool_srv_t s;
   if (!hub_pool_find(state, to, &s) || s.deleted) {
-    snprintf(msg, sizeof(msg), "no server %.64s in the pool", to);
+    usnprintf(msg, sizeof(msg), "no server %.*s in the pool", uprec(to, 64), to);
     reply_err(r, "server.not_found", msg, "server list");
     return;
   }
   if (s.state != POOL_OK) {
-    snprintf(msg, sizeof(msg), "%.64s cannot move to %.64s: that server is not usable", who,
-             s.host);
+    usnprintf(msg, sizeof(msg), "%.*s cannot move to %.*s: that server is not usable", uprec(who, 64), who,
+             uprec(s.host, 64), s.host);
     reply_err(r, "bot.move_refused", msg, "server list");
     return;
   }
   if (strcmp(c->bot_irc_entry, s.uuid) == 0 && strcmp(c->bot_irc_link, "up") == 0) {
-    snprintf(msg, sizeof(msg), "%.64s is already on %.64s", who, s.host);
+    usnprintf(msg, sizeof(msg), "%.*s is already on %.*s", uprec(who, 64), who, uprec(s.host, 64), s.host);
     reply_err(r, "bot.move_refused", msg, NULL);
     return;
   }
   /* maxperhost (plan §12): only a server its order names */
   int place = 0, of = 0;
-  if (hub_pool_order_line(state, c->id, true) && !hub_pool_order_place(c->id, s.uuid, &place, &of)) {
+  if (hub_pool_order_line(state, c->id) && !hub_pool_order_place(c->id, s.uuid, &place, &of)) {
     bool set = false;
-    snprintf(msg, sizeof(msg), "%.64s cannot move to %.64s: that server has maxperhost (%d) bots "
-             "from its host", who, s.host, hub_pool_maxperhost(state, &set));
+    usnprintf(msg, sizeof(msg), "%.*s cannot move to %.*s: that server has maxperhost (%d) bots "
+             "from its host", uprec(who, 64), who, uprec(s.host, 64), s.host, hub_pool_maxperhost(state, &set));
     reply_err(r, "bot.move_refused", msg, "server order");
     return;
   }
   char pl[sizeof(c->id) + POOL_UUID_LEN + 2];
-  snprintf(pl, sizeof(pl), "%s|%s", c->id, s.uuid);
+  usnprintf(pl, sizeof(pl), "%s|%s", c->id, s.uuid);
   queued_msg_t *m = queued_msg_new(CMD_BOT_MOVE, LANE_URGENT, (const unsigned char *)pl,
                                    (int)strlen(pl));
   if (!m || !peer_enqueue(c, m)) {
@@ -6770,7 +6106,7 @@ static void bot_move_act(hub_state_t *state, const char *by, const bot_config_t 
   }
   hub_log_info("[HUB] %s: moving bot %s to server %s:%d\n", by, who, s.host, s.port);
   char where[POOL_HOST_MAX + 16];
-  snprintf(where, sizeof(where), "%s:%d", s.host, s.port);
+  usnprintf(where, sizeof(where), "%s:%d", s.host, s.port);
   reply_ok(r, "bot.moved");
   reply_kv(r, "bot", who);
   reply_kv(r, "kind", "server");
@@ -6778,27 +6114,14 @@ static void bot_move_act(hub_state_t *state, const char *by, const bot_config_t 
   reply_kv(r, "note", "moved now; the server order may move it back at a rebalance");
 }
 
-/* True when peer `c` runs at least `min` (its version known). */
-static bool peer_at_least(hub_state_t *state, const hub_client_t *c, const char *min) {
-  const char *cu = upgrade_peer_uuid(state, c);
-  const char *ver = "";
-  for (int i = 0; cu[0] && i < state->peer_count && !ver[0]; i++)
-    if (strcmp(state->peers[i].uuid, cu) == 0) ver = state->peers[i].remote_version;
-  if (!ver[0] && cu[0]) {
-    const mesh_hub_t *mh = mesh_hub_find(state, cu);
-    if (mh) ver = mh->version;
-  }
-  return ver[0] && hub_update_version_cmp(ver, min) >= 0;
-}
-
-/* CMD_BOT_MOVE_REQ / _ANS to every 2.5.5 hub linked here but `skip`. */
+/* CMD_BOT_MOVE_REQ / _ANS to every hub linked here but `skip`. */
 static int bot_move_mesh_flood(hub_state_t *state, hub_client_t *skip, uint8_t cmd,
                                const char *payload) {
   int told = 0;
   for (int i = 0; i < state->client_count; i++) {
     hub_client_t *c = state->clients[i];
     if (c->type == CLIENT_HUB && c->authenticated && c != skip &&
-        peer_at_least(state, c, BOT_MOVE_MIN_HUB) && peer_send_urgent(state, c, cmd, payload))
+        peer_send_urgent(state, c, cmd, payload))
       told++;
   }
   return told;
@@ -6832,7 +6155,7 @@ static bool admin_bot_move(hub_state_t *state, hub_client_t *client, const char 
     if (state->bots[i].is_active && n && strcasecmp(n->value, sel) == 0) b = &state->bots[i];
   }
   if (!b && matches == 0) {
-    snprintf(msg, sizeof(msg), "no registered bot is called or has the uuid \"%.64s\"", sel);
+    usnprintf(msg, sizeof(msg), "no registered bot is called or has the uuid \"%.*s\"", uprec(sel, 64), sel);
     return admin_err(state, client, "bot.not_found", msg, "bot list");
   }
   if (!b)
@@ -6850,7 +6173,7 @@ static bool admin_bot_move(hub_state_t *state, hub_client_t *client, const char 
   }
   const bot_roster_t *e = roster_best(state, b->uuid);
   if (!e) {
-    snprintf(msg, sizeof(msg), "%.64s is not connected to any hub", who);
+    usnprintf(msg, sizeof(msg), "%.*s is not connected to any hub", uprec(who, 64), who);
     reply_err(&r, "bot.offline", msg, "bot show");
     return send_reply(state, client, &r);
   }
@@ -6869,23 +6192,22 @@ static bool admin_bot_move(hub_state_t *state, hub_client_t *client, const char 
            sizeof(kind) + sizeof(to) + 8];
   generate_request_id(id, sizeof(id));
   op_forward_seen_check_and_add(state, id);
-  snprintf(fwd, sizeof(fwd), "%s|%lld|%s|%s|%s|%s|%s", id, (long long)time(NULL),
+  usnprintf(fwd, sizeof(fwd), "%s|%lld|%s|%s|%s|%s|%s", id, (long long)time(NULL),
            state->hub_uuid, me->uuid, b->uuid, kind, to);
   int told = bot_move_mesh_flood(state, NULL, CMD_BOT_MOVE_REQ, fwd);
   if (!told) {
     char hint[160];
-    snprintf(msg, sizeof(msg), "%.64s is on %.64s and no hub linked here takes a remote move",
-             who, e->hub_name);
-    snprintf(hint, sizeof(hint), "run it on %.64s (hubs before %s move only their own bots)",
-             e->hub_name, BOT_MOVE_MIN_HUB);
+    usnprintf(msg, sizeof(msg), "%.*s is on %.*s and no hub is linked here",
+             uprec(who, 64), who, uprec(e->hub_name, 64), e->hub_name);
+    usnprintf(hint, sizeof(hint), "run it on %.*s", uprec(e->hub_name, 64), e->hub_name);
     reply_err(&r, "bot.not_local", msg, hint);
     reply_kv(&r, "hub_name", e->hub_name);
     return send_reply(state, client, &r);
   }
   reply_free(&r);
   state->bot_move_wait[slot].active = true;
-  snprintf(state->bot_move_wait[slot].id, sizeof(state->bot_move_wait[slot].id), "%s", id);
-  snprintf(state->bot_move_wait[slot].who, sizeof(state->bot_move_wait[slot].who), "%s", who);
+  usnprintf(state->bot_move_wait[slot].id, sizeof(state->bot_move_wait[slot].id), "%s", id);
+  usnprintf(state->bot_move_wait[slot].who, sizeof(state->bot_move_wait[slot].who), "%s", who);
   state->bot_move_wait[slot].admin_fd = client->fd;
   state->bot_move_wait[slot].admin_serial = client->conn_serial;
   state->bot_move_wait[slot].deadline = time(NULL) + BOT_MOVE_WAIT;
@@ -6926,13 +6248,13 @@ static void process_peer_bot_move_req(hub_state_t *state, hub_client_t *peer,
   char nick[MAX_NICK] = "", by[160], msg[160];
   bot_nick_from_config(state, bu, nick, sizeof(nick));
   const char *who = nick[0] ? nick : bu;
-  snprintf(by, sizeof(by), "admin %.63s via %.63s", u ? u->name : admin,
-           hub_who(state, 'h', origin));
+  usnprintf(by, sizeof(by), "admin %.*s via %.*s", uprec(u ? u->name : admin, 63), u ? u->name : admin,
+           uprec(hub_who(state, 'h', origin), 63), hub_who(state, 'h', origin));
   reply_t r;
   reply_init(&r);
   if (!u || u->type != 'a' || !hub_user_has_flag(state, u->uuid, 'b')) {
     hub_log_warning("[HUB] %s: bot move %s refused: needs +b\n", by, who);
-    snprintf(msg, sizeof(msg), "this needs +b (%s)", admin_flag_word('b'));
+    usnprintf(msg, sizeof(msg), "this needs +b (%s)", admin_flag_word('b'));
     reply_err(&r, "user.no_flag", msg, "ask a full admin (+a) for the flag");
   } else {
     bot_move_act(state, by, b, who, c, kind, to, &r);
@@ -6944,7 +6266,7 @@ static void process_peer_bot_move_req(hub_state_t *state, hub_client_t *peer,
     if (ans) {
       sprintf(ans, "%s|%s|%s", id, origin, text);
       char aid[72];
-      snprintf(aid, sizeof(aid), "%s:a", id);
+      usnprintf(aid, sizeof(aid), "%s:a", id);
       op_forward_seen_check_and_add(state, aid);
       bot_move_mesh_flood(state, NULL, CMD_BOT_MOVE_ANS, ans);
       free(ans);
@@ -6988,7 +6310,7 @@ static void process_peer_bot_move_ans(hub_state_t *state, hub_client_t *peer,
     return;
   }
   char aid[72];
-  snprintf(aid, sizeof(aid), "%s:a", id);
+  usnprintf(aid, sizeof(aid), "%s:a", id);
   if (op_forward_seen_check_and_add(state, aid)) return;
   if (strcmp(origin, state->hub_uuid) != 0) {
     bot_move_mesh_flood(state, peer, CMD_BOT_MOVE_ANS, payload);
@@ -7021,7 +6343,7 @@ void hub_bot_move_tick(hub_state_t *state, time_t now) {
                  state->bot_move_wait[i].who, state->bot_move_wait[i].id, BOT_MOVE_WAIT);
     if (!a) continue;
     char msg[160];
-    snprintf(msg, sizeof(msg), "no hub answered for %.64s in %d s", state->bot_move_wait[i].who,
+    usnprintf(msg, sizeof(msg), "no hub answered for %.*s in %d s", uprec(state->bot_move_wait[i].who, 64), state->bot_move_wait[i].who,
              BOT_MOVE_WAIT);
     admin_err(state, a, "bot.no_answer", msg, "bot show (it may have just moved)");
   }
@@ -7031,7 +6353,7 @@ static bool admin_peer_refs(hub_state_t *state, hub_client_t *client, const char
   int ti = sel && sel[0] ? peer_find(state, sel) : -1;
   if (ti < 0) {
     char m[160];
-    snprintf(m, sizeof(m), "no hub %.60s: none with that uuid or name", sel ? sel : "");
+    usnprintf(m, sizeof(m), "no hub %.*s: none with that uuid or name", uprec(sel ? sel : "", 60), sel ? sel : "");
     return admin_err(state, client, "peer.not_found", m, "hub list");
   }
   const hub_peer_config_t *t = &state->peers[ti];
@@ -7135,15 +6457,15 @@ static bool admin_peer_refs(hub_state_t *state, hub_client_t *client, const char
       const char *end = strchr(p, ',');
       if (!end) end = p + strlen(p);
       char ea[HL_ADDR_MAX + 1], ef[HL_FP_LEN + 1];
-      snprintf(ea, sizeof(ea), "%.*s", (int)(slash - p), p);
-      snprintf(ef, sizeof(ef), "%.*s", (int)(end - slash - 1), slash + 1);
+      usnprintf(ea, sizeof(ea), "%.*s", (int)(slash - p), p);
+      usnprintf(ef, sizeof(ef), "%.*s", (int)(end - slash - 1), slash + 1);
       if (!strcmp(ef, tfp)) {
-        if (!hit) snprintf(addr, sizeof(addr), "%s", ea);
+        if (!hit) usnprintf(addr, sizeof(addr), "%s", ea);
         hit = true;
       } else {
         char on[HL_ADDR_MAX + 2];
         if (!strcmp(ef, self_fp)) {
-          snprintf(on, sizeof(on), "%s", hub_display_name(state));
+          usnprintf(on, sizeof(on), "%s", hub_display_name(state));
         } else {
           int pk = -1;
           for (int k = 0; k < state->peer_count && pk < 0; k++)
@@ -7155,10 +6477,10 @@ static bool admin_peer_refs(hub_state_t *state, hub_client_t *client, const char
                           state->peers[pk].uuid[0] ? state->peers[pk].uuid : state->peers[pk].ip,
                           on, sizeof(on));
           } else {
-            snprintf(on, sizeof(on), "?%s", ea);
+            usnprintf(on, sizeof(on), "?%s", ea);
           }
         }
-        int w = snprintf(others + oo, sizeof(others) - oo, "%s%s", oo ? "," : "", on);
+        int w = usnprintf(others + oo, sizeof(others) - oo, "%s%s", oo ? "," : "", on);
         if (w > 0 && (size_t)w < sizeof(others) - oo) oo += (size_t)w;
       }
       p = *end ? end + 1 : end;
@@ -7198,7 +6520,7 @@ static bool admin_list_peers(hub_state_t *state, hub_client_t *client,
     int i = peer_find(state, sel);
     if (i < 0) {
       char m[160];
-      snprintf(m, sizeof(m), "no hub #%.40s, and none with that uuid or name", sel);
+      usnprintf(m, sizeof(m), "no hub #%.*s, and none with that uuid or name", uprec(sel, 40), sel);
       return admin_err(state, client, "peer.not_found", m, "hub list");
     }
     reply_ok(&r, "peer.show");
@@ -7329,7 +6651,7 @@ static bool reply_chan(const hub_state_t *state, reply_t *r, const config_entry_
   const hub_chan_learned_t *l = hub_learned_find(state, name);
   if (l) {
     modes = l->modes;
-    if (l->ts > e->timestamp) snprintf(key, sizeof(key), "%s", l->key);
+    if (l->ts > e->timestamp) usnprintf(key, sizeof(key), "%s", l->key);
   }
   char ml[4];
   chan_modes_letters(modes, ml);
@@ -7364,11 +6686,11 @@ static void chan_store(hub_state_t *state, const char *chan, const char *key) {
    * re-add to change the key would otherwise wipe the recorded +i/+k. */
   int modes = global_channel_modes(state, chan);
   char extra[80];
-  snprintf(extra, sizeof(extra), "%s|%d", key, modes);
+  usnprintf(extra, sizeof(extra), "%s|%d", key, modes);
   hub_storage_update_global_entry(state, "c", chan, extra, "add", now);
   state->config_dirty = true;
   char sync_msg[256];
-  snprintf(sync_msg, sizeof(sync_msg), "c|%s|%s|%d|add|%ld\n", chan, key, modes,
+  usnprintf(sync_msg, sizeof(sync_msg), "c|%s|%s|%d|add|%ld\n", chan, key, modes,
            (long)now);
   hub_broadcast_config_to_bots(state, sync_msg);
   hub_broadcast_sync_to_peers(state, sync_msg, -1);
@@ -7396,7 +6718,7 @@ static bool chan_effective_key(hub_state_t *state, const char *chan, char *key,
   if (!chan_active_key(state, chan, key, cap)) return false;
   const hub_chan_learned_t *l = hub_learned_find(state, chan);
   if (l && l->ts > hub_storage_global_ts(state, "c", chan))
-    snprintf(key, cap, "%s", l->key);
+    usnprintf(key, cap, "%s", l->key);
   return true;
 }
 
@@ -7474,7 +6796,7 @@ static bool admin_list_users(hub_state_t *state, hub_client_t *client,
   }
   if (name && admins + opers == 0) {
     char m[128];
-    snprintf(m, sizeof(m), "no user called \"%.64s\"", name);
+    usnprintf(m, sizeof(m), "no user called \"%.*s\"", uprec(name, 64), name);
     return admin_err(state, client, "user.not_found", m, "user list");
   }
   reply_t r;
@@ -7509,7 +6831,7 @@ static void reply_acl_size(reply_t *r, const hub_ip_acl_t *e) {
     reply_kvu(r, "size", 1ull << host_bits);
   } else {
     char p[16];
-    snprintf(p, sizeof(p), "2^%d", host_bits);
+    usnprintf(p, sizeof(p), "2^%d", host_bits);
     reply_kv(r, "size", p);
   }
 }
@@ -7536,10 +6858,10 @@ static bool admin_ip_acl_change(hub_state_t *state, hub_client_t *client,
     pat[bar - payload] = '\0';
     console_scope = true;
   } else {
-    snprintf(pat, sizeof(pat), "%s", payload);
+    usnprintf(pat, sizeof(pat), "%s", payload);
   }
   if (!hub_ip_acl_parse(pat, &e)) {
-    snprintf(msg, sizeof(msg), "%.50s is not an IP address or CIDR", pat);
+    usnprintf(msg, sizeof(msg), "%.*s is not an IP address or CIDR", uprec(pat, 50), pat);
     return admin_err(state, client, "acl.bad_pattern", msg,
                      "1.2.3.4, 1.2.3.0/24, 2001:db8::1 or 2001:db8::/32");
   }
@@ -7556,16 +6878,16 @@ static bool admin_ip_acl_change(hub_state_t *state, hub_client_t *client,
     ip_acl_add_t r = hub_ip_acl_add(state, list, &e);
     if (r != IP_ACL_ADDED) {
       if (r == IP_ACL_DUPLICATE) {
-        snprintf(msg, sizeof(msg), "%s is already on the %s list%s", e.pattern, name,
+        usnprintf(msg, sizeof(msg), "%s is already on the %s list%s", e.pattern, name,
                  console_scope ? " (console scope)" : "");
         return admin_err(state, client, "acl.exists", msg, "acl list");
       }
-      snprintf(msg, sizeof(msg), "the %s list is full (%d entries)", name,
+      usnprintf(msg, sizeof(msg), "the %s list is full (%d entries)", name,
                MAX_IP_ACL_ENTRIES);
       return admin_err(state, client, "acl.full", msg, "acl del to make room");
     }
   } else if (!hub_ip_acl_remove(state, list, &e)) {
-    snprintf(msg, sizeof(msg), "%s is not on the %s list%s", e.pattern, name,
+    usnprintf(msg, sizeof(msg), "%s is not on the %s list%s", e.pattern, name,
              console_scope ? " with the console scope" : "");
     return admin_err(state, client, "acl.not_found", msg, "acl list");
   }
@@ -7575,7 +6897,7 @@ static bool admin_ip_acl_change(hub_state_t *state, hub_client_t *client,
       !hub_ip_acl_permits_console(state, client->ip)) {
     memcpy(l, saved, sizeof(saved));
     *count = saved_count;
-    snprintf(msg, sizeof(msg), "refused: this would lock out your own address %s",
+    usnprintf(msg, sizeof(msg), "refused: this would lock out your own address %s",
              client->ip);
     return admin_err(state, client, "acl.self_lockout", msg,
                      list == 'w' ? "acl add allow <your address> first" : NULL);
@@ -7627,7 +6949,7 @@ static bool admin_acl_unblock(hub_state_t *state, hub_client_t *client, const ch
   }
   char canon[HUB_IP_TEXT_MAX], key[sizeof(state->ip_limits[0].ip)];
   if (!fam || hub_ip_format(fam, a, canon, sizeof(canon)) < 0) {
-    snprintf(msg, sizeof(msg), "%s is not an address", in);
+    usnprintf(msg, sizeof(msg), "%s is not an address", in);
     return admin_err(state, client, "acl.bad_ip", msg, "acl unblock <ip> (acl list shows the blocks)");
   }
   const char *k = hub_limit_key(canon, key, sizeof(key));
@@ -7640,7 +6962,7 @@ static bool admin_acl_unblock(hub_state_t *state, hub_client_t *client, const ch
     if (strcmp(e->ip, k) != 0 || e->blocked_until <= now) continue;
     on_hub = true;
     refused += e->dropped;
-    snprintf(reason, sizeof(reason), "%s", e->reason);
+    usnprintf(reason, sizeof(reason), "%s", e->reason);
     e->blocked_until = 0;
     e->failed_auth_count = 0;
     e->churn_count = 0;
@@ -7653,7 +6975,7 @@ static bool admin_acl_unblock(hub_state_t *state, hub_client_t *client, const ch
     if (strcmp(e->ip, k) != 0 || e->blocked_until <= now) continue;
     on_ssh = true;
     refused += e->dropped;
-    if (!reason[0]) snprintf(reason, sizeof(reason), "%s", e->reason);
+    if (!reason[0]) usnprintf(reason, sizeof(reason), "%s", e->reason);
     e->blocked_until = 0;
     e->conn_n = 0;
     e->fail_n = 0;
@@ -7662,7 +6984,7 @@ static bool admin_acl_unblock(hub_state_t *state, hub_client_t *client, const ch
     e->last_block = 0;
   }
   if (!on_hub && !on_ssh) {
-    snprintf(msg, sizeof(msg), "%s is not blocked", k);
+    usnprintf(msg, sizeof(msg), "%s is not blocked", k);
     return admin_err(state, client, "acl.not_blocked", msg, "acl list");
   }
   const char *scope = on_hub && on_ssh ? "all+console" : on_hub ? "all" : "console";
@@ -7831,7 +7153,7 @@ static bool hub_set_reply(hub_state_t *state, hub_client_t *client,
   if (restart) {
     char lp[24];
     reply_kv(&r, "listen_ip", state->listen_ip[0] ? state->listen_ip : "0.0.0.0");
-    snprintf(lp, sizeof(lp), "%d", state->listen_port ? state->listen_port : state->port);
+    usnprintf(lp, sizeof(lp), "%d", state->listen_port ? state->listen_port : state->port);
     reply_kv(&r, "listen_port", lp);
   }
   return send_reply(state, client, &r);
@@ -7877,7 +7199,7 @@ static bool mf_status_err(hub_state_t *state, hub_client_t *client, hub_modes_st
                      "control characters",
                      NULL);
   case HUB_MODES_NOT_MANAGED:
-    snprintf(msg, sizeof(msg), "%.64s is not a managed channel", what ? what : "?");
+    usnprintf(msg, sizeof(msg), "%.*s is not a managed channel", uprec(what ? what : "?", 64), what ? what : "?");
     return admin_err(state, client, "channel.not_found", msg, "channel add <#chan>");
   case HUB_MODES_BAD_MODES:
     return admin_err(state, client, "channel.bad_mode", "that is not a valid mode string",
@@ -7990,7 +7312,7 @@ static const char *mf_parse_modes(const char *modes, char args[][64], int nargs,
         for (size_t i = 0; i < kl; i++)
           if ((unsigned char)k[i] <= 0x20 || k[i] == ',' || (unsigned char)k[i] == 0x7f)
             return "a key has no spaces, commas or control characters";
-        snprintf(key, keycap, "%s", k);
+        usnprintf(key, keycap, "%s", k);
         *key_op = 1;
       } else {
         *key_op = -1;
@@ -8006,12 +7328,12 @@ static const char *mf_parse_modes(const char *modes, char args[][64], int nargs,
         v = v * 10 + (l[i] - '0');
       }
       if (v < 1 || v > 99999) return "the limit is 1-99999";
-      snprintf(limit, sizeof(limit), "%ld", v);
+      usnprintf(limit, sizeof(limit), "%ld", v);
     }
   }
   if (ai != nargs) return "more arguments than +k and +l take";
   if (plus_s && plus_p) return "+s and +p cannot both be set";
-  int w = snprintf(stored, cap, "%s%s%s", modes, limit[0] ? " " : "", limit);
+  int w = usnprintf(stored, cap, "%s%s%s", modes, limit[0] ? " " : "", limit);
   if (w < 0 || (size_t)w >= cap) return "the mode string is too long";
   if (hub_modes_check(stored) != HUB_MODES_OK) return "that is not a valid mode string";
   return NULL;
@@ -8093,23 +7415,23 @@ static const char *mf_src_word(int s) { return s == 'c' ? "chan" : s == 'n' ? "n
  * as N:S or off. */
 static void mf_canon(const char *kind, char *value, size_t cap) {
   long a, b;
-  if (strcmp(kind, "num") == 0 && sscanf(value, "%ld", &a) == 1) snprintf(value, cap, "%ld", a);
+  if (strcmp(kind, "num") == 0 && usscanf(value, "%ld", &a) == 1) usnprintf(value, cap, "%ld", a);
   else if ((strcmp(kind, "flood") == 0 && strcmp(value, "off") != 0 &&
-            sscanf(value, "%ld:%ld", &a, &b) == 2) ||
-           (strcmp(kind, "sendq") == 0 && sscanf(value, "%ld:%ld", &a, &b) == 2))
-    snprintf(value, cap, "%ld:%ld", a, b);
+            usscanf(value, "%ld:%ld", &a, &b) == 2) ||
+           (strcmp(kind, "sendq") == 0 && usscanf(value, "%ld:%ld", &a, &b) == 2))
+    usnprintf(value, cap, "%ld:%ld", a, b);
 }
 
 static const char *mf_value_hint(const char *name, const char *kind, char *buf, size_t cap) {
   long lo, hi;
   if (strcmp(kind, "num") == 0 && hub_setting_range(name, &lo, &hi))
-    snprintf(buf, cap, "%s is a whole number from %ld to %ld", name, lo, hi);
+    usnprintf(buf, cap, "%s is a whole number from %ld to %ld", name, lo, hi);
   else if (strcmp(kind, "sendq") == 0)
-    snprintf(buf, cap, "%s takes B:I (B 1-100 lines, I 0-10000 ms)", name);
+    usnprintf(buf, cap, "%s takes B:I (B 1-100 lines, I 0-10000 ms)", name);
   else if (strcmp(kind, "flood") == 0)
-    snprintf(buf, cap, "%s takes N:S (N 1-1000 events in S 1-3600 seconds), off or default", name);
+    usnprintf(buf, cap, "%s takes N:S (N 1-1000 events in S 1-3600 seconds), off or default", name);
   else
-    snprintf(buf, cap, "%s is an on/off option: use +%s or -%s", name, name, name);
+    usnprintf(buf, cap, "%s is an on/off option: use +%s or -%s", name, name, name);
   return buf;
 }
 
@@ -8130,8 +7452,8 @@ static const char *mf_edit(const hub_state_t *state, char *work, size_t cap, boo
   char name[48], value[48];
   bool signed_form = tok[0] == '+' || tok[0] == '-';
   if (signed_form) {
-    snprintf(name, sizeof(name), "%.47s", tok + 1);
-    snprintf(value, sizeof(value), "%s", tok[0] == '+' ? "1" : "0");
+    usnprintf(name, sizeof(name), "%.*s", uprec(tok + 1, 47), tok + 1);
+    usnprintf(value, sizeof(value), "%s", tok[0] == '+' ? "1" : "0");
     if (strlen(tok + 1) >= sizeof(name) || eq) {
       *code = "channel.unknown_setting";
       return "that is not a setting name";
@@ -8144,12 +7466,12 @@ static const char *mf_edit(const hub_state_t *state, char *work, size_t cap, boo
     }
     memcpy(name, tok, nl);
     name[nl] = '\0';
-    snprintf(value, sizeof(value), "%s", eq + 1);
+    usnprintf(value, sizeof(value), "%s", eq + 1);
   }
   for (const char *p = name; *p; p++)
     if (!((*p >= 'a' && *p <= 'z') || *p == ' ')) {
       *code = "channel.unknown_setting";
-      snprintf(msgbuf, msgcap, "unknown setting \"%.40s\"", name);
+      usnprintf(msgbuf, msgcap, "unknown setting \"%.*s\"", uprec(name, 40), name);
       return msgbuf;
     }
   if (strcmp(name, "key") == 0) {
@@ -8159,7 +7481,7 @@ static const char *mf_edit(const hub_state_t *state, char *work, size_t cap, boo
   const char *kind = hub_setting_kind(name);
   if (!kind || hub_setting_net_only(name)) {
     *code = "channel.unknown_setting";
-    snprintf(msgbuf, msgcap, "unknown setting \"%.40s\"", name);
+    usnprintf(msgbuf, msgcap, "unknown setting \"%.*s\"", uprec(name, 40), name);
     return msgbuf;
   }
   bool reset = strcmp(value, "default") == 0;
@@ -8176,8 +7498,8 @@ static const char *mf_edit(const hub_state_t *state, char *work, size_t cap, boo
     mf_canon(kind, value, sizeof(value));
   }
   memset(chg, 0, sizeof(*chg));
-  snprintf(chg->name, sizeof(chg->name), "%s", name);
-  snprintf(chg->kind, sizeof(chg->kind), "%s", kind);
+  usnprintf(chg->name, sizeof(chg->name), "%s", name);
+  usnprintf(chg->kind, sizeof(chg->kind), "%s", kind);
   chg->old_src = mf_eff(state, work, net, name, chg->old, sizeof(chg->old));
   hub_modes_status_t st = hub_settings_set(work, cap, name, reset ? NULL : value);
   if (st != HUB_MODES_OK) {
@@ -8209,8 +7531,8 @@ static void mf_setting_rows(const hub_state_t *state, reply_t *r, const char *cn
     if (hub_setting_net_only(n) != net_rows) continue;
     char v[24], shown[48];
     int s = hub_setting_effective(state, cname, n, v, sizeof(v));
-    if (strncmp(n, "bflood ", 7) == 0) snprintf(shown, sizeof(shown), "flood %s", n + 7);
-    else snprintf(shown, sizeof(shown), "%s", n);
+    if (strncmp(n, "bflood ", 7) == 0) usnprintf(shown, sizeof(shown), "flood %s", n + 7);
+    else usnprintf(shown, sizeof(shown), "%s", n);
     reply_rec(r, "setting");
     reply_kv(r, "name", shown);
     reply_kv(r, "kind", hub_setting_kind(n));
@@ -8262,7 +7584,7 @@ static bool admin_chan_set(hub_state_t *state, hub_client_t *client, const char 
   if (nf - 1 > MF_MAX_TOKENS)
     return admin_err(state, client, "channel.usage", "too many settings in one line", NULL);
   char work[C_SETTINGS_MAX + 64];
-  snprintf(work, sizeof(work), "%s", cur.settings);
+  usnprintf(work, sizeof(work), "%s", cur.settings);
   mf_chg_t chg[MF_MAX_TOKENS];
   int nchg = 0;
   for (int i = 1; i < nf; i++) {
@@ -8320,18 +7642,18 @@ static bool admin_net_set(hub_state_t *state, hub_client_t *client, const char *
         (strcmp(type, "cmd") && strcmp(type, "msg") && strcmp(type, "ctcp")))
       return admin_err(state, client, "network.unknown_setting",
                        "flood types are cmd, msg and ctcp", "bot set flood <cmd|msg|ctcp> <N:S|off|default>");
-    snprintf(name, sizeof(name), "bflood %s", type);
-    snprintf(shown, sizeof(shown), "flood %s", type);
+    usnprintf(name, sizeof(name), "bflood %s", type);
+    usnprintf(shown, sizeof(shown), "flood %s", type);
   } else if (strcmp(sub, "ignoretime") == 0 && nf == 2) {
     if (!wire_field(payload, 1, value, sizeof(value)))
       return admin_err(state, client, "network.bad_value", "that value is too long", NULL);
-    snprintf(name, sizeof(name), "ignoretime");
-    snprintf(shown, sizeof(shown), "ignoretime");
+    usnprintf(name, sizeof(name), "ignoretime");
+    usnprintf(shown, sizeof(shown), "ignoretime");
   } else if (strcmp(sub, "sendq") == 0 && nf == 2) {
     if (!wire_field(payload, 1, value, sizeof(value)))
       return admin_err(state, client, "network.bad_value", "that value is too long", NULL);
-    snprintf(name, sizeof(name), "sendq");
-    snprintf(shown, sizeof(shown), "sendq");
+    usnprintf(name, sizeof(name), "sendq");
+    usnprintf(shown, sizeof(shown), "sendq");
   } else {
     return admin_err(state, client, "network.unknown_setting",
                      "bot settings are flood <cmd|msg|ctcp>, ignoretime and sendq",
@@ -8350,10 +7672,10 @@ static bool admin_net_set(hub_state_t *state, hub_client_t *client, const char *
     mf_canon(kind, value, sizeof(value));
   }
   char work[D_SETTINGS_MAX + 64];
-  snprintf(work, sizeof(work), "%s", cur.settings);
+  usnprintf(work, sizeof(work), "%s", cur.settings);
   mf_chg_t chg;
   memset(&chg, 0, sizeof(chg));
-  snprintf(chg.kind, sizeof(chg.kind), "%s", kind);
+  usnprintf(chg.kind, sizeof(chg.kind), "%s", kind);
   chg.old_src = mf_eff(state, work, true, name, chg.old, sizeof(chg.old));
   if (hub_settings_set(work, D_SETTINGS_MAX + 1, name, reset ? NULL : value) != HUB_MODES_OK)
     return mf_status_err(state, client, HUB_MODES_TOO_LONG, NULL);
@@ -8408,7 +7730,7 @@ static bool admin_set_ssh(hub_state_t *state, hub_client_t *client, const char *
       hub_conn_cfg_get(&state->conn_cfg, group, nm, v, sizeof(v));
       hub_conn_cfg_default(group, nm, d, sizeof(d));
       reply_kv(&r, nm, v);
-      snprintf(key, sizeof(key), "%s_def", nm);
+      usnprintf(key, sizeof(key), "%s_def", nm);
       reply_kv(&r, key, d);
     }
     return send_reply(state, client, &r);
@@ -8421,7 +7743,7 @@ static bool admin_set_ssh(hub_state_t *state, hub_client_t *client, const char *
                           : "hub set ssh <name> <value|default>");
   char old[48], now[48], why[160];
   if (!hub_conn_cfg_get(&state->conn_cfg, group, name, old, sizeof(old))) {
-    snprintf(why, sizeof(why), "unknown %s setting \"%.30s\"", gname, name);
+    usnprintf(why, sizeof(why), "unknown %s setting \"%.*s\"", gname, uprec(name, 30), name);
     return admin_err(state, client, "hub.unknown_setting", why,
                      conn ? "perip, churn, authfail, startups"
                           : "preauth, preauthip, sessions, grace, authtries, idle, authfail, "
@@ -8454,7 +7776,7 @@ static bool admin_set_ssh(hub_state_t *state, hub_client_t *client, const char *
       }
     }
     if (seen > 0) {
-      snprintf(why, sizeof(why), "your own address made %d connections in the last %d s, "
+      usnprintf(why, sizeof(why), "your own address made %d connections in the last %d s, "
                "over that limit", seen, win);
       return admin_err(state, client, "hub.bad_value", why,
                        "raise it, or wait for the window to pass");
@@ -8472,7 +7794,7 @@ static bool admin_set_ssh(hub_state_t *state, hub_client_t *client, const char *
   reply_init(&r);
   reply_ok(&r, "hub.set");
   char shown[64];
-  snprintf(shown, sizeof(shown), "%s %s", gname, name);
+  usnprintf(shown, sizeof(shown), "%s %s", gname, name);
   reply_kv(&r, "setting", shown);
   reply_kv(&r, "old", old);
   reply_kv(&r, "value", now);
@@ -8579,7 +7901,7 @@ static bool peer_payload_parse(const char *payload, char *ip, int *port, char *u
     }
   }
   if (rest) {
-    int n = sscanf(rest, "%d:%63[^:]:%63[^:]:%127s", port, uuid, name, pubkey_b64);
+    int n = usscanf(rest, "%d:%63[^:]:%63[^:]:%127s", port, uuid, name, pubkey_b64);
     args = n > 0 ? 1 + n : 1;
   }
   if (args < 2) return false;
@@ -8592,12 +7914,12 @@ static bool peer_payload_parse(const char *payload, char *ip, int *port, char *u
     for (int k = 0; k < 4 && fs; k++) {
       const char *c = k < 3 ? strchr(fs, ':') : NULL;
       size_t l = c ? (size_t)(c - fs) : strlen(fs);
-      snprintf(f[k], sizeof(f[k]), "%.*s", (int)(l < 255 ? l : 255), fs);
+      usnprintf(f[k], sizeof(f[k]), "%.*s", (int)(l < 255 ? l : 255), fs);
       fs = c ? c + 1 : NULL;
     }
-    snprintf(uuid, 64, "%.63s", f[1]);
-    snprintf(name, 64, "%.63s", f[2]);
-    snprintf(pubkey_b64, 128, "%.127s", f[3]);
+    usnprintf(uuid, 64, "%.*s", uprec(f[1], 63), f[1]);
+    usnprintf(name, 64, "%.*s", uprec(f[2], 63), f[2]);
+    usnprintf(pubkey_b64, 128, "%.*s", uprec(f[3], 127), f[3]);
   }
   return true;
 }
@@ -8676,7 +7998,7 @@ static bool admin_network(hub_state_t *state, hub_client_t *client, const char *
     return admin_err(state, client, "network.same", "this hub is already in that network", NULL);
   if (state->peer_count > 0 || state->bot_count > 0 || state->revoked_count > 0) {
     char m[200];
-    snprintf(m, sizeof(m), "this hub has %d hub%s and %d bot%s (%d revoked): only an empty hub "
+    usnprintf(m, sizeof(m), "this hub has %d hub%s and %d bot%s (%d revoked): only an empty hub "
              "joins; re-create it (-setup) to join another network",
              state->peer_count, state->peer_count == 1 ? "" : "s", state->bot_count,
              state->bot_count == 1 ? "" : "s", state->revoked_count);
@@ -8713,24 +8035,6 @@ static bool admin_network(hub_state_t *state, hub_client_t *client, const char *
   return send_reply(state, client, &r);
 }
 
-/* A bot's version as this hub knows it: its own link, else the newest
- * roster row; "" = unknown. */
-static const char *pool_bot_version(const hub_state_t *state, const char *bot_uuid) {
-  for (int i = 0; i < state->client_count; i++) {
-    const hub_client_t *c = state->clients[i];
-    if (c->type == CLIENT_BOT && c->authenticated && !c->retiring && strcmp(c->id, bot_uuid) == 0)
-      return c->bot_version;
-  }
-  const char *v = "";
-  time_t at = 0;
-  for (int i = 0; i < state->roster_count; i++) {
-    const bot_roster_t *e = &state->roster[i];
-    if (strcmp(e->bot_uuid, bot_uuid) != 0 || e->reported_at < at) continue;
-    at = e->reported_at;
-    v = e->version;
-  }
-  return v;
-}
 
 static bool admin_pool(hub_state_t *state, hub_client_t *client, const char *payload) {
   char sub[16] = "", what[POOL_HOST_MAX + 16] = "", kv[256] = "";
@@ -8787,9 +8091,9 @@ static bool admin_pool(hub_state_t *state, hub_client_t *client, const char *pay
       if (e->key[0] != 'S' || e->key[1] || !pool_srv_parse(e->value, &s) || s.deleted) continue;
       int up = 0, conn = 0;
       char needle[POOL_UUID_LEN + 4];
-      snprintf(needle, sizeof(needle), "E|%s|", s.uuid);
+      usnprintf(needle, sizeof(needle), "E|%s|", s.uuid);
       const char *at = strstr(view, needle);
-      if (at) sscanf(at + strlen(needle), "%d|%d", &up, &conn);
+      if (at) usscanf(at + strlen(needle), "%d|%d", &up, &conn);
       reply_rec(&r, "server");
       pool_rec_kv(&r, &s);
       reply_kvi(&r, "up", up);
@@ -8936,20 +8240,17 @@ static bool admin_pool(hub_state_t *state, hub_client_t *client, const char *pay
       static bool osent[POOL_ORDER_MAX];
       int on = 0;
       bool have_list = hub_pool_order_list(ids[i], oids, osent, POOL_ORDER_MAX, &on);
-      const char *ver = pool_bot_version(state, ids[i]);
-      bool capped = !ver[0] || hub_update_version_cmp(ver, "2.5.5") >= 0;
       if (off) {
         /* why it is off its assigned server: its host fills that one under
          * maxperhost (this hub sees it), else what the bot said (2.5.5) */
         const char *why = hub_pool_bot_link_why(state, ids[i]);
-        for (int k = 0; have_list && capped && k < on; k++)
+        for (int k = 0; have_list && k < on; k++)
           if (strcmp(oids[k], first) == 0 && !osent[k]) why = "maxperhost";
         if (why[0]) reply_kv(&r, "why", why);
       }
       shown++;
       if (!what[0] || !have_list) continue;
       /* one bot named: records "oent" after its row */
-      reply_kvb(&r, "capped", capped);
       for (int k = 0; k < on; k++) {
         pool_srv_t os;
         if (!hub_pool_srv_get(state, oids[k], &os)) continue;
@@ -8957,8 +8258,8 @@ static bool admin_pool(hub_state_t *state, hub_client_t *client, const char *pay
         reply_kvi(&r, "rank", k + 1);
         reply_kv(&r, "host", os.host);
         reply_kvi(&r, "port", os.port);
-        reply_kvb(&r, "sent", capped ? osent[k] : true);
-        reply_kvb(&r, "held", capped && !osent[k]);
+        reply_kvb(&r, "sent", osent[k]);
+        reply_kvb(&r, "held", !osent[k]);
         reply_kvb(&r, "assigned", first[0] && strcmp(oids[k], first) == 0);
         reply_kvb(&r, "now", strcmp(w, "up") == 0 && cur[0] && strcmp(oids[k], cur) == 0);
       }
@@ -8995,7 +8296,7 @@ static bool admin_pool(hub_state_t *state, hub_client_t *client, const char *pay
       memset(&g_rebal, 0, sizeof(g_rebal));
       if (off) {
         g_rebal.active = true;
-        snprintf(g_rebal.by, sizeof(g_rebal.by), "%s", mf_admin_name(client));
+        usnprintf(g_rebal.by, sizeof(g_rebal.by), "%s", mf_admin_name(client));
         hub_log_info("[POOL] Rebalance started by %s: %d bot%s off their assigned server\n",
                      g_rebal.by, off, off == 1 ? "" : "s");
       }
@@ -9031,7 +8332,7 @@ static bool admin_pool(hub_state_t *state, hub_client_t *client, const char *pay
     if (kv[0] && !pool_kv_known(kv, "weight max"))
       return admin_err(state, client, "pool.usage", "server add <host[:port]> [weight=<1-100>] [max=<0-100>]",
                        "help server add");
-    snprintf(s.net_id, sizeof(s.net_id), "%s", POOL_DEFAULT_NET);
+    usnprintf(s.net_id, sizeof(s.net_id), "%s", POOL_DEFAULT_NET);
     pool_srv_uuid(s.net_id, s.host, s.port, s.uuid);
     pool_srv_t cur;
     bool have = hub_pool_srv_get(state, s.uuid, &cur);
@@ -9080,8 +8381,8 @@ static bool admin_pool(hub_state_t *state, hub_client_t *client, const char *pay
       if (off && s.state == POOL_OK &&
           hub_pool_eligible_count(state, s.net_id) <= 1 && !strstr(kv, "force=1")) {
         char msg[320];
-        snprintf(msg, sizeof(msg), "%.180s is the last usable server of network %s: disabling it "
-                 "could take all bots off IRC", s.host, s.net_id);
+        usnprintf(msg, sizeof(msg), "%.*s is the last usable server of network %s: disabling it "
+                 "could take all bots off IRC", uprec(s.host, 180), s.host, s.net_id);
         return admin_err(state, client, "pool.last", msg,
                          "add another server first, or repeat with force");
       }
@@ -9101,7 +8402,7 @@ static bool admin_pool(hub_state_t *state, hub_client_t *client, const char *pay
         return admin_err(state, client, "pool.bad_value", "not a valid server record", NULL);
       if (hub_pool_srv_get(state, n.uuid, &cur) && !cur.deleted) {
         char msg[320];
-        snprintf(msg, sizeof(msg), "%.180s:%d is already in the pool", n.host, n.port);
+        usnprintf(msg, sizeof(msg), "%.*s:%d is already in the pool", uprec(n.host, 180), n.host, n.port);
         return admin_err(state, client, "pool.exists", msg, "server del one of them first");
       }
       if (!hub_pool_srv_put(state, &n))
@@ -9148,8 +8449,8 @@ static bool admin_pool(hub_state_t *state, hub_client_t *client, const char *pay
     bool last = s.state == POOL_OK && hub_pool_eligible_count(state, s.net_id) <= 1;
     if (last && !force) {
       char msg[320];
-      snprintf(msg, sizeof(msg), "%.180s is the last usable server of network %s: removing it "
-               "could take all bots off IRC", s.host, s.net_id);
+      usnprintf(msg, sizeof(msg), "%.*s is the last usable server of network %s: removing it "
+               "could take all bots off IRC", uprec(s.host, 180), s.host, s.net_id);
       return admin_err(state, client, "pool.last", msg,
                        "add another server first, or repeat with force");
     }
@@ -9182,7 +8483,7 @@ static bool admin_ban(hub_state_t *state, hub_client_t *client, const char *payl
     if (!chan_name_valid(chan)) return mf_status_err(state, client, HUB_MODES_BAD_CHAN, chan);
     if (!list && !hub_chan_live(state, chan, cname, sizeof(cname)))
       return mf_status_err(state, client, HUB_MODES_NOT_MANAGED, chan);
-    if (list) snprintf(cname, sizeof(cname), "%s", chan);
+    if (list) usnprintf(cname, sizeof(cname), "%s", chan);
   }
   reply_t r;
   if (list) {
@@ -9250,8 +8551,8 @@ static bool admin_ban(hub_state_t *state, hub_client_t *client, const char *payl
                                       who, sizeof(who));
   if (st == HUB_MODES_PROTECTED) {
     char msg[256];
-    snprintf(msg, sizeof(msg), "%.120s would also ban %.80s, who must never be banned", mask,
-             who);
+    usnprintf(msg, sizeof(msg), "%.*s would also ban %.*s, who must never be banned", uprec(mask, 120), mask,
+             uprec(who, 80), who);
     reply_init(&r);
     reply_err(&r, "ban.protected", msg, "use a narrower mask");
     reply_kv(&r, "mask", mask);
@@ -9266,7 +8567,7 @@ static bool admin_ban(hub_state_t *state, hub_client_t *client, const char *payl
     e->ban_expires = expires;
     e->ban_sticky = strcmp(sticky, "1") == 0;
     e->ban_existed = existed;
-    snprintf(e->ban_reason, sizeof(e->ban_reason), "%.*s", BAN_REASON_MAX, reason);
+    usnprintf(e->ban_reason, sizeof(e->ban_reason), "%.*s", BAN_REASON_MAX, reason);
     return true;
   }
   reply_init(&r);
@@ -9327,7 +8628,7 @@ static hub_user_record_t *admin_of_client(hub_state_t *state, const hub_client_t
  * answers that).  The first field of the payload is the user's name. */
 static char user_target_flag(hub_state_t *state, const char *payload) {
   char name[64];
-  if (!payload || sscanf(payload, "%63[^|]", name) != 1) return 0;
+  if (!payload || usscanf(payload, "%63[^|]", name) != 1) return 0;
   hub_user_record_t *t = user_by_name(state, name);
   return !t ? 0 : t->type == 'a' ? 'a' : 'o';
 }
@@ -9391,7 +8692,7 @@ static char admin_flag_needed(hub_state_t *state, const hub_user_record_t *me, i
   case CMD_ADMIN_SET_USERKEY: {
     /* your own key: any admin */
     char name[64];
-    if (me && payload && sscanf(payload, "%63[^|]", name) == 1 &&
+    if (me && payload && usscanf(payload, "%63[^|]", name) == 1 &&
         strcasecmp(name, me->name) == 0)
       return 0;
     return user_target_flag(state, payload);
@@ -9437,7 +8738,7 @@ static bool admin_user_access(hub_state_t *state, hub_client_t *client, const ch
   char msg[160];
   hub_user_record_t *t = user_by_name(state, name);
   if (!t) {
-    snprintf(msg, sizeof(msg), "no user called \"%.63s\"", name);
+    usnprintf(msg, sizeof(msg), "no user called \"%.*s\"", uprec(name, 63), name);
     return admin_err(state, client, "user.not_found", msg, "user list");
   }
   char sync[MAX_BUFFER] = "";
@@ -9447,7 +8748,7 @@ static bool admin_user_access(hub_state_t *state, hub_client_t *client, const ch
       return admin_err(state, client, "user.not_admin",
                        "flags are for admins; an oper has channels", "user chan add|del");
     char old[USER_FLAGS_MAX + 1], nw[USER_FLAGS_MAX + 1];
-    snprintf(old, sizeof(old), "%s", hub_user_flags(state, t->uuid));
+    usnprintf(old, sizeof(old), "%s", hub_user_flags(state, t->uuid));
     if (!hub_uflags_edit(old, f2, nw, sizeof(nw)) || !nw[0])
       return admin_err(state, client, "user.bad_flags",
                        "flags are +a (full admin) or letters from bchou; +x-y changes some",
@@ -9487,7 +8788,7 @@ static bool admin_user_access(hub_state_t *state, hub_client_t *client, const ch
     if (add && strcmp(f3, "*") != 0 && !hub_chan_live(state, f3, NULL, 0))
       return mf_status_err(state, client, HUB_MODES_NOT_MANAGED, f3);
     if (!add && missing) {
-      snprintf(msg, sizeof(msg), "%.63s has no %s", t->name,
+      usnprintf(msg, sizeof(msg), "%.*s has no %s", uprec(t->name, 63), t->name,
                strcmp(f3, "*") == 0 ? "channels" : f3);
       return admin_err(state, client, "user.chan_not_found", msg, "user show <name>");
     }
@@ -9579,7 +8880,7 @@ static bool admin_upgrade_start(hub_state_t *state, hub_client_t *client, const 
   /* One upgrade at a time, mesh-wide: every hub holds the copy of the one in flight,
    * between its steps and on hold too, when no freeze says so. */
   if (state->splan.active && strcmp(state->splan.driver, state->hub_uuid) != 0) {
-    snprintf(why, sizeof(why), "an upgrade to %s driven by %s is in progress", state->splan.bot_target,
+    usnprintf(why, sizeof(why), "an upgrade to %s driven by %s is in progress", state->splan.bot_target,
              hub_who(state, 'h', state->splan.driver));
     return admin_err(state, client, "upg.busy", why, "upgrade status; upgrade abort stops it");
   }
@@ -9595,7 +8896,7 @@ static bool admin_upgrade_start(hub_state_t *state, hub_client_t *client, const 
       state->upg_start_wait.active = true;
       state->upg_start_wait.admin_fd = client->fd;
       state->upg_start_wait.admin_serial = client->conn_serial;
-      snprintf(state->upg_start_wait.payload, sizeof(state->upg_start_wait.payload), "%s",
+      usnprintf(state->upg_start_wait.payload, sizeof(state->upg_start_wait.payload), "%s",
                payload);
       return true;
     }
@@ -9604,7 +8905,7 @@ static bool admin_upgrade_start(hub_state_t *state, hub_client_t *client, const 
     char gone[320];
     int missing = upgrade_hubs_missing(state, gone, sizeof(gone));
     if (missing > 0) {
-      snprintf(why, sizeof(why), "%d hub%s not linked: %s", missing, missing == 1 ? "" : "s",
+      usnprintf(why, sizeof(why), "%d hub%s not linked: %s", missing, missing == 1 ? "" : "s",
                gone);
       return admin_err(state, client, "upg.hubs_missing", why,
                        "bring it back, or remove it with hub del; then start again");
@@ -9665,7 +8966,7 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
     if (need && (!me || !hub_user_has_flag(state, me->uuid, need))) {
       hub_log_warning("[ADMIN] %s refused 0x%02x: needs +%c\n", hub_who_client(state, client),
                       (unsigned)cmd, need);
-      snprintf(msg, sizeof(msg), "this needs +%c (%s)", need, admin_flag_word(need));
+      usnprintf(msg, sizeof(msg), "this needs +%c (%s)", need, admin_flag_word(need));
       return admin_err(state, client, "user.no_flag", msg,
                        need == 'a' ? "ask a full admin (+a)" : "ask a full admin (+a) for the flag");
     }
@@ -9749,9 +9050,9 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
         return admin_err(state, client, "upg.not_held", "no upgrade is on hold", "upgrade status");
       long long id = (long long)known->started;
       char frame[96];
-      snprintf(frame, sizeof(frame), "C|%lld|%lld", id, (long long)time(NULL));
+      usnprintf(frame, sizeof(frame), "C|%lld|%lld", id, (long long)time(NULL));
       char key[96];
-      snprintf(key, sizeof(key), "pc:%lld:%lld", id, (long long)time(NULL));
+      usnprintf(key, sizeof(key), "pc:%lld:%lld", id, (long long)time(NULL));
       op_forward_seen_check_and_add(state, key);
       if (state->plan.active) plan_continue(state, true);
       plan_send_all(state, frame, NULL);
@@ -9768,12 +9069,12 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
             state->upgrade.nodes[i].state == UPG_NODE_COMMITTED)
           moved++;
       char id[64];
-      snprintf(id, sizeof(id), "%s", run ? state->upgrade.id : "");
+      usnprintf(id, sizeof(id), "%s", run ? state->upgrade.id : "");
       int step = state->plan.step + 1, steps = plan_steps(&state->plan);
       if (run) hub_upgrade_abort(state, "aborted by admin");
       if (state->plan.active) {
         char why[96];
-        snprintf(why, sizeof(why), "aborted by admin before step %d/%d", step,
+        usnprintf(why, sizeof(why), "aborted by admin before step %d/%d", step,
                  steps);
         plan_stop(state, why);
       }
@@ -9807,14 +9108,14 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
       bool had = state->rollup.have_plan;
       char had_bot[64] = "", had_hub[64] = "";
       if (had) {
-        snprintf(had_bot, sizeof(had_bot), "%s", state->rollup.target);
-        snprintf(had_hub, sizeof(had_hub), "%s", state->rollup.hub_target);
+        usnprintf(had_bot, sizeof(had_bot), "%s", state->rollup.target);
+        usnprintf(had_hub, sizeof(had_hub), "%s", state->rollup.hub_target);
       }
       hub_rollup_forget(state, "forgotten by admin");
       char id[64], fwd[96];
       generate_request_id(id, sizeof(id));
       op_forward_seen_check_and_add(state, id);
-      snprintf(fwd, sizeof(fwd), "%s|%lld", id, (long long)time(NULL));
+      usnprintf(fwd, sizeof(fwd), "%s|%lld", id, (long long)time(NULL));
       int told = 0;
       for (int i = 0; i < state->client_count; i++) {
         hub_client_t *c = state->clients[i];
@@ -9946,7 +9247,7 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
     char id[64], fwd[160];
     generate_request_id(id, sizeof(id));
     op_forward_seen_check_and_add(state, id);
-    snprintf(fwd, sizeof(fwd), "%s|%lld|%s", id, (long long)time(NULL), target);
+    usnprintf(fwd, sizeof(fwd), "%s|%lld|%s", id, (long long)time(NULL), target);
     /* A bot connected here needs no other hub; all, or one elsewhere, floods. */
     int told = (all || here == 0) ? cfg_resync_flood(state, NULL, fwd) : 0;
     hub_log_info("[ADMIN] Resync %s: full config queued to %d bot(s) here, %d hub(s) asked\n",
@@ -9978,7 +9279,7 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
      * that no longer lists the deleted bot and ends in the T| marker, so
      * it drops the bot from its trusted list (no more ~B2 or op grants). */
     char sync[256 + RV_LINE_MAX];
-    int sl = snprintf(sync, sizeof(sync), "b|%s|d|1|%lld\n", payload, (long long)del_ts);
+    int sl = usnprintf(sync, sizeof(sync), "b|%s|d|1|%lld\n", payload, (long long)del_ts);
     const hub_revoked_t *rv = hub_revoke_find(state, payload);
     if (rv && sl > 0 && sl < (int)sizeof(sync))
       hub_revoke_format(rv, sync + sl, sizeof(sync) - (size_t)sl);
@@ -10026,12 +9327,12 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
       }
     }
     if (!hit) {
-      snprintf(msg, sizeof(msg), "no registered bot is called or has the uuid \"%.64s\"",
-               payload);
+      usnprintf(msg, sizeof(msg), "no registered bot is called or has the uuid \"%.*s\"",
+               uprec(payload, 64), payload);
       return admin_err(state, client, "bot.not_found", msg, "bot list");
     }
     if (matches > 1) {
-      snprintf(msg, sizeof(msg), "%d bots are called \"%.64s\"", matches, payload);
+      usnprintf(msg, sizeof(msg), "%d bots are called \"%.*s\"", matches, uprec(payload, 64), payload);
       reply_err(&r, "bot.ambiguous", msg, "bot show <uuid>");
       for (int i = 0; i < state->bot_count; i++) {
         const config_entry_t *n = bot_entry_rec(&state->bots[i], "n");
@@ -10099,7 +9400,7 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
      * during 'ircbot -setup'.  Only the public key reaches the hub. */
     char nick[64] = {0}, uuid_in[64] = {0}, pubkey_in[256] = {0};
     if (!payload || !*payload ||
-        sscanf(payload, "%63[^|]|%63[^|]|%255s", nick, uuid_in, pubkey_in) < 3)
+        usscanf(payload, "%63[^|]|%63[^|]|%255s", nick, uuid_in, pubkey_in) < 3)
       return admin_err(state, client, "bot.usage",
                        "bot add needs a nick, a uuid and a key",
                        "bot add <nick> <uuid> <key>");
@@ -10107,7 +9408,7 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
       return admin_err(state, client, "bot.bad_uuid", "that is not a valid uuid",
                        "8-4-4-4-12 hex digits");
     if (strlen(pubkey_in) != COMBINED_KEY_B64) {
-      snprintf(msg, sizeof(msg), "the key must be %d base64 characters (got %zu)",
+      usnprintf(msg, sizeof(msg), "the key must be %d base64 characters (got %zu)",
                COMBINED_KEY_B64, strlen(pubkey_in));
       return admin_err(state, client, "bot.bad_key", msg,
                        "the public key the bot's -setup printed");
@@ -10133,14 +9434,14 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
                          "that uuid belongs to a deleted bot",
                          "hub purge now removes its tombstone");
       const config_entry_t *n = bot_entry_rec(old, "n");
-      snprintf(msg, sizeof(msg), "uuid already registered (%.63s)",
-               n && n->value[0] ? n->value : "no nick");
+      usnprintf(msg, sizeof(msg), "uuid already registered (%.*s)",
+               uprec(n && n->value[0] ? n->value : "no nick", 63), n && n->value[0] ? n->value : "no nick");
       return admin_err(state, client, "bot.exists", msg, "bot list");
     }
     /* the table holds deleted bots' tombstones too: a full one used to answer
      * bot.added and store nothing (100-bot run, 2026-11-24) */
     if (state->bot_count >= MAX_BOTS) {
-      snprintf(msg, sizeof(msg), "this network already holds %d bots, the most it can", MAX_BOTS);
+      usnprintf(msg, sizeof(msg), "this network already holds %d bots, the most it can", MAX_BOTS);
       return admin_err(state, client, "bot.full", msg,
                        "bot del a bot first (hub purge now removes deleted bots' tombstones)");
     }
@@ -10316,7 +9617,7 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
       return admin_err(state, client, "peer.usage", "say which hub", "hub del <uuid|name>");
     int target = peer_find(state, payload);
     if (target < 0) {
-      snprintf(msg, sizeof(msg), "no hub %.60s: none with that uuid or name", payload);
+      usnprintf(msg, sizeof(msg), "no hub %.*s: none with that uuid or name", uprec(payload, 60), payload);
       return admin_err(state, client, "peer.not_found", msg, "hub list");
     }
     hub_peer_config_t gone = state->peers[target];
@@ -10354,13 +9655,13 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
     /* "<#|uuid|name>:<pubkey>" — peer set <peer> key <key>.  The link is
      * dropped at once so it comes back authenticated with the new key. */
     char sel[64] = "", pubkey_b64[128] = "";
-    if (!payload || sscanf(payload, "%63[^:]:%127s", sel, pubkey_b64) != 2 ||
+    if (!payload || usscanf(payload, "%63[^:]:%127s", sel, pubkey_b64) != 2 ||
         !sel[0] || !pubkey_b64[0])
       return admin_err(state, client, "peer.usage", "say which hub and the key",
                        "hub set <#|uuid|name> key <key>");
     int pi = peer_find(state, sel);
     if (pi < 0) {
-      snprintf(msg, sizeof(msg), "no hub #%.40s, and none with that uuid or name", sel);
+      usnprintf(msg, sizeof(msg), "no hub #%.*s, and none with that uuid or name", uprec(sel, 40), sel);
       return admin_err(state, client, "peer.not_found", msg, "hub list");
     }
     int dec_len = 0;
@@ -10396,8 +9697,8 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
     hub_log_info("[HUB] %s pubkey set by %s\n", p->uuid[0] ? hub_who(state, 'h', p->uuid) : p->ip,
                  hub_who_client(state, client));
     char uuid[64], name[64];
-    snprintf(uuid, sizeof(uuid), "%s", p->uuid);
-    snprintf(name, sizeof(name), "%s", p->friendly_name);
+    usnprintf(uuid, sizeof(uuid), "%s", p->uuid);
+    usnprintf(name, sizeof(name), "%s", p->friendly_name);
     hub_client_t *c = peer_client(state, p);
     bool relinked = c != NULL;
     if (c) hub_disconnect_client(state, c);   /* D9: relink with the new key now */
@@ -10427,7 +9728,7 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
       char op[16] = "";
       if (e) parse_global_channel_value(e->value, NULL, 0, NULL, 0, NULL, op, sizeof(op));
       if (!e || strcmp(op, "del") == 0) {
-        snprintf(msg, sizeof(msg), "%.64s is not a managed channel", payload);
+        usnprintf(msg, sizeof(msg), "%.*s is not a managed channel", uprec(payload, 64), payload);
         return admin_err(state, client, "channel.not_found", msg, "channel list");
       }
       reply_ok(&r, "channel.show");
@@ -10534,7 +9835,7 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
     hub_storage_update_global_entry(state, "c", payload, "", "del", now);
     state->config_dirty = true;
     char sync_msg[256];
-    snprintf(sync_msg, sizeof(sync_msg), "c|%s||del|%ld\n", payload, (long)now);
+    usnprintf(sync_msg, sizeof(sync_msg), "c|%s||del|%ld\n", payload, (long)now);
     hub_broadcast_config_to_bots(state, sync_msg);
     hub_broadcast_sync_to_peers(state, sync_msg, -1);
     reply_t r;
@@ -10585,7 +9886,7 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
     char op[16] = "";
     if (ce) parse_global_channel_value(ce->value, NULL, 0, NULL, 0, NULL, op, sizeof(op));
     if (!ce || strcmp(op, "del") == 0) {
-      snprintf(msg, sizeof(msg), "%.64s is not a managed channel", channel);
+      usnprintf(msg, sizeof(msg), "%.*s is not a managed channel", uprec(channel, 64), channel);
       return admin_err(state, client, "channel.not_found", msg, "channel list");
     }
     if (ce_start(state, "who", channel, "ADMIN", "", "", client)) return true;
@@ -10649,7 +9950,7 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
     int purged_count = hub_execute_purge(state, cutoff, &tombs);
     if (!hub_broadcast_purge(state, cutoff)) {
       reply_free(&tombs);
-      snprintf(msg, sizeof(msg),
+      usnprintf(msg, sizeof(msg),
                "purged %d tombstones here, but the purge could not be sent to peers",
                purged_count);
       return admin_err(state, client, "tomb.not_sent", msg, NULL);
@@ -10692,14 +9993,14 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
                        "autopurge takes a whole number of days (0 = off)",
                        "hub set autopurge <days|0>");
     char old[16], val[16];
-    snprintf(old, sizeof(old), "%d", state->purge_days_setting);
+    usnprintf(old, sizeof(old), "%d", state->purge_days_setting);
     /* Mesh-wide (hs|autopurge): every hub purges on the same schedule, the
      * elected leader runs it. */
     hub_gsetting_set(state, "autopurge", (int)udays);  /* 0 = disabled */
     char line[HS_LINE_MAX];
     if (hub_gsetting_format(state, "autopurge", line, sizeof(line)) > 0)
       hub_broadcast_sync_to_peers(state, line, -1);
-    snprintf(val, sizeof(val), "%d", state->purge_days_setting);
+    usnprintf(val, sizeof(val), "%d", state->purge_days_setting);
     return hub_set_reply(state, client, "autopurge", old, val, false,
                          linked_peer_count(state));
   }
@@ -10716,8 +10017,8 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
            hub_ip_format(AF_INET6, a6, canon6, sizeof(canon6)) < 0))
         return admin_err(state, client, "hub.bad_ip", "not an IPv6 address",
                          "hub set bindip6 <v6 address|off>");
-      snprintf(old6, sizeof(old6), "%s", state->bind_ip6[0] ? state->bind_ip6 : "off");
-      snprintf(state->bind_ip6, sizeof(state->bind_ip6), "%s", canon6);
+      usnprintf(old6, sizeof(old6), "%s", state->bind_ip6[0] ? state->bind_ip6 : "off");
+      usnprintf(state->bind_ip6, sizeof(state->bind_ip6), "%s", canon6);
       state->config_dirty = true;
       return hub_set_reply(state, client, "bindip6", old6, canon6[0] ? canon6 : "off", true, -1);
     }
@@ -10729,12 +10030,12 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
       return admin_err(state, client, "hub.bad_ip", "not an IPv4 or IPv6 address",
                        "hub set bindip <a.b.c.d|v6 address|::>");
     char old[64];
-    snprintf(old, sizeof(old), "%s", state->bind_ip[0] ? state->bind_ip : "0.0.0.0");
-    snprintf(state->bind_ip, sizeof(state->bind_ip), "%s", canon);
+    usnprintf(old, sizeof(old), "%s", state->bind_ip[0] ? state->bind_ip : "0.0.0.0");
+    usnprintf(state->bind_ip, sizeof(state->bind_ip), "%s", canon);
     state->config_dirty = true;
     time_t now = time(NULL);
     char sync_msg[256];
-    snprintf(sync_msg, sizeof(sync_msg), "bind_ip|%s|%ld\n", canon, (long)now);
+    usnprintf(sync_msg, sizeof(sync_msg), "bind_ip|%s|%ld\n", canon, (long)now);
     hub_broadcast_sync_to_peers(state, sync_msg, -1);
     return hub_set_reply(state, client, "bindip", old, state->bind_ip, true,
                          linked_peer_count(state));
@@ -10748,8 +10049,8 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
       return admin_err(state, client, "hub.bad_name",
                        "a hub name is 1-63 characters of A-Z a-z 0-9 . _ -", NULL);
     char old[64];
-    snprintf(old, sizeof(old), "%s", hub_display_name(state));
-    snprintf(state->hub_friendly_name, sizeof(state->hub_friendly_name), "%s", payload);
+    usnprintf(old, sizeof(old), "%s", hub_display_name(state));
+    usnprintf(state->hub_friendly_name, sizeof(state->hub_friendly_name), "%s", payload);
     state->config_dirty = true;
     /* Peers learn names from mesh-state gossip (process_mesh_state), not from
      * sync lines; gossip now. */
@@ -10763,14 +10064,14 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
     if (!payload || !payload[0] || !hub_parse_uint(payload, 65535, &uport) || uport < 1)
       return admin_err(state, client, "hub.bad_port", "port must be 1-65535", NULL);
     char old[16], val[16];
-    snprintf(old, sizeof(old), "%d", state->port);
+    usnprintf(old, sizeof(old), "%d", state->port);
     state->port = (int)uport;
     state->config_dirty = true;
     time_t now = time(NULL);
     char sync_msg[256];
-    snprintf(sync_msg, sizeof(sync_msg), "port|%d|%ld\n", state->port, (long)now);
+    usnprintf(sync_msg, sizeof(sync_msg), "port|%d|%ld\n", state->port, (long)now);
     hub_broadcast_sync_to_peers(state, sync_msg, -1);
-    snprintf(val, sizeof(val), "%d", state->port);
+    usnprintf(val, sizeof(val), "%d", state->port);
     return hub_set_reply(state, client, "port", old, val, true, linked_peer_count(state));
   }
 
@@ -10958,7 +10259,6 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
     stats_timer(&r, "purge", 86400,
                 state->purge_days_setting > 0 && state->last_purge > 0 ? state->last_purge : -1,
                 now);
-    stats_timer(&r, "roster", BOT_PRESENCE_INTERVAL, state->last_presence_gossip, now);
     if (state->p2) {
       /* Presence v2 keeps CLOCK_MONOTONIC milliseconds. */
       struct timespec ts;
@@ -10974,7 +10274,7 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
     for (int op = 0; op < 256; op++) {
       if (!st->rx_frames[op] && !st->tx_frames[op]) continue;
       char code[8];
-      snprintf(code, sizeof(code), "0x%02X", (unsigned)op);
+      usnprintf(code, sizeof(code), "0x%02X", (unsigned)op);
       reply_rec(&r, "op");
       reply_kv(&r, "code", code);
       reply_kvu(&r, "rx_f", st->rx_frames[op]);
@@ -11015,14 +10315,14 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
     }
     dedup[dw] = '\0';
     char old[MAX_OPT_FLAGS + 1];
-    snprintf(old, sizeof(old), "%s", state->opt_flags);
-    snprintf(state->opt_flags, sizeof(state->opt_flags), "%s", dedup);
+    usnprintf(old, sizeof(old), "%s", state->opt_flags);
+    usnprintf(state->opt_flags, sizeof(state->opt_flags), "%s", dedup);
     /* Past the previous stamp: a set and a clear in the same second must not
      * tie, or peers keep whichever arrived and the mesh splits. */
     state->opt_flags_ts = hub_lww_next_ts(state->opt_flags_ts);
     state->config_dirty = true;
     char sync_pkt[64];
-    snprintf(sync_pkt, sizeof(sync_pkt), "opt|%s|%ld\n", state->opt_flags,
+    usnprintf(sync_pkt, sizeof(sync_pkt), "opt|%s|%ld\n", state->opt_flags,
              (long)state->opt_flags_ts);
     hub_broadcast_sync_to_peers(state, sync_pkt, -1);
     broadcast_full_config_to_all_bots(state);
@@ -11065,7 +10365,7 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
                                  : "user add oper <name> <key> <mask> <*|#chan,#chan>";
     char pname[64], ppub[COMBINED_KEY_B64 + 2], pmask[MAX_MASK_LEN], pacc[512] = "";
     if (!payload ||
-        sscanf(payload, "%63[^|]|%89[^|]|%255[^|]|%511[^|]", pname, ppub, pmask, pacc) < 3)
+        usscanf(payload, "%63[^|]|%89[^|]|%255[^|]|%511[^|]", pname, ppub, pmask, pacc) < 3)
       return admin_err(state, client, "user.usage", "user add needs a name, a key and a mask",
                        usage);
     if (!pacc[0])
@@ -11084,7 +10384,7 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
                          "+a, +chu, +b · help user add lists the flags");
     } else {
       char work[512];
-      snprintf(work, sizeof(work), "%s", pacc);
+      usnprintf(work, sizeof(work), "%s", pacc);
       char *save = NULL;
       for (char *t = strtok_r(work, ",", &save); t; t = strtok_r(NULL, ",", &save)) {
         bool dup = false;
@@ -11093,7 +10393,7 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
         if (!hub_uchan_name_ok(t) || nchans >= 16)
           return admin_err(state, client, "user.bad_chans",
                            "channels are * (every channel) or up to 16 of #a,#b", usage);
-        snprintf(chans[nchans++], MAX_CHAN, "%s", t);
+        usnprintf(chans[nchans++], MAX_CHAN, "%s", t);
       }
       bool star = false;
       for (int k = 0; k < nchans; k++) star |= strcmp(chans[k], "*") == 0;
@@ -11122,11 +10422,11 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
       const hub_user_record_t *o = &state->user_records[i];
       if (!o->is_active) continue;
       if (strcasecmp(o->name, pname) == 0) {
-        snprintf(msg, sizeof(msg), "the name %.63s is taken", pname);
+        usnprintf(msg, sizeof(msg), "the name %.*s is taken", uprec(pname, 63), pname);
         return admin_err(state, client, "user.name_taken", msg, "user list");
       }
       if (o->has_pubkey && strcmp(o->pubkey_b64, ppub) == 0) {
-        snprintf(msg, sizeof(msg), "that key already belongs to %.63s", o->name);
+        usnprintf(msg, sizeof(msg), "that key already belongs to %.*s", uprec(o->name, 63), o->name);
         return admin_err(state, client, "user.key_taken", msg, NULL);
       }
     }
@@ -11145,8 +10445,8 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
     generate_uuid_v4(new_uuid, sizeof(new_uuid));
     hub_user_record_t *u = &state->user_records[state->user_record_count++];
     memset(u, 0, sizeof(*u));
-    snprintf(u->uuid, sizeof(u->uuid), "%s", new_uuid);
-    snprintf(u->name, sizeof(u->name), "%s", pname);
+    usnprintf(u->uuid, sizeof(u->uuid), "%s", new_uuid);
+    usnprintf(u->name, sizeof(u->name), "%s", pname);
     memcpy(u->pubkey_b64, ppub, COMBINED_KEY_B64);  /* validated: 88 chars */
     u->pubkey_b64[COMBINED_KEY_B64] = '\0';
     u->has_pubkey = true;
@@ -11156,8 +10456,8 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
     u->timestamp = now;
     hub_mask_record_t *m = &state->mask_records[state->mask_record_count++];
     memset(m, 0, sizeof(*m));
-    snprintf(m->uuid, sizeof(m->uuid), "%s", new_uuid);
-    snprintf(m->mask, sizeof(m->mask), "%s", pmask);
+    usnprintf(m->uuid, sizeof(m->uuid), "%s", new_uuid);
+    usnprintf(m->mask, sizeof(m->mask), "%s", pmask);
     m->is_active = true;
     m->last_used = 0;
     m->timestamp = now;
@@ -11176,7 +10476,7 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
     char sync[MAX_BUFFER];
     int so = hub_format_user_record(u, sync, sizeof(sync));
     if (so < 0 || so >= (int)sizeof(sync)) so = 0;
-    int w = snprintf(sync + so, sizeof(sync) - (size_t)so, "m|%s|%s|add|0|%ld\n", m->uuid,
+    int w = usnprintf(sync + so, sizeof(sync) - (size_t)so, "m|%s|%s|add|0|%ld\n", m->uuid,
                      m->mask, (long)now);
     if (w > 0 && w < (int)sizeof(sync) - so) so += w;
     hub_access_append(state, sync, (int)sizeof(sync), &so, access_same_user, new_uuid);
@@ -11214,7 +10514,7 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
       return admin_err(state, client, "user.usage", "say which user", "user del <name>");
     hub_user_record_t *target = user_by_name(state, payload);
     if (!target) {
-      snprintf(msg, sizeof(msg), "no user called \"%.64s\"", payload);
+      usnprintf(msg, sizeof(msg), "no user called \"%.*s\"", uprec(payload, 64), payload);
       return admin_err(state, client, "user.not_found", msg, "user list");
     }
     if (target->type == 'a' && last_full_admin(state, target->uuid))
@@ -11247,7 +10547,7 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
       mr->is_active = false;
       mr->timestamp = hub_lww_next_ts(mr->timestamp);
       masks_dropped++;
-      int w = snprintf(sync + sync_len, sync_cap - (size_t)sync_len,
+      int w = usnprintf(sync + sync_len, sync_cap - (size_t)sync_len,
                        "m|%s|%s|del|%lld|%lld\n", mr->uuid, mr->mask,
                        (long long)mr->last_used, (long long)mr->timestamp);
       /* cannot overflow: sync_cap holds a line for every mask slot */
@@ -11272,7 +10572,11 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
 
   case CMD_ADMIN_ADD_USERMASK: {
     char pname[64], pmask[MAX_MASK_LEN];
-    if (!payload || sscanf(payload, "%63[^|]|%255s", pname, pmask) < 2)
+    /* exactly name|mask: a third field would end up inside the mask
+     * (the console sends a mask's '|' as %7C) */
+    const char *bar = payload ? strchr(payload, '|') : NULL;
+    if (!payload || usscanf(payload, "%63[^|]|%255s", pname, pmask) < 2 ||
+        (bar && strchr(bar + 1, '|')))
       return admin_err(state, client, "user.usage", "say which user and mask",
                        "user mask add <name> <mask>");
     if (!strchr(pmask, '!') || !strchr(pmask, '@'))
@@ -11280,7 +10584,7 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
                        "a mask needs ! and @ (nick!user@host)", NULL);
     hub_user_record_t *target = user_by_name(state, pname);
     if (!target) {
-      snprintf(msg, sizeof(msg), "no user called \"%.63s\"", pname);
+      usnprintf(msg, sizeof(msg), "no user called \"%.*s\"", uprec(pname, 63), pname);
       return admin_err(state, client, "user.not_found", msg, "user list");
     }
     /* Duplicate active mask is an error; a tombstone for the same mask is
@@ -11291,7 +10595,7 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
           strcasecmp(state->mask_records[i].mask, pmask) != 0)
         continue;
       if (state->mask_records[i].is_active) {
-        snprintf(msg, sizeof(msg), "%.63s already has that mask", target->name);
+        usnprintf(msg, sizeof(msg), "%.*s already has that mask", uprec(target->name, 63), target->name);
         return admin_err(state, client, "user.mask_exists", msg, "user show <name>");
       }
       m = &state->mask_records[i];
@@ -11303,18 +10607,18 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
         return admin_err(state, client, "user.mask_full", "the usermask table is full",
                          "hub purge removes old tombstones");
       char tuuid_add[37];
-      snprintf(tuuid_add, sizeof(tuuid_add), "%s", target->uuid);
+      usnprintf(tuuid_add, sizeof(tuuid_add), "%s", target->uuid);
       m = &state->mask_records[state->mask_record_count++];
       memset(m, 0, sizeof(*m));
-      snprintf(m->uuid, sizeof(m->uuid), "%s", tuuid_add);
-      snprintf(m->mask, sizeof(m->mask), "%s", pmask);
+      usnprintf(m->uuid, sizeof(m->uuid), "%s", tuuid_add);
+      usnprintf(m->mask, sizeof(m->mask), "%s", pmask);
       m->last_used = 0;
       m->timestamp = time(NULL);
     }
     m->is_active = true;
     state->config_dirty = true;
     char sync[MAX_BUFFER];
-    snprintf(sync, sizeof(sync), "m|%s|%s|add|%lld|%lld\n", m->uuid, m->mask,
+    usnprintf(sync, sizeof(sync), "m|%s|%s|add|%lld|%lld\n", m->uuid, m->mask,
              (long long)m->last_used, (long long)m->timestamp);
     hub_broadcast_config_to_bots(state, sync);
     hub_broadcast_sync_to_peers(state, sync, -1);
@@ -11331,12 +10635,16 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
 
   case CMD_ADMIN_DEL_USERMASK: {
     char pname[64], pmask[MAX_MASK_LEN];
-    if (!payload || sscanf(payload, "%63[^|]|%255s", pname, pmask) < 2)
+    /* exactly name|mask: a third field would end up inside the mask
+     * (the console sends a mask's '|' as %7C) */
+    const char *bar = payload ? strchr(payload, '|') : NULL;
+    if (!payload || usscanf(payload, "%63[^|]|%255s", pname, pmask) < 2 ||
+        (bar && strchr(bar + 1, '|')))
       return admin_err(state, client, "user.usage", "say which user and mask",
                        "user mask del <name> <mask>");
     hub_user_record_t *target = user_by_name(state, pname);
     if (!target) {
-      snprintf(msg, sizeof(msg), "no user called \"%.63s\"", pname);
+      usnprintf(msg, sizeof(msg), "no user called \"%.*s\"", uprec(pname, 63), pname);
       return admin_err(state, client, "user.not_found", msg, "user list");
     }
     hub_mask_record_t *found = NULL;
@@ -11348,14 +10656,14 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
         break;
       }
     if (!found) {
-      snprintf(msg, sizeof(msg), "%.63s has no such mask", target->name);
+      usnprintf(msg, sizeof(msg), "%.*s has no such mask", uprec(target->name, 63), target->name);
       return admin_err(state, client, "user.mask_not_found", msg, "user show <name>");
     }
     found->is_active = false;
     found->timestamp = hub_lww_next_ts(found->timestamp);
     state->config_dirty = true;
     char sync[MAX_BUFFER];
-    snprintf(sync, sizeof(sync), "m|%s|%s|del|%lld|%lld\n", found->uuid, found->mask,
+    usnprintf(sync, sizeof(sync), "m|%s|%s|del|%lld|%lld\n", found->uuid, found->mask,
              (long long)found->last_used, (long long)found->timestamp);
     hub_broadcast_config_to_bots(state, sync);
     hub_broadcast_sync_to_peers(state, sync, -1);
@@ -11376,7 +10684,7 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
      * the old key stops working for the admin console and every bot at sync
      * speed. */
     char pname[64], ppub[COMBINED_KEY_B64 + 2];
-    if (!payload || sscanf(payload, "%63[^|]|%89s", pname, ppub) < 2)
+    if (!payload || usscanf(payload, "%63[^|]|%89s", pname, ppub) < 2)
       return admin_err(state, client, "user.usage", "say which user and the key",
                        "user set <name> key <key>");
     unsigned char praw[COMBINED_KEY_LEN];
@@ -11386,13 +10694,13 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
                        "the contents of their .public.b64");
     hub_user_record_t *target = user_by_name(state, pname);
     if (!target) {
-      snprintf(msg, sizeof(msg), "no user called \"%.63s\"", pname);
+      usnprintf(msg, sizeof(msg), "no user called \"%.*s\"", uprec(pname, 63), pname);
       return admin_err(state, client, "user.not_found", msg, "user list");
     }
     for (int i = 0; i < state->user_record_count; i++) {
       hub_user_record_t *o = &state->user_records[i];
       if (o != target && o->is_active && o->has_pubkey && strcmp(o->pubkey_b64, ppub) == 0) {
-        snprintf(msg, sizeof(msg), "that key already belongs to %.63s", o->name);
+        usnprintf(msg, sizeof(msg), "that key already belongs to %.*s", uprec(o->name, 63), o->name);
         return admin_err(state, client, "user.key_taken", msg, NULL);
       }
     }
@@ -11433,10 +10741,17 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
 
 // ========== OP Request Forwarding Helper Functions ==========
 
+/* Fail-secure (hardening F2): a failed RNG would hand out colliding ids and
+ * the seen-rings would drop real requests as repeats.  Stop the hub, like
+ * generate_uuid_v4: with no RNG it cannot seal a frame either (every IV is
+ * RAND_bytes), and cron's keepalive restarts it. */
 static void generate_request_id(char *out_id, size_t len) {
   unsigned char rand_bytes[16];
-  RAND_bytes(rand_bytes, sizeof(rand_bytes));
-  snprintf(out_id, len, "%02x%02x%02x%02x-%02x%02x-%02x%02x",
+  if (RAND_bytes(rand_bytes, sizeof(rand_bytes)) != 1) {
+    hub_log_error("[HUB] RAND_bytes failed for a request id; stopping\n");
+    abort();
+  }
+  usnprintf(out_id, len, "%02x%02x%02x%02x-%02x%02x-%02x%02x",
            rand_bytes[0], rand_bytes[1], rand_bytes[2], rand_bytes[3],
            rand_bytes[4], rand_bytes[5], rand_bytes[6], rand_bytes[7]);
 }
@@ -11520,11 +10835,11 @@ static int add_pending_chan_request(hub_state_t *state, const char *request_id,
     if (p->active && now - p->timestamp > CHAN_REQUEST_TIMEOUT)
       p->active = false;
     if (!p->active) {
-      snprintf(p->request_id, sizeof(p->request_id), "%s", request_id);
-      snprintf(p->requester_uuid, sizeof(p->requester_uuid), "%s",
+      usnprintf(p->request_id, sizeof(p->request_id), "%s", request_id);
+      usnprintf(p->requester_uuid, sizeof(p->requester_uuid), "%s",
                requester_uuid);
-      snprintf(p->kind, sizeof(p->kind), "%s", kind);
-      snprintf(p->channel, sizeof(p->channel), "%s", channel);
+      usnprintf(p->kind, sizeof(p->kind), "%s", kind);
+      usnprintf(p->channel, sizeof(p->channel), "%s", channel);
       p->origin_fd = origin_fd;
       p->origin_serial = fd_conn_serial(state, origin_fd);
       p->timestamp = now;
@@ -11554,7 +10869,7 @@ static bool hub_bot_entry(hub_state_t *state, const char *uuid, const char *key,
       continue;
     for (int j = 0; j < state->bots[i].entry_count; j++) {
       if (strcmp(state->bots[i].entries[j].key, key) == 0) {
-        snprintf(out, out_len, "%s", state->bots[i].entries[j].value);
+        usnprintf(out, out_len, "%s", state->bots[i].entries[j].value);
         return out[0] != '\0';
       }
     }
@@ -11569,7 +10884,7 @@ static void chan_own_answer(hub_state_t *state, hub_client_t *client, const char
                             const char *status, const char *detail) {
   if (!rid || !rid[0]) return;
   char res[256];
-  snprintf(res, sizeof(res), "%s|%s|%s", rid, status, detail);
+  usnprintf(res, sizeof(res), "%s|%s|%s", rid, status, detail);
   send_cmd_to_bot(state, client, CMD_USER_CHAN_RESULT, res);
 }
 
@@ -11646,7 +10961,7 @@ static void process_chan_request(hub_state_t *state, hub_client_t *client,
   e->reply_fd = client->fd;
   e->reply_serial = client->conn_serial;
   e->reply_own = true;
-  snprintf(e->reply_rid, sizeof(e->reply_rid), "%s", rid);
+  usnprintf(e->reply_rid, sizeof(e->reply_rid), "%s", rid);
 }
 
 /* A bot answering a request (today only `key`).  Route it to the requester if
@@ -11658,7 +10973,7 @@ static void process_chan_reply(hub_state_t *state, hub_client_t *client,
 
   /* Parsed straight out of `payload`: the %[^|] conversions do not write to
    * their source, so there is no second copy of the key to wipe afterwards. */
-  if (sscanf(payload, "%63[^|]|%7[^|]|%64[^|]|%15[^|]", request_id, kind,
+  if (usscanf(payload, "%63[^|]|%7[^|]|%64[^|]|%15[^|]", request_id, kind,
              channel, status) != 4) {
     hub_log_warning("[HUB] Invalid CHAN_REPLY payload from %s\n", hub_who_client(state, client));
     return;
@@ -11693,7 +11008,7 @@ static void process_chan_reply(hub_state_t *state, hub_client_t *client,
     return;
 
   char out[MAX_BUFFER];
-  snprintf(out, sizeof(out), "%s|%s|%s|%s|%s", request_id, kind, channel,
+  usnprintf(out, sizeof(out), "%s|%s|%s|%s|%s", request_id, kind, channel,
            status, data);
 
   if (req->origin_fd == -1) {
@@ -11735,7 +11050,7 @@ static void process_chan_reply(hub_state_t *state, hub_client_t *client,
 static void process_forward_chan_reply(hub_state_t *state, hub_client_t *client,
                                        char *payload) {
   char request_id[64];
-  if (sscanf(payload, "%63[^|]", request_id) != 1) {
+  if (usscanf(payload, "%63[^|]", request_id) != 1) {
     hub_log_warning("[HUB] Invalid CHAN_FWD_REPLY from peer fd=%d\n", client->fd);
     return;
   }
@@ -11893,7 +11208,7 @@ static const char *ce_hub_version(const hub_state_t *state, const char *uuid) {
  * ring, key "end:<eid>"). */
 static void ce_end_send(hub_state_t *state, const char *id, const hub_client_t *skip) {
   char key[SEEN_FORWARD_ID_MAX];
-  snprintf(key, sizeof(key), "end:%s", id);
+  usnprintf(key, sizeof(key), "end:%s", id);
   if (op_forward_seen_check_and_add(state, key)) return;
   for (int i = 0; i < state->client_count; i++) {
     hub_client_t *c = state->clients[i];
@@ -11966,7 +11281,7 @@ static void ce_tg_answer(hub_state_t *state, const chan_elect_target_t *t, const
         c->conn_serial != t->reply_serial)
       continue;
     char res[256];
-    snprintf(res, sizeof(res), "%s|%s|%s", t->rid, status, detail);
+    usnprintf(res, sizeof(res), "%s|%s|%s", t->rid, status, detail);
     send_cmd_to_bot(state, c, CMD_USER_CHAN_RESULT, res);
     return;
   }
@@ -11980,16 +11295,16 @@ static void ce_tg_served(hub_state_t *state, chan_elect_t *e, chan_elect_target_
   t->st = ok ? 'o' : 'x';
   if (!e->origin) {
     char sub[sizeof(e->id) + sizeof(t->uuid) + 1];
-    snprintf(sub, sizeof(sub), "%s.%s", e->id, t->uuid);
+    usnprintf(sub, sizeof(sub), "%s.%s", e->id, t->uuid);
     ce_done_up_id(state, e, sub, by_uuid, by_nick, ok ? "ok" : "fail", ok ? detail : "bitch");
     return;
   }
   char d[200];
   if (ok)
-    snprintf(d, sizeof(d), "op by %.31s on %.63s", by_nick && by_nick[0] ? by_nick : by_uuid,
-             hub_name);
+    usnprintf(d, sizeof(d), "op by %.*s on %.*s", uprec(by_nick && by_nick[0] ? by_nick : by_uuid, 31), by_nick && by_nick[0] ? by_nick : by_uuid,
+             uprec(hub_name, 63), hub_name);
   else
-    snprintf(d, sizeof(d), "not authorised on %.64s and +bitch is on", e->channel);
+    usnprintf(d, sizeof(d), "not authorised on %.*s and +bitch is on", uprec(e->channel, 64), e->channel);
   ce_tg_answer(state, t, ok ? "ok" : "denied", d);
 }
 
@@ -12014,17 +11329,17 @@ static bool ce_try_local_batch(hub_state_t *state, chan_elect_t *e) {
       chan_elect_target_t *t = &e->tg[i];
       if (t->st != 'p') continue;
       char act[MAX_MASK_LEN + 320];
-      snprintf(act, sizeof(act), "%s.%s|op|%s|%s|%s|%s", e->id, t->uuid, e->channel, t->uuid,
+      usnprintf(act, sizeof(act), "%s.%s|op|%s|%s|%s|%s", e->id, t->uuid, e->channel, t->uuid,
                t->nick, t->hostmask);
       if (!send_cmd_to_bot(state, c, CMD_CHAN_DO, act)) break;
       t->st = 'd';
       sent++;
     }
     if (sent == 0) {
-      snprintf(b->reason, sizeof(b->reason), "unreachable");
+      usnprintf(b->reason, sizeof(b->reason), "unreachable");
       continue;
     }
-    snprintf(e->doing, sizeof(e->doing), "%s", b->uuid);
+    usnprintf(e->doing, sizeof(e->doing), "%s", b->uuid);
     e->phase = CE_LOCAL_DO;
     e->phase_at = time(NULL);
     return true;
@@ -12055,7 +11370,7 @@ static void ce_batch_next(hub_state_t *state, chan_elect_t *e) {
 /* Ask every local bot except the requester. */
 static void ce_probe_local(hub_state_t *state, chan_elect_t *e) {
   char probe[64 + 8 + MAX_CHAN + 4];
-  snprintf(probe, sizeof(probe), "%s|%s|%s", e->id, e->kind, e->channel);
+  usnprintf(probe, sizeof(probe), "%s|%s|%s", e->id, e->kind, e->channel);
   e->bot_n = 0;
   for (int i = 0; i < state->client_count && e->bot_n < MAX_CLIENTS; i++) {
     hub_client_t *c = state->clients[i];
@@ -12063,10 +11378,10 @@ static void ce_probe_local(hub_state_t *state, chan_elect_t *e) {
     if (strcmp(c->id, e->requester) == 0) continue; /* it cannot help itself */
     if (ce_target(e, c->id)) continue;               /* nor can a batch's bots */
     chan_elect_bot_t *b = &e->bots[e->bot_n++];
-    snprintf(b->uuid, sizeof(b->uuid), "%s", c->id);
+    usnprintf(b->uuid, sizeof(b->uuid), "%s", c->id);
     bot_nick_from_config(state, c->id, b->nick, sizeof(b->nick));
     b->st = send_cmd_to_bot(state, c, CMD_CHAN_PROBE, probe) ? 'a' : 'n';
-    if (b->st == 'n') snprintf(b->reason, sizeof(b->reason), "unreachable");
+    if (b->st == 'n') usnprintf(b->reason, sizeof(b->reason), "unreachable");
   }
   e->phase = CE_PROBE;
   e->phase_at = time(NULL);
@@ -12091,17 +11406,17 @@ static bool ce_try_local(hub_state_t *state, chan_elect_t *e) {
     char act[MAX_MASK_LEN + 256];
     bool mode = strcmp(e->kind, "mode") == 0, ban = strcmp(e->kind, "ban") == 0;
     if (mode)  /* the bot needs only eid|mode|channel */
-      snprintf(act, sizeof(act), "%s|%s|%s", e->id, e->kind, e->channel);
+      usnprintf(act, sizeof(act), "%s|%s|%s", e->id, e->kind, e->channel);
     else
-      snprintf(act, sizeof(act), "%s|%s|%s|%s|%s|%s", e->id, e->kind, e->channel,
+      usnprintf(act, sizeof(act), "%s|%s|%s|%s|%s|%s", e->id, e->kind, e->channel,
                e->requester, ban && !e->nick[0] ? "*" : e->nick, e->hostmask);
     /* mode and ban act on records the bot must hold first (C|/c|, B|) */
     if (!c || !(mode || ban ? send_cmd_to_bot_after_config(state, c, CMD_CHAN_DO, act)
                             : send_cmd_to_bot(state, c, CMD_CHAN_DO, act))) {
-      snprintf(b->reason, sizeof(b->reason), "unreachable");
+      usnprintf(b->reason, sizeof(b->reason), "unreachable");
       continue;
     }
-    snprintf(e->doing, sizeof(e->doing), "%s", b->uuid);
+    usnprintf(e->doing, sizeof(e->doing), "%s", b->uuid);
     e->phase = CE_LOCAL_DO;
     e->phase_at = time(NULL);
     return true;
@@ -12123,7 +11438,7 @@ static void ce_reasons(const chan_elect_t *e, char *out, size_t cap) {
         used[j] = true;
         n++;
       }
-    int w = snprintf(out + o, cap - o, "%s%d %s", o ? ", " : "", n, e->bots[i].reason);
+    int w = usnprintf(out + o, cap - o, "%s%d %s", o ? ", " : "", n, e->bots[i].reason);
     if (w < 0 || (size_t)w >= cap - o) break;
     o += (size_t)w;
   }
@@ -12151,9 +11466,9 @@ static void ce_who_answer(hub_state_t *state, hub_client_t *admin, chan_elect_t 
   if (!ok) {
     char why[160];
     ce_reasons(e, why, sizeof(why));
-    if (!why[0] && detail && detail[0]) snprintf(why, sizeof(why), "%s", detail);
-    if (!why[0] && asked > 0) snprintf(why, sizeof(why), "none is in the channel");
-    int mw = snprintf(msg, sizeof(msg), "no bot could list %s: %d bot%s asked on %d hub%s%s%s",
+    if (!why[0] && detail && detail[0]) usnprintf(why, sizeof(why), "%s", detail);
+    if (!why[0] && asked > 0) usnprintf(why, sizeof(why), "none is in the channel");
+    int mw = usnprintf(msg, sizeof(msg), "no bot could list %s: %d bot%s asked on %d hub%s%s%s",
                       e->channel, asked, asked == 1 ? "" : "s", hubs, hubs == 1 ? "" : "s",
                       why[0] ? "; " : "", why);
     if (mw < 0) msg[0] = '\0';
@@ -12162,8 +11477,8 @@ static void ce_who_answer(hub_state_t *state, hub_client_t *admin, chan_elect_t 
     return;
   }
   if (!chanwho_complete(&e->who)) {
-    snprintf(msg, sizeof(msg), "%.31s answered for %.64s but its list did not arrive whole",
-             by_nick && by_nick[0] ? by_nick : "a bot", e->channel);
+    usnprintf(msg, sizeof(msg), "%.*s answered for %.*s but its list did not arrive whole",
+             uprec(by_nick && by_nick[0] ? by_nick : "a bot", 31), by_nick && by_nick[0] ? by_nick : "a bot", uprec(e->channel, 64), e->channel);
     admin_err(state, admin, "channel.who_incomplete", msg, "channel who again");
     return;
   }
@@ -12260,8 +11575,8 @@ static void ce_batch_finish(hub_state_t *state, chan_elect_t *e) {
   }
   char why[160], d[256];
   ce_reasons(e, why, sizeof(why));
-  snprintf(d, sizeof(d), "no bot could: %d asked on %d hub%s%s%.120s", asked, hubs,
-           hubs == 1 ? "" : "s", why[0] ? "; " : "", why);
+  usnprintf(d, sizeof(d), "no bot could: %d asked on %d hub%s%s%.*s", asked, hubs,
+           hubs == 1 ? "" : "s", why[0] ? "; " : "", uprec(why, 120), why);
   int left = 0;
   for (int i = 0; i < e->tg_n; i++)
     if (e->tg[i].st == 'p' || e->tg[i].st == 'd') {
@@ -12326,28 +11641,28 @@ static void ce_finish(hub_state_t *state, chan_elect_t *e, const char *status,
       /* a bot's own request: ok / denied (policy: no ~B2 around it) / none
        * (nobody on any hub could: the bot may ask over IRC) */
       if (ok)
-        snprintf(res, sizeof(res), "%s|ok|%s by %.31s on %.63s", e->reply_rid,
-                 ce_kind_word(e->kind), by_nick && by_nick[0] ? by_nick : by_uuid, hub_name);
+        usnprintf(res, sizeof(res), "%s|ok|%s by %.*s on %.*s", e->reply_rid,
+                 ce_kind_word(e->kind), uprec(by_nick && by_nick[0] ? by_nick : by_uuid, 31), by_nick && by_nick[0] ? by_nick : by_uuid, uprec(hub_name, 63), hub_name);
       else if (bitch)
-        snprintf(res, sizeof(res), "%s|denied|not authorised on %.64s and +bitch is on",
-                 e->reply_rid, e->channel);
+        usnprintf(res, sizeof(res), "%s|denied|not authorised on %.*s and +bitch is on",
+                 e->reply_rid, uprec(e->channel, 64), e->channel);
       else {
         char why[160];
         ce_reasons(e, why, sizeof(why));
-        snprintf(res, sizeof(res), "%s|none|no bot could: %d asked on %d hub%s%s%.120s",
-                 e->reply_rid, asked, hubs, hubs == 1 ? "" : "s", why[0] ? "; " : "", why);
+        usnprintf(res, sizeof(res), "%s|none|no bot could: %d asked on %d hub%s%s%.*s",
+                 e->reply_rid, asked, hubs, hubs == 1 ? "" : "s", why[0] ? "; " : "", uprec(why, 120), why);
       }
     } else if (bitch)
-      snprintf(res, sizeof(res), "%s|fail|not authorised on %.64s and +bitch is on",
-               e->reply_rid, e->channel);
+      usnprintf(res, sizeof(res), "%s|fail|not authorised on %.*s and +bitch is on",
+               e->reply_rid, uprec(e->channel, 64), e->channel);
     else if (ok)
-      snprintf(res, sizeof(res), "%s|ok|%s by %.31s on %.63s", e->reply_rid,
-               ce_kind_word(e->kind), by_nick && by_nick[0] ? by_nick : by_uuid, hub_name);
+      usnprintf(res, sizeof(res), "%s|ok|%s by %.*s on %.*s", e->reply_rid,
+               ce_kind_word(e->kind), uprec(by_nick && by_nick[0] ? by_nick : by_uuid, 31), by_nick && by_nick[0] ? by_nick : by_uuid, uprec(hub_name, 63), hub_name);
     else {
       char why[160];
       ce_reasons(e, why, sizeof(why));
-      snprintf(res, sizeof(res), "%s|fail|no bot could: %d asked on %d hub%s%s%.120s",
-               e->reply_rid, asked, hubs, hubs == 1 ? "" : "s", why[0] ? "; " : "", why);
+      usnprintf(res, sizeof(res), "%s|fail|no bot could: %d asked on %d hub%s%s%.*s",
+               e->reply_rid, asked, hubs, hubs == 1 ? "" : "s", why[0] ? "; " : "", uprec(why, 120), why);
     }
     send_cmd_to_bot(state, c, CMD_USER_CHAN_RESULT, res);
     break;
@@ -12386,9 +11701,9 @@ static void ce_finish(hub_state_t *state, chan_elect_t *e, const char *status,
       char why[160];
       ce_reasons(e, why, sizeof(why));
       if (strcmp(status, "dynamic") == 0)
-        snprintf(why, sizeof(why), "+dynamicbans: it goes on while someone it matches is there");
-      if (!why[0] && detail && detail[0]) snprintf(why, sizeof(why), "%s", detail);
-      if (!why[0]) snprintf(why, sizeof(why), "no bot is in the channel and opped");
+        usnprintf(why, sizeof(why), "+dynamicbans: it goes on while someone it matches is there");
+      if (!why[0] && detail && detail[0]) usnprintf(why, sizeof(why), "%s", detail);
+      if (!why[0]) usnprintf(why, sizeof(why), "no bot is in the channel and opped");
       reply_kv(&r, "why", why);
     }
     reply_kvi(&r, "asked", asked);
@@ -12397,27 +11712,27 @@ static void ce_finish(hub_state_t *state, chan_elect_t *e, const char *status,
   } else if (admin && (absent || prot)) {
     char msg[256], hint[160];
     if (absent) {
-      snprintf(msg, sizeof(msg), "%.31s is not in %.64s", e->nick, e->channel);
-      snprintf(hint, sizeof(hint), "check the nick: the bots see the channel's members");
+      usnprintf(msg, sizeof(msg), "%.*s is not in %.*s", uprec(e->nick, 31), e->nick, uprec(e->channel, 64), e->channel);
+      usnprintf(hint, sizeof(hint), "check the nick: the bots see the channel's members");
     } else {
-      snprintf(msg, sizeof(msg), "%.31s is a bot or an authorised user in %.64s", e->nick,
-               e->channel);
-      snprintf(hint, sizeof(hint), "the bots never kick their own or a known user");
+      usnprintf(msg, sizeof(msg), "%.*s is a bot or an authorised user in %.*s", uprec(e->nick, 31), e->nick,
+               uprec(e->channel, 64), e->channel);
+      usnprintf(hint, sizeof(hint), "the bots never kick their own or a known user");
     }
     admin_err(state, admin, absent ? "channel.not_present" : "channel.protected", msg, hint);
   } else if (admin && bitch) {
     /* A bot answered fail|bitch: the nick is not authorised on a +bitch
      * channel (D12).  Deterministic for that nick, so no other bot is tried. */
     char msg[256];
-    snprintf(msg, sizeof(msg),
-             "%.31s is not authorised on %.64s and +bitch is on", e->nick, e->channel);
+    usnprintf(msg, sizeof(msg),
+             "%.*s is not authorised on %.*s and +bitch is on", uprec(e->nick, 31), e->nick, uprec(e->channel, 64), e->channel);
     char hint[160];
-    snprintf(hint, sizeof(hint),
-             "add the user as an operator, or channel set %.64s -bitch", e->channel);
+    usnprintf(hint, sizeof(hint),
+             "add the user as an operator, or channel set %.*s -bitch", uprec(e->channel, 64), e->channel);
     admin_err(state, admin, "channel.not_authorised", msg, hint);
   } else if (admin) {
     char code[24];
-    snprintf(code, sizeof(code), "channel.%s", e->kind);
+    usnprintf(code, sizeof(code), "channel.%s", e->kind);
     if (ok) {
       reply_t r;
       reply_init(&r);
@@ -12437,7 +11752,7 @@ static void ce_finish(hub_state_t *state, chan_elect_t *e, const char *status,
           /* the stored string and the warnings ride the apply answer: it is
            * the one reply channel mode gets */
           char eff_chan[MAX_CHAN];
-          snprintf(eff_chan, sizeof(eff_chan), "%s", cn);
+          usnprintf(eff_chan, sizeof(eff_chan), "%s", cn);
           mf_mode_card_extra(state, &r, eff_chan);
         }
       }
@@ -12447,17 +11762,17 @@ static void ce_finish(hub_state_t *state, chan_elect_t *e, const char *status,
       ce_reasons(e, why, sizeof(why));
       /* Only our own bots' reasons travel; the other hubs send counts. */
       if (!why[0] && !(detail && detail[0]) && asked > 0)
-        snprintf(why, sizeof(why), "none is in the channel and opped");
+        usnprintf(why, sizeof(why), "none is in the channel and opped");
       /* A long reason list is cut at 255 bytes, as irchub.rs cuts it
        * (trunc_string(.., 256)); only an encoding error leaves no text. */
       int mw;
       if (strcmp(e->kind, "mode") == 0)
-        mw = snprintf(msg, sizeof(msg), "no bot could apply the modes of %s: %d bot%s asked on %d hub%s%s%s",
+        mw = usnprintf(msg, sizeof(msg), "no bot could apply the modes of %s: %d bot%s asked on %d hub%s%s%s",
                       e->channel, asked, asked == 1 ? "" : "s", hubs, hubs == 1 ? "" : "s",
                       why[0] || (detail && detail[0]) ? "; " : "",
                       why[0] ? why : (detail ? detail : ""));
       else
-        mw = snprintf(msg, sizeof(msg), "no bot could %s %s on %s: %d bot%s asked on %d hub%s%s%s",
+        mw = usnprintf(msg, sizeof(msg), "no bot could %s %s on %s: %d bot%s asked on %d hub%s%s%s",
                       ce_kind_word(e->kind), e->nick, e->channel, asked, asked == 1 ? "" : "s", hubs,
                       hubs == 1 ? "" : "s", why[0] || (detail && detail[0]) ? "; " : "",
                       why[0] ? why : (detail ? detail : ""));
@@ -12491,7 +11806,7 @@ static void ce_done_up_id(hub_state_t *state, chan_elect_t *e, const char *id,
                           const char *bot_uuid, const char *bot_nick, const char *status,
                           const char *detail) {
   char buf[512];
-  snprintf(buf, sizeof(buf), "%s|%s|%s|%s|%s|%s|%s", id, state->hub_uuid,
+  usnprintf(buf, sizeof(buf), "%s|%s|%s|%s|%s|%s|%s", id, state->hub_uuid,
            hub_display_name(state), bot_uuid, bot_nick, status, detail);
   ce_up(state, e, CMD_CHAN_ELECT_DONE, buf);
 }
@@ -12526,18 +11841,18 @@ static void ce_try_hub(hub_state_t *state, chan_elect_t *e) {
       h->tried = true;
       hub_client_t *p = ce_peer(state, h->fd, h->serial);
       char buf[160 + CHAN_ELECT_BATCH_MAX * 65];
-      int n = snprintf(buf, sizeof(buf), "%s|%s|elect", e->id, h->uuid);
+      int n = usnprintf(buf, sizeof(buf), "%s|%s|elect", e->id, h->uuid);
       bool first = true;
       for (int j = 0; e->tg && j < e->tg_n && n > 0 && (size_t)n < sizeof(buf); j++) {
         if (e->tg[j].st != 'p') continue;
-        n += snprintf(buf + n, sizeof(buf) - (size_t)n, "%c%s", first ? '|' : ',',
+        n += usnprintf(buf + n, sizeof(buf) - (size_t)n, "%c%s", first ? '|' : ',',
                       e->tg[j].uuid);
         first = false;
       }
       if (!p || !peer_send_urgent(state, p, CMD_CHAN_ELECT_DO, buf)) break;
       for (int j = 0; j < e->tg_n; j++)
         if (e->tg[j].st == 'p') e->tg[j].st = 'd';
-      snprintf(e->doing, sizeof(e->doing), "%s", h->uuid);
+      usnprintf(e->doing, sizeof(e->doing), "%s", h->uuid);
       e->phase = CE_MESH_DO;
       e->phase_at = time(NULL);
       return;
@@ -12614,7 +11929,7 @@ static void ce_local_exhausted(hub_state_t *state, chan_elect_t *e) {
     return;
   }
   char fwd[MAX_MASK_LEN + 320];
-  snprintf(fwd, sizeof(fwd), "%s|%s|%s|%s|%s|%s|%s|%lld", e->id, state->hub_uuid,
+  usnprintf(fwd, sizeof(fwd), "%s|%s|%s|%s|%s|%s|%s|%lld", e->id, state->hub_uuid,
            e->kind, e->channel, e->requester, e->nick, e->hostmask, (long long)time(NULL));
   for (int i = 0; i < state->client_count; i++) {
     hub_client_t *c = state->clients[i];
@@ -12637,7 +11952,7 @@ static chan_elect_t *ce_start_x(hub_state_t *state, const char *kind, const char
     char rid[64];
     generate_request_id(rid, sizeof(rid));
     if (add_pending_chan_request(state, rid, requester, kind, channel, -1) < 0) return NULL;
-    snprintf(e->id, sizeof(e->id), "%s", rid);
+    usnprintf(e->id, sizeof(e->id), "%s", rid);
   } else {
     generate_request_id(e->id, sizeof(e->id));
   }
@@ -12648,11 +11963,11 @@ static chan_elect_t *ce_start_x(hub_state_t *state, const char *kind, const char
    * closes and a new one that takes over the fd must never meet. */
   e->admin_fd = admin ? admin->fd : -1;
   e->admin_serial = admin ? admin->conn_serial : 0;
-  snprintf(e->kind, sizeof(e->kind), "%s", kind);
-  snprintf(e->channel, sizeof(e->channel), "%s", channel);
-  snprintf(e->requester, sizeof(e->requester), "%s", requester);
-  snprintf(e->nick, sizeof(e->nick), "%s", nick ? nick : "");
-  snprintf(e->hostmask, sizeof(e->hostmask), "%s", hostmask ? hostmask : "");
+  usnprintf(e->kind, sizeof(e->kind), "%s", kind);
+  usnprintf(e->channel, sizeof(e->channel), "%s", channel);
+  usnprintf(e->requester, sizeof(e->requester), "%s", requester);
+  usnprintf(e->nick, sizeof(e->nick), "%s", nick ? nick : "");
+  usnprintf(e->hostmask, sizeof(e->hostmask), "%s", hostmask ? hostmask : "");
   if (gather) {
     e->phase = CE_GATHER;
     e->phase_at = time(NULL);
@@ -12699,10 +12014,10 @@ static bool ce_batch_join(hub_state_t *state, hub_client_t *client, const char *
     t = &e->tg[e->tg_n++];
     if (!fresh) g_hub_stats.el_batched++;
   }
-  snprintf(t->uuid, sizeof(t->uuid), "%s", client->id);
-  snprintf(t->nick, sizeof(t->nick), "%s", nick);
-  snprintf(t->hostmask, sizeof(t->hostmask), "%s", hostmask);
-  snprintf(t->rid, sizeof(t->rid), "%s", rid);
+  usnprintf(t->uuid, sizeof(t->uuid), "%s", client->id);
+  usnprintf(t->nick, sizeof(t->nick), "%s", nick);
+  usnprintf(t->hostmask, sizeof(t->hostmask), "%s", hostmask);
+  usnprintf(t->rid, sizeof(t->rid), "%s", rid);
   t->reply_fd = client->fd;
   t->reply_serial = client->conn_serial;
   t->st = 'p';
@@ -12755,9 +12070,9 @@ static void process_user_chan_request(hub_state_t *state, hub_client_t *client,
   }
 #define UCR_FAIL(...)                                                         \
   do {                                                                        \
-    int n_ = snprintf(res, sizeof(res), "%s|fail|", rid);                     \
+    int n_ = usnprintf(res, sizeof(res), "%s|fail|", rid);                     \
     if (n_ > 0 && (size_t)n_ < sizeof(res))                                   \
-      snprintf(res + n_, sizeof(res) - (size_t)n_, __VA_ARGS__);              \
+      usnprintf(res + n_, sizeof(res) - (size_t)n_, __VA_ARGS__);              \
     send_cmd_to_bot(state, client, CMD_USER_CHAN_RESULT, res);                       \
     return;                                                                   \
   } while (0)
@@ -12787,7 +12102,7 @@ static void process_user_chan_request(hub_state_t *state, hub_client_t *client,
   if (!e) UCR_FAIL("too many channel requests in flight; try again");
   e->reply_fd = client->fd;
   e->reply_serial = client->conn_serial;
-  snprintf(e->reply_rid, sizeof(e->reply_rid), "%s", rid);
+  usnprintf(e->reply_rid, sizeof(e->reply_rid), "%s", rid);
 #undef UCR_FAIL
 }
 
@@ -12839,7 +12154,7 @@ static void process_chan_done(hub_state_t *state, hub_client_t *client,
     if (!t || t->st != 'd') return;
     char bn[MAX_NICK] = "";
     for (int i = 0; i < e->bot_n; i++)
-      if (strcmp(e->bots[i].uuid, client->id) == 0) snprintf(bn, sizeof(bn), "%s", e->bots[i].nick);
+      if (strcmp(e->bots[i].uuid, client->id) == 0) usnprintf(bn, sizeof(bn), "%s", e->bots[i].nick);
     if (strcmp(status, "ok") == 0)
       ce_tg_served(state, e, t, true, client->id, bn, hub_display_name(state), clean);
     else if (strcmp(status, "fail") == 0 && ce_final_fail(e, clean))
@@ -12927,12 +12242,12 @@ static void process_chan_elect_fwd(hub_state_t *state, hub_client_t *client,
   e->active = true;
   e->from_fd = client->fd;
   e->from_serial = client->conn_serial;
-  snprintf(e->id, sizeof(e->id), "%s", id);
-  snprintf(e->kind, sizeof(e->kind), "%s", kind);
-  snprintf(e->channel, sizeof(e->channel), "%s", channel);
-  snprintf(e->requester, sizeof(e->requester), "%s", requester);
-  snprintf(e->nick, sizeof(e->nick), "%s", nick);
-  snprintf(e->hostmask, sizeof(e->hostmask), "%s", hostmask);
+  usnprintf(e->id, sizeof(e->id), "%s", id);
+  usnprintf(e->kind, sizeof(e->kind), "%s", kind);
+  usnprintf(e->channel, sizeof(e->channel), "%s", channel);
+  usnprintf(e->requester, sizeof(e->requester), "%s", requester);
+  usnprintf(e->nick, sizeof(e->nick), "%s", nick);
+  usnprintf(e->hostmask, sizeof(e->hostmask), "%s", hostmask);
   for (int i = 0; i < state->client_count; i++) {
     hub_client_t *c = state->clients[i];
     if (c->type == CLIENT_HUB && c->authenticated && c != client)
@@ -13011,7 +12326,7 @@ static void process_chan_elect_do(hub_state_t *state, hub_client_t *client,
           ce_target(e, tok))
         continue;
       chan_elect_target_t *t = &e->tg[e->tg_n];
-      snprintf(t->uuid, sizeof(t->uuid), "%s", tok);
+      usnprintf(t->uuid, sizeof(t->uuid), "%s", tok);
       hub_bot_entry(state, tok, "n", t->nick, sizeof(t->nick));
       hub_bot_entry(state, tok, "h", t->hostmask, sizeof(t->hostmask));
       if (!t->nick[0]) continue; /* not a bot we know */
@@ -13133,11 +12448,11 @@ void hub_chan_elect_tick(hub_state_t *state, time_t now) {
       for (int j = 0; j < e->bot_n; j++)
         if (e->bots[j].st == 'a') {
           e->bots[j].st = 'n';
-          snprintf(e->bots[j].reason, sizeof(e->bots[j].reason), "no answer");
+          usnprintf(e->bots[j].reason, sizeof(e->bots[j].reason), "no answer");
         }
       if (!e->origin) {
         char ack[256];
-        snprintf(ack, sizeof(ack), "%s|%s|%s|%d|%d|%d|%d", e->id, state->hub_uuid,
+        usnprintf(ack, sizeof(ack), "%s|%s|%s|%d|%d|%d|%d", e->id, state->hub_uuid,
                  hub_display_name(state), e->bot_n, ce_count(e, 'y'), ce_count(e, 'a'),
                  ce_mesh_total(state));
         ce_up(state, e, CMD_CHAN_ELECT_ACK, ack);
@@ -13151,7 +12466,7 @@ void hub_chan_elect_tick(hub_state_t *state, time_t now) {
       if (now - e->phase_at < CHAN_ELECT_DO_WAIT) break;
       for (int j = 0; j < e->bot_n; j++)
         if (strcmp(e->bots[j].uuid, e->doing) == 0)
-          snprintf(e->bots[j].reason, sizeof(e->bots[j].reason), "no answer");
+          usnprintf(e->bots[j].reason, sizeof(e->bots[j].reason), "no answer");
       e->doing[0] = '\0';
       if (e->tg) {
         for (int j = 0; j < e->tg_n; j++)
@@ -13218,7 +12533,7 @@ void hub_chan_elect_tick(hub_state_t *state, time_t now) {
  * same way CMD_ADMIN_SET_OPT_FLAGS does it. */
 static void hub_opt_flag_set(hub_state_t *state, char flag, bool on) {
   char cur[MAX_OPT_FLAGS + 1];
-  snprintf(cur, sizeof(cur), "%s", state->opt_flags);
+  usnprintf(cur, sizeof(cur), "%s", state->opt_flags);
   bool present = (strchr(cur, flag) != NULL);
   if (present == on) return;
 
@@ -13229,14 +12544,14 @@ static void hub_opt_flag_set(hub_state_t *state, char flag, bool on) {
   if (on && w < MAX_OPT_FLAGS) next[w++] = flag;
   next[w] = '\0';
 
-  snprintf(state->opt_flags, sizeof(state->opt_flags), "%s", next);
+  usnprintf(state->opt_flags, sizeof(state->opt_flags), "%s", next);
   /* Past the previous stamp: a set and a clear in the same second must not
    * tie, or peers keep whichever arrived and the mesh splits. */
   state->opt_flags_ts = hub_lww_next_ts(state->opt_flags_ts);
   state->config_dirty = true;
 
   char sync_pkt[64];
-  snprintf(sync_pkt, sizeof(sync_pkt), "opt|%s|%ld\n", state->opt_flags,
+  usnprintf(sync_pkt, sizeof(sync_pkt), "opt|%s|%ld\n", state->opt_flags,
            (long)state->opt_flags_ts);
   hub_broadcast_sync_to_peers(state, sync_pkt, -1);
   broadcast_full_config_to_all_bots(state);
@@ -13380,11 +12695,11 @@ static upgrade_node_t *upgrade_add_node(pending_upgrade_t *u, const char *uuid,
   if (!uuid || !uuid[0]) return NULL; /* the table is keyed by uuid */
   upgrade_node_t *n = &u->nodes[u->node_count++];
   memset(n, 0, sizeof(*n));
-  snprintf(n->uuid, sizeof(n->uuid), "%s", uuid);
+  usnprintf(n->uuid, sizeof(n->uuid), "%s", uuid);
   n->kind = kind;
   n->fd = fd;
   n->state = UPG_NODE_PENDING;
-  if (ver) snprintf(n->cur_version, sizeof(n->cur_version), "%s", ver);
+  if (ver) usnprintf(n->cur_version, sizeof(n->cur_version), "%s", ver);
   u->last_added = time(NULL);
   return n;
 }
@@ -13505,50 +12820,50 @@ static void upgrade_history_note(hub_state_t *state) {
     free(nodes);
     return;
   }
-  snprintf(v->id, sizeof(v->id), "%s", u->id);
-  snprintf(v->driver_uuid, sizeof(v->driver_uuid), "%s", state->hub_uuid);
-  snprintf(v->driver_name, sizeof(v->driver_name), "%s", state->hub_friendly_name);
-  snprintf(v->by, sizeof(v->by), "%s", u->by);
+  usnprintf(v->id, sizeof(v->id), "%s", u->id);
+  usnprintf(v->driver_uuid, sizeof(v->driver_uuid), "%s", state->hub_uuid);
+  usnprintf(v->driver_name, sizeof(v->driver_name), "%s", state->hub_friendly_name);
+  usnprintf(v->by, sizeof(v->by), "%s", u->by);
   v->started = (long long)u->started;
   v->rolling_at = (long long)u->rolling_at;
   v->ended = u->active ? 0 : (long long)time(NULL);
-  snprintf(v->result, sizeof(v->result), "%s", upgrade_history_result(u));
-  snprintf(v->bot_ver, sizeof(v->bot_ver), "%s", u->target_ver);
-  snprintf(v->hub_ver, sizeof(v->hub_ver), "%s", u->hub_ver);
-  snprintf(v->variant, sizeof(v->variant), "%s", u->variant);
-  snprintf(v->kind, sizeof(v->kind), "%s", u->kind);
-  snprintf(v->min_from, sizeof(v->min_from), "%s", u->min_from);
+  usnprintf(v->result, sizeof(v->result), "%s", upgrade_history_result(u));
+  usnprintf(v->bot_ver, sizeof(v->bot_ver), "%s", u->target_ver);
+  usnprintf(v->hub_ver, sizeof(v->hub_ver), "%s", u->hub_ver);
+  usnprintf(v->variant, sizeof(v->variant), "%s", u->variant);
+  usnprintf(v->kind, sizeof(v->kind), "%s", u->kind);
+  usnprintf(v->min_from, sizeof(v->min_from), "%s", u->min_from);
   v->plan_id = u->plan_id;
   v->step = u->plan_step;
   v->steps = u->plan_steps;
-  snprintf(v->sel, sizeof(v->sel), "%s", u->sel_wire);
-  snprintf(v->summary, sizeof(v->summary), "%s", u->summary);
+  usnprintf(v->sel, sizeof(v->sel), "%s", u->sel_wire);
+  usnprintf(v->summary, sizeof(v->summary), "%s", u->summary);
   v->nodes = nodes;
   v->node_count = u->node_count;
   for (int i = 0; i < u->node_count; i++) {
     const upgrade_node_t *n = &u->nodes[i];
     uhist_node_t *o = &nodes[i];
     o->kind[0] = n->kind;
-    snprintf(o->state, sizeof(o->state), "%s", upgrade_history_node_state(u, n));
-    snprintf(o->uuid, sizeof(o->uuid), "%s", n->uuid);
+    usnprintf(o->state, sizeof(o->state), "%s", upgrade_history_node_state(u, n));
+    usnprintf(o->uuid, sizeof(o->uuid), "%s", n->uuid);
     /* The nick now: the bot may be gone by the time anyone reads this. */
     char nick[MAX_NICK] = "";
     if (!n->name[0] && n->kind == 'b') bot_nick_from_config(state, n->uuid, nick, sizeof(nick));
-    snprintf(o->name, sizeof(o->name), "%s",
+    usnprintf(o->name, sizeof(o->name), "%s",
              n->name[0] ? n->name : nick[0] ? nick
              : n->kind == 's' ? state->hub_friendly_name : "");
-    snprintf(o->from, sizeof(o->from), "%s", n->cur_version);
-    snprintf(o->to, sizeof(o->to), "%s", upgrade_node_target(u, n));
-    snprintf(o->base, sizeof(o->base), "%s", n->variant);
-    snprintf(o->want, sizeof(o->want), "%s", n->want_variant);
-    snprintf(o->arch, sizeof(o->arch), "%s", n->arch);
-    snprintf(o->libc, sizeof(o->libc), "%s", n->libc);
+    usnprintf(o->from, sizeof(o->from), "%s", n->cur_version);
+    usnprintf(o->to, sizeof(o->to), "%s", upgrade_node_target(u, n));
+    usnprintf(o->base, sizeof(o->base), "%s", n->variant);
+    usnprintf(o->want, sizeof(o->want), "%s", n->want_variant);
+    usnprintf(o->arch, sizeof(o->arch), "%s", n->arch);
+    usnprintf(o->libc, sizeof(o->libc), "%s", n->libc);
     o->committed = (long long)n->committed_at;
     o->back = (long long)n->back_at;
     o->done = (long long)n->done_at;
-    snprintf(o->reason, sizeof(o->reason), "%s", n->reason);
-    snprintf(o->code, sizeof(o->code), "%s", n->stage_code);
-    snprintf(o->build, sizeof(o->build), "%s", n->is_src ? "src" : n->staged ? "bin" : "");
+    usnprintf(o->reason, sizeof(o->reason), "%s", n->reason);
+    usnprintf(o->code, sizeof(o->code), "%s", n->stage_code);
+    usnprintf(o->build, sizeof(o->build), "%s", n->is_src ? "src" : n->staged ? "bin" : "");
     o->stage_s = n->staged_at && n->stage_sent ? (long long)(n->staged_at - n->stage_sent) : 0;
   }
   hub_uhist_put_own(state, v);
@@ -13577,11 +12892,11 @@ static void upgrade_finish(hub_state_t *state, upgrade_phase_t phase,
      * an earlier, real run left. */
     pending_rollup_t *r = &state->rollup;
     r->have_plan = true;
-    snprintf(r->target, sizeof(r->target), "%s", u->target_ver);
-    snprintf(r->variant, sizeof(r->variant), "%s", u->variant);
-    snprintf(r->kind, sizeof(r->kind), "%s", u->kind);
-    snprintf(r->min_from, sizeof(r->min_from), "%s", u->min_from);
-    snprintf(r->hub_target, sizeof(r->hub_target), "%s", u->hub_ver);
+    usnprintf(r->target, sizeof(r->target), "%s", u->target_ver);
+    usnprintf(r->variant, sizeof(r->variant), "%s", u->variant);
+    usnprintf(r->kind, sizeof(r->kind), "%s", u->kind);
+    usnprintf(r->min_from, sizeof(r->min_from), "%s", u->min_from);
+    usnprintf(r->hub_target, sizeof(r->hub_target), "%s", u->hub_ver);
     r->plan_set = time(NULL);
     state->rollup_try_count = 0;
     hub_config_write(state); /* the plan survives a restart (Task 13) */
@@ -13609,7 +12924,7 @@ static void upgrade_finish(hub_state_t *state, upgrade_phase_t phase,
 static void hub_upgrade_abort(hub_state_t *state, const char *reason) {
   pending_upgrade_t *u = &state->upgrade;
   char msg[256];
-  snprintf(msg, sizeof(msg), "%s|", u->id);
+  usnprintf(msg, sizeof(msg), "%s|", u->id);
   upgrade_clean(msg + strlen(msg), sizeof(msg) - strlen(msg), reason);
 
   int told = 0;
@@ -13624,7 +12939,7 @@ static void hub_upgrade_abort(hub_state_t *state, const char *reason) {
        * ABORT its local bot understands. */
       hub_client_t *peer = upgrade_find_peer(state, n->via);
       char relay[320];
-      snprintf(relay, sizeof(relay), "%s|%s|", u->id, n->uuid);
+      usnprintf(relay, sizeof(relay), "%s|%s|", u->id, n->uuid);
       upgrade_clean(relay + strlen(relay), sizeof(relay) - strlen(relay), reason);
       if (peer && peer_send_urgent(state, peer, CMD_UPGRADE_ABORT, relay)) told++;
     } else if (n->kind == 'b') {
@@ -13634,7 +12949,7 @@ static void hub_upgrade_abort(hub_state_t *state, const char *reason) {
       /* Peer hub as a self-node: id||reason (empty uuid = "you, not a bot"). */
       hub_client_t *c = upgrade_find_peer(state, n->uuid);
       char relay[320];
-      snprintf(relay, sizeof(relay), "%s||", u->id);
+      usnprintf(relay, sizeof(relay), "%s||", u->id);
       upgrade_clean(relay + strlen(relay), sizeof(relay) - strlen(relay), reason);
       if (c && peer_send_urgent(state, c, CMD_UPGRADE_ABORT, relay)) told++;
     }
@@ -13671,12 +12986,12 @@ static void upgrade_cand_add(upgrade_cand_t *c, int *n, int max,
   for (int i = 0; i < *n; i++) {
     if (strcmp(c[i].uuid, uuid) != 0) continue;
     if (!c[i].name[0] && name && name[0])
-      snprintf(c[i].name, sizeof(c[i].name), "%s", name);
+      usnprintf(c[i].name, sizeof(c[i].name), "%s", name);
     return;
   }
   if (*n >= max) return;
-  snprintf(c[*n].uuid, sizeof(c[*n].uuid), "%s", uuid);
-  snprintf(c[*n].name, sizeof(c[*n].name), "%s", name ? name : "");
+  usnprintf(c[*n].uuid, sizeof(c[*n].uuid), "%s", uuid);
+  usnprintf(c[*n].name, sizeof(c[*n].name), "%s", name ? name : "");
   c[*n].kind = kind;
   (*n)++;
 }
@@ -13730,7 +13045,7 @@ static const upgrade_cand_t *upgrade_resolve(const upgrade_cand_t *c, int n,
   for (int i = 0; i < n; i++) {
     if (!c[i].name[0] || strcasecmp(c[i].name, tok) != 0) continue;
     if (hit) {
-      snprintf(err, err_size, "'%s' names more than one node (%s, %s) — use a uuid",
+      usnprintf(err, err_size, "'%s' names more than one node (%s, %s) — use a uuid",
                tok, hit->uuid, c[i].uuid);
       return NULL;
     }
@@ -13742,7 +13057,7 @@ static const upgrade_cand_t *upgrade_resolve(const upgrade_cand_t *c, int n,
     for (int i = 0; i < n; i++) {
       if (strncasecmp(c[i].uuid, tok, tl) != 0) continue;
       if (hit) {
-        snprintf(err, err_size, "uuid prefix '%s' is ambiguous (%s, %s)", tok,
+        usnprintf(err, err_size, "uuid prefix '%s' is ambiguous (%s, %s)", tok,
                  hit->uuid, c[i].uuid);
         return NULL;
       }
@@ -13750,7 +13065,7 @@ static const upgrade_cand_t *upgrade_resolve(const upgrade_cand_t *c, int n,
     }
     if (hit) return hit;
   }
-  snprintf(err, err_size, "no node known as '%s'", tok);
+  usnprintf(err, err_size, "no node known as '%s'", tok);
   return NULL;
 }
 
@@ -13780,7 +13095,7 @@ static bool upgrade_sel_lookup(const char *sel, const char *uuid, char *variant,
     if (len >= ul && strncmp(p, uuid, ul) == 0 &&
         (len == ul || p[ul] == '=')) {
       if (len > ul + 1 && variant && variant_size)
-        snprintf(variant, variant_size, "%.*s", (int)(len - ul - 1), p + ul + 1);
+        usnprintf(variant, variant_size, "%.*s", (int)(len - ul - 1), p + ul + 1);
       return true;
     }
     p = end ? end + 1 : NULL;
@@ -13803,7 +13118,7 @@ static bool upgrade_commit_node(hub_state_t *state, upgrade_node_t *n) {
   const char *ver = upgrade_node_target(u, n);
   const char *variant = upgrade_node_variant(u, n);
   char payload[192];
-  snprintf(payload, sizeof(payload), "%s|%s|%s", u->id, ver, variant);
+  usnprintf(payload, sizeof(payload), "%s|%s|%s", u->id, ver, variant);
 
   /* Never through a hub that has already restarted: its run state (follow_id
    * and the COMMIT routes) went with the old process, so the frame could only
@@ -13815,7 +13130,7 @@ static bool upgrade_commit_node(hub_state_t *state, upgrade_node_t *n) {
     if (hop && (hop->state == UPG_NODE_COMMITTED ||
                 hop->state == UPG_NODE_DONE || hop->state == UPG_NODE_FAILED)) {
       n->state = UPG_NODE_UNABLE;
-      snprintf(n->reason, sizeof(n->reason),
+      usnprintf(n->reason, sizeof(n->reason),
                "its hub restarted before it could be committed");
       hub_log_warning("[UPGRADE] Not committing %s: hub %s already restarted\n",
                       hub_who(state, 0, n->uuid), n->via);
@@ -13835,12 +13150,12 @@ static bool upgrade_commit_node(hub_state_t *state, upgrade_node_t *n) {
     n->committed_at = time(NULL);
     hub_log_info("[UPGRADE] COMMIT %s -> this hub (%s)\n", u->id, ver);
     char done_msg[192];
-    snprintf(done_msg, sizeof(done_msg),
+    usnprintf(done_msg, sizeof(done_msg),
              "%d node(s) on %s; this hub is restarting onto it last",
              upgrade_count(u, UPG_NODE_DONE, 0), u->target_ver);
     /* The step is not over until this hub is seen on it: the next boot decides. */
     if (state->plan.active)
-      snprintf(state->plan.self_target, sizeof(state->plan.self_target), "%s", ver);
+      usnprintf(state->plan.self_target, sizeof(state->plan.self_target), "%s", ver);
     upgrade_finish(state, UPG_DONE, done_msg);
 
     const char *err = NULL;
@@ -13849,9 +13164,9 @@ static bool upgrade_commit_node(hub_state_t *state, upgrade_node_t *n) {
        * only this hub stayed behind.  Say so in the summary rather than
        * leaving the run reading "done" with no explanation. */
       n->state = UPG_NODE_FAILED;
-      snprintf(n->reason, sizeof(n->reason), "%s", err ? err : "failed");
+      usnprintf(n->reason, sizeof(n->reason), "%s", err ? err : "failed");
       char why[192];
-      snprintf(why, sizeof(why),
+      usnprintf(why, sizeof(why),
                "%d node(s) upgraded, but this hub stayed on %s: %s",
                upgrade_count(u, UPG_NODE_DONE, 0), HUB_VERSION,
                err ? err : "unknown error");
@@ -13879,7 +13194,7 @@ static bool upgrade_commit_node(hub_state_t *state, upgrade_node_t *n) {
      * PREPARE time. */
     hub_client_t *peer = upgrade_find_peer(state, n->via);
     char relay[256];
-    snprintf(relay, sizeof(relay), "%s|%s", payload, n->uuid);
+    usnprintf(relay, sizeof(relay), "%s|%s", payload, n->uuid);
     sent = peer && peer_send_urgent(state, peer, CMD_UPGRADE_COMMIT, relay);
   } else if (n->kind == 'b') {
     hub_client_t *c = upgrade_find_client(state, n->uuid, CLIENT_BOT);
@@ -13890,7 +13205,7 @@ static bool upgrade_commit_node(hub_state_t *state, upgrade_node_t *n) {
   }
   if (!sent) {
     n->state = UPG_NODE_UNABLE;
-    snprintf(n->reason, sizeof(n->reason), "disconnected before commit");
+    usnprintf(n->reason, sizeof(n->reason), "disconnected before commit");
     return false;
   }
   n->state = UPG_NODE_COMMITTED;
@@ -13913,7 +13228,7 @@ static bool hub_upgrade_start(hub_state_t *state, hub_client_t *admin,
                               char *msg, size_t msg_size) {
   pending_upgrade_t *u = &state->upgrade;
   if (u->active) {
-    snprintf(msg, msg_size, "ERROR: upgrade %s already running (%s)", u->id,
+    usnprintf(msg, msg_size, "ERROR: upgrade %s already running (%s)", u->id,
              upgrade_phase_name(u->phase));
     return false;
   }
@@ -13921,33 +13236,33 @@ static bool hub_upgrade_start(hub_state_t *state, hub_client_t *admin,
    * anywhere else in the mesh is still in flight.  Two plans moving the same
    * nodes is what the one-run-at-a-time rule exists to prevent. */
   if (hub_config_frozen(state)) {
-    snprintf(msg, msg_size,
+    usnprintf(msg, msg_size,
              "ERROR: config is frozen — an upgrade is already in flight "
              "somewhere in the mesh (if none is, clear opt flag 'F')");
     return false;
   }
   if (!target_ver || !target_ver[0] || !hub_upgrade_plan_field_ok(target_ver) ||
       strlen(target_ver) >= sizeof(u->target_ver)) {
-    snprintf(msg, msg_size, "ERROR: bad target version");
+    usnprintf(msg, msg_size, "ERROR: bad target version");
     return false;
   }
   if (variant && variant[0] && strcmp(variant, "c") != 0 &&
       strcmp(variant, "rs") != 0) {
-    snprintf(msg, msg_size, "ERROR: variant must be c or rs");
+    usnprintf(msg, msg_size, "ERROR: variant must be c or rs");
     return false;
   }
   if (kind && kind[0] && strcmp(kind, "bin") != 0 && strcmp(kind, "src") != 0) {
-    snprintf(msg, msg_size, "ERROR: kind must be bin or src");
+    usnprintf(msg, msg_size, "ERROR: kind must be bin or src");
     return false;
   }
   if (min_from && min_from[0] && (!hub_upgrade_plan_field_ok(min_from) ||
                                   strlen(min_from) >= sizeof(u->min_from))) {
-    snprintf(msg, msg_size, "ERROR: bad min_from version");
+    usnprintf(msg, msg_size, "ERROR: bad min_from version");
     return false;
   }
   if (hub_ver && (strlen(hub_ver) >= sizeof(u->hub_ver) ||
                   strpbrk(hub_ver, "|;&`$ \t\r\n"))) {
-    snprintf(msg, msg_size, "ERROR: bad hub target version");
+    usnprintf(msg, msg_size, "ERROR: bad hub target version");
     return false;
   }
 
@@ -13963,11 +13278,11 @@ static bool hub_upgrade_start(hub_state_t *state, hub_client_t *admin,
     int nc = 0;
     upgrade_cand_t *cands = upgrade_candidates(state, &nc);
     if (!cands) {
-      snprintf(msg, msg_size, "ERROR: out of memory");
+      usnprintf(msg, msg_size, "ERROR: out of memory");
       return false;
     }
     char work[MAX_UPGRADE_SELECT * 80];
-    snprintf(work, sizeof(work), "%s", sel);
+    usnprintf(work, sizeof(work), "%s", sel);
     char *save = NULL;
     for (char *tok = strtok_r(work, ", ", &save); tok;
          tok = strtok_r(NULL, ", ", &save)) {
@@ -13977,7 +13292,7 @@ static bool hub_upgrade_start(hub_state_t *state, hub_client_t *admin,
         *eq = '\0';
         want = eq + 1;
         if (strcmp(want, "c") != 0 && strcmp(want, "rs") != 0) {
-          snprintf(msg, msg_size, "ERROR: '%s=%s': the build must be c or rs",
+          usnprintf(msg, msg_size, "ERROR: '%s=%s': the build must be c or rs",
                    tok, want);
           free(cands);
           return false;
@@ -13986,7 +13301,7 @@ static bool hub_upgrade_start(hub_state_t *state, hub_client_t *admin,
       char err[256];
       const upgrade_cand_t *c = upgrade_resolve(cands, nc, tok, err, sizeof(err));
       if (!c) {
-        snprintf(msg, msg_size, "ERROR: %s", err);
+        usnprintf(msg, msg_size, "ERROR: %s", err);
         free(cands);
         return false;
       }
@@ -13994,7 +13309,7 @@ static bool hub_upgrade_start(hub_state_t *state, hub_client_t *admin,
       for (int k = 0; k < picks && !dup; k++) dup = !strcmp(pick[k].uuid, c->uuid);
       if (dup) continue;
       if (picks >= MAX_UPGRADE_SELECT) {
-        snprintf(msg, msg_size,
+        usnprintf(msg, msg_size,
                  "ERROR: at most %d nodes per selective run — run the whole "
                  "network instead",
                  MAX_UPGRADE_SELECT);
@@ -14002,19 +13317,19 @@ static bool hub_upgrade_start(hub_state_t *state, hub_client_t *admin,
         return false;
       }
       if (c->kind != 'b' && (!hub_ver || !hub_ver[0])) {
-        snprintf(msg, msg_size,
+        usnprintf(msg, msg_size,
                  "ERROR: '%s' is a hub, and this run has no hub target", tok);
         free(cands);
         return false;
       }
-      snprintf(pick[picks].uuid, sizeof(pick[picks].uuid), "%s", c->uuid);
-      snprintf(pick[picks].variant, sizeof(pick[picks].variant), "%s", want);
+      usnprintf(pick[picks].uuid, sizeof(pick[picks].uuid), "%s", c->uuid);
+      usnprintf(pick[picks].variant, sizeof(pick[picks].variant), "%s", want);
       pick[picks].kind = c->kind;
       picks++;
     }
     free(cands);
     if (picks == 0) {
-      snprintf(msg, msg_size, "ERROR: the selection names no node");
+      usnprintf(msg, msg_size, "ERROR: the selection names no node");
       return false;
     }
   }
@@ -14029,23 +13344,23 @@ static bool hub_upgrade_start(hub_state_t *state, hub_client_t *admin,
   /* Seed the PREPARE seen-ring: our own PREPARE coming back to us around a
    * cycle of peers is then dropped silently instead of being answered. */
   op_forward_seen_check_and_add(state, u->id);
-  snprintf(u->target_ver, sizeof(u->target_ver), "%s", target_ver);
-  snprintf(u->variant, sizeof(u->variant), "%s", variant ? variant : "");
-  snprintf(u->kind, sizeof(u->kind), "%s", kind ? kind : "");
-  snprintf(u->min_from, sizeof(u->min_from), "%s",
+  usnprintf(u->target_ver, sizeof(u->target_ver), "%s", target_ver);
+  usnprintf(u->variant, sizeof(u->variant), "%s", variant ? variant : "");
+  usnprintf(u->kind, sizeof(u->kind), "%s", kind ? kind : "");
+  usnprintf(u->min_from, sizeof(u->min_from), "%s",
            (min_from && min_from[0]) ? min_from : "*");
-  snprintf(u->hub_ver, sizeof(u->hub_ver), "%s", hub_ver ? hub_ver : "");
+  usnprintf(u->hub_ver, sizeof(u->hub_ver), "%s", hub_ver ? hub_ver : "");
   u->select_count = picks;
   int sw = 0;
   for (int k = 0; k < picks; k++) {
-    /* bounded copy: snprintf("%s") here reads as unbounded to gcc, which
+    /* bounded copy: usnprintf("%s") here reads as unbounded to gcc, which
      * sizes pick[k] by the rest of the array */
     size_t ul = strnlen(pick[k].uuid, sizeof(u->select[k].uuid) - 1);
     memcpy(u->select[k].uuid, pick[k].uuid, ul);
     u->select[k].uuid[ul] = '\0';
-    snprintf(u->select[k].variant, sizeof(u->select[k].variant), "%s",
+    usnprintf(u->select[k].variant, sizeof(u->select[k].variant), "%s",
              pick[k].variant);
-    int w = snprintf(u->sel_wire + sw, sizeof(u->sel_wire) - (size_t)sw,
+    int w = usnprintf(u->sel_wire + sw, sizeof(u->sel_wire) - (size_t)sw,
                      "%s%s%s%s", k ? "," : "", pick[k].uuid,
                      pick[k].variant[0] ? "=" : "", pick[k].variant);
     if (w > 0 && w < (int)sizeof(u->sel_wire) - sw) sw += w;
@@ -14058,7 +13373,7 @@ static bool hub_upgrade_start(hub_state_t *state, hub_client_t *admin,
     u->plan_steps = plan_steps(&state->plan);
   }
   if (admin && strncmp(admin->id, "ADMIN:", 6) == 0)
-    snprintf(u->by, sizeof(u->by), "%s", admin->id + 6);
+    usnprintf(u->by, sizeof(u->by), "%s", admin->id + 6);
   else if (u->plan_id)
     hub_uhist_plan_by(state, u->plan_id, u->by, sizeof(u->by));
   u->phase = UPG_PREPARE;
@@ -14077,7 +13392,7 @@ static bool hub_upgrade_start(hub_state_t *state, hub_client_t *admin,
    * are reserved and always empty (fields are positional): each node reads
    * its own compiled-in root. */
   char prepare_peer[600 + sizeof(u->sel_wire)];
-  snprintf(prepare_peer, sizeof(prepare_peer), "%s|%s|%s|%s|%s||%s|%s%s",
+  usnprintf(prepare_peer, sizeof(prepare_peer), "%s|%s|%s|%s|%s||%s|%s%s",
            u->id, u->target_ver, u->variant, u->kind, u->min_from,
            u->hub_ver, u->sel_wire[0] ? "|" : "", u->sel_wire);
 
@@ -14091,17 +13406,17 @@ static bool hub_upgrade_start(hub_state_t *state, hub_client_t *admin,
       upgrade_node_t *n =
           upgrade_add_node(u, c->id, 'b', c->fd, c->bot_version);
       if (!n) break;
-      snprintf(n->want_variant, sizeof(n->want_variant), "%s", want);
+      usnprintf(n->want_variant, sizeof(n->want_variant), "%s", want);
       /* The variant this bot is asked about is ITS target build, so a bot
        * told "=c" checks the C manifest at PREPARE, not its own. */
       char prepare[1024];
-      snprintf(prepare, sizeof(prepare), "%s|%s|%s|%s|%s|", u->id,
+      usnprintf(prepare, sizeof(prepare), "%s|%s|%s|%s|%s|", u->id,
                u->target_ver, upgrade_node_variant(u, n), u->kind, u->min_from);
       if (send_cmd_to_bot(state, c, CMD_UPGRADE_PREPARE, prepare)) {
         bots++;
       } else {
         n->state = UPG_NODE_UNABLE;
-        snprintf(n->reason, sizeof(n->reason), "could not deliver PREPARE");
+        usnprintf(n->reason, sizeof(n->reason), "could not deliver PREPARE");
       }
     } else if (c->type == CLIENT_HUB) {
       /* No version to seed: a peer's version lives on hub_peer_config_t, not
@@ -14117,15 +13432,15 @@ static bool hub_upgrade_start(hub_state_t *state, hub_client_t *admin,
       }
       upgrade_node_t *n = upgrade_add_node(u, puuid, 'h', c->fd, NULL);
       if (!n) break;
-      snprintf(n->name, sizeof(n->name), "%s", c->id);
+      usnprintf(n->name, sizeof(n->name), "%s", c->id);
       const char *want = "";
       if (upgrade_selected(u, puuid, &want))
-        snprintf(n->want_variant, sizeof(n->want_variant), "%s", want);
+        usnprintf(n->want_variant, sizeof(n->want_variant), "%s", want);
       if (peer_send_urgent(state, c, CMD_UPGRADE_PREPARE, prepare_peer)) {
         peers++;
       } else {
         n->state = UPG_NODE_UNABLE;
-        snprintf(n->reason, sizeof(n->reason), "could not deliver PREPARE");
+        usnprintf(n->reason, sizeof(n->reason), "could not deliver PREPARE");
       }
     }
   }
@@ -14133,25 +13448,25 @@ static bool hub_upgrade_start(hub_state_t *state, hub_client_t *admin,
   upgrade_node_t *self =
       upgrade_add_node(u, state->hub_uuid, 's', -1, HUB_VERSION);
   if (self) {
-    snprintf(self->name, sizeof(self->name), "%s", state->hub_friendly_name);
+    usnprintf(self->name, sizeof(self->name), "%s", state->hub_friendly_name);
     char why[192] = "";
     const char *want = "";
     bool picked = upgrade_selected(u, state->hub_uuid, &want);
-    snprintf(self->want_variant, sizeof(self->want_variant), "%s", want);
+    usnprintf(self->want_variant, sizeof(self->want_variant), "%s", want);
     bool can = false;
     if (!picked)
-      snprintf(why, sizeof(why), "not selected");
+      usnprintf(why, sizeof(why), "not selected");
     else if (!u->hub_ver[0])
-      snprintf(why, sizeof(why), "no hub target in this run");
+      usnprintf(why, sizeof(why), "no hub target in this run");
     else
       can = hub_update_can_take(u->hub_ver, upgrade_node_variant(u, self),
                                 u->min_from, why, sizeof(why));
     self->not_selected = !picked;
     self->state = can ? UPG_NODE_READY : UPG_NODE_UNABLE;
     /* Explicit precision: a long reason is truncated on purpose. */
-    snprintf(self->reason, sizeof(self->reason), "%.*s",
+    usnprintf(self->reason, sizeof(self->reason), "%.*s",
              (int)sizeof(self->reason) - 1, why);
-    snprintf(self->variant, sizeof(self->variant), "%s",
+    usnprintf(self->variant, sizeof(self->variant), "%s",
              hub_update_host_variant());
     hub_update_host_arch(self->arch, sizeof(self->arch));
     hub_update_host_libc(self->libc, sizeof(self->libc));
@@ -14166,7 +13481,7 @@ static bool hub_upgrade_start(hub_state_t *state, hub_client_t *admin,
                                          pick[k].kind == 'b' ? 'b' : 'h', -1,
                                          NULL);
     if (!n) break;
-    snprintf(n->want_variant, sizeof(n->want_variant), "%s",
+    usnprintf(n->want_variant, sizeof(n->want_variant), "%s",
              u->select[k].variant);
   }
 
@@ -14175,12 +13490,12 @@ static bool hub_upgrade_start(hub_state_t *state, hub_client_t *admin,
           u->select_count ? "; selection " : "", u->sel_wire,
           self ? upgrade_node_state_name(self->state) : "not in the run");
   if (u->select_count)
-    snprintf(msg, msg_size,
+    usnprintf(msg, msg_size,
              "OK:upgrade %s started for %d selected node(s) -> %s%s%s; config "
              "frozen until it finishes", u->id, u->select_count, u->target_ver,
              u->hub_ver[0] ? ", hubs -> " : "", u->hub_ver);
   else
-    snprintf(msg, msg_size,
+    usnprintf(msg, msg_size,
              "OK:upgrade %s started for %s — %d bot(s) and %d peer hub(s) asked "
              "to prepare, this hub last; config frozen until it finishes", u->id,
              u->target_ver, bots, peers);
@@ -14232,8 +13547,8 @@ static void hub_upgrade_note_ready(hub_state_t *state, const char *payload,
                         id);
         return;
       }
-      snprintf(node->via, sizeof(node->via), "%.63s",
-               upgrade_peer_uuid(state, from_peer));
+      usnprintf(node->via, sizeof(node->via), "%.*s",
+               uprec(upgrade_peer_uuid(state, from_peer), 63), upgrade_peer_uuid(state, from_peer));
     } else {
       hub_log_warning("[UPGRADE] READY from %s which is not in run %s\n", hub_who(state, 0, uuid),
                       id);
@@ -14241,7 +13556,7 @@ static void hub_upgrade_note_ready(hub_state_t *state, const char *payload,
     }
   } else if (from_peer && !node->via[0] && node->kind != 's') {
     /* Learned locally first, then forwarded: remember the route. */
-    snprintf(node->via, sizeof(node->via), "%s",
+    usnprintf(node->via, sizeof(node->via), "%s",
              upgrade_peer_uuid(state, from_peer));
   }
   /* A READY answers PREPARE, once.  A second copy (a relay loop, a bot that
@@ -14254,11 +13569,11 @@ static void hub_upgrade_note_ready(hub_state_t *state, const char *payload,
   }
   /* Explicit precision: a version longer than the roster field is truncated
    * on purpose, exactly as roster_clean does it for the tree. */
-  snprintf(node->cur_version, sizeof(node->cur_version), "%.*s",
+  usnprintf(node->cur_version, sizeof(node->cur_version), "%.*s",
            (int)sizeof(node->cur_version) - 1, cur);
-  snprintf(node->variant, sizeof(node->variant), "%s", variant);
-  snprintf(node->arch, sizeof(node->arch), "%s", arch);
-  snprintf(node->libc, sizeof(node->libc), "%s", libc);
+  usnprintf(node->variant, sizeof(node->variant), "%s", variant);
+  usnprintf(node->arch, sizeof(node->arch), "%s", arch);
+  usnprintf(node->libc, sizeof(node->libc), "%s", libc);
   upgrade_clean(node->reason, sizeof(node->reason), reason);
   node->state = (okbuf[0] == '1') ? UPG_NODE_READY : UPG_NODE_UNABLE;
   if (node->ready_seq == 0) node->ready_seq = ++u->ready_seq_next;
@@ -14273,7 +13588,7 @@ static void hub_upgrade_note_ready(hub_state_t *state, const char *payload,
     const upgrade_node_t *hop = node->via[0] ? upgrade_find_node(u, node->via) : NULL;
     if (hop && (hop->state == UPG_NODE_COMMITTED || hop->state == UPG_NODE_DONE)) {
       node->state = UPG_NODE_UNABLE;
-      snprintf(node->reason, sizeof(node->reason),
+      usnprintf(node->reason, sizeof(node->reason),
                "answered after the plan was fixed — run again to include it");
     } else {
       node->can_stage = false;
@@ -14284,7 +13599,7 @@ static void hub_upgrade_note_ready(hub_state_t *state, const char *payload,
   if (!upgrade_selected(u, uuid, NULL)) {
     node->state = UPG_NODE_UNABLE;
     node->not_selected = true;
-    snprintf(node->reason, sizeof(node->reason), "not selected");
+    usnprintf(node->reason, sizeof(node->reason), "not selected");
   }
   if (node->kind == 'h' && relbuf[0]) {
     long rel = strtol(relbuf, NULL, 10);
@@ -14351,12 +13666,12 @@ static void hub_upgrade_note_result(hub_state_t *state, const char *payload) {
     node->state = UPG_NODE_UNABLE;
     node->done_at = time(NULL);
     if (!node->reason[0])
-      snprintf(node->reason, sizeof(node->reason), "skipped");
+      usnprintf(node->reason, sizeof(node->reason), "skipped");
   } else {
     node->state = UPG_NODE_FAILED;
     node->done_at = time(NULL);
     if (!node->reason[0])
-      snprintf(node->reason, sizeof(node->reason), "%s", status);
+      usnprintf(node->reason, sizeof(node->reason), "%s", status);
   }
   hub_log_info("[UPGRADE] %s reports %s (%s)%s%s\n", hub_who(state, 0, uuid), status, ver,
           node->reason[0] ? ": " : "", node->reason);
@@ -14385,8 +13700,8 @@ static void hub_upgrade_note_presence(hub_state_t *state, const char *uuid,
     if (!on_target && node->kind == 'b') {
       node->state = UPG_NODE_FAILED;
       node->done_at = time(NULL);
-      snprintf(node->reason, sizeof(node->reason),
-               "came back on %.40s after reporting done", version);
+      usnprintf(node->reason, sizeof(node->reason),
+               "came back on %.*s after reporting done", uprec(version, 40), version);
       hub_log_warning("[UPGRADE] %s fell back to %s after reporting done\n",
                       hub_who(state, 0, uuid), version);
     }
@@ -14396,7 +13711,7 @@ static void hub_upgrade_note_presence(hub_state_t *state, const char *uuid,
   if (node->state == UPG_NODE_FAILED && on_target && node->kind == 'b' && !node->staged_at) {
     node->state = UPG_NODE_DONE;
     node->done_at = time(NULL);
-    snprintf(node->reason, sizeof(node->reason), "came back late");
+    usnprintf(node->reason, sizeof(node->reason), "came back late");
     return;
   }
   if (node->state != UPG_NODE_COMMITTED) return;
@@ -14492,7 +13807,7 @@ static rollup_try_t *rollup_try_for(hub_state_t *state, const char *uuid,
   }
   rollup_try_t *t = &state->rollup_tries[state->rollup_try_count++];
   memset(t, 0, sizeof(*t));
-  snprintf(t->uuid, sizeof(t->uuid), "%s", uuid);
+  usnprintf(t->uuid, sizeof(t->uuid), "%s", uuid);
   return t;
 }
 
@@ -14510,7 +13825,7 @@ static void hub_rollup_end(hub_state_t *state, const char *why, bool charge) {
   /* The last attempt, charged or not, for upgrade status. */
   rollup_try_t *last = rollup_try_for(state, r->uuid, true);
   if (last) {
-    snprintf(last->step, sizeof(last->step), "%s", r->step);
+    usnprintf(last->step, sizeof(last->step), "%s", r->step);
     upgrade_clean(last->note, sizeof(last->note), why);
     if (!charge) last->last_try = time(NULL);
   }
@@ -14595,7 +13910,7 @@ static void bot_move(hub_state_t *state, const char *uuid) {
   if (bot_move_local(state, uuid)) return;
   char id[40], payload[160];
   generate_uuid_v4(id, sizeof(id));
-  snprintf(payload, sizeof(payload), "%s|%lld|%s", id, (long long)time(NULL), uuid);
+  usnprintf(payload, sizeof(payload), "%s|%lld|%s", id, (long long)time(NULL), uuid);
   op_forward_seen_check_and_add(state, id);
   bot_move_flood(state, NULL, payload);
 }
@@ -14682,7 +13997,7 @@ void hub_rebalance_tick(hub_state_t *state, time_t now) {
       bool dup = false;
       for (int k = 0; k < rb->wn && !dup && pass; k++) dup = org[0] && strcmp(origins[k], org) == 0;
       if (dup) continue;
-      snprintf(origins[rb->wn], sizeof(origins[0]), "%s", org);
+      usnprintf(origins[rb->wn], sizeof(origins[0]), "%s", org);
       memcpy(rb->wave[rb->wn++], ids[i], sizeof(rb->wave[0]));
       rb->leave_wave = pass == 0;
     }
@@ -14750,7 +14065,7 @@ static void process_peer_upgrade_forget(hub_state_t *state, hub_client_t *peer,
      * Remembered, so a peer that comes up in the next UPGRADE_CANCEL_HOLD
      * seconds hears it too. */
     time_t issued = (time_t)(issued_s[0] ? atoll(issued_s) : atoll(ts));
-    snprintf(state->upgrade_cancel_id, sizeof(state->upgrade_cancel_id), "%s", id);
+    usnprintf(state->upgrade_cancel_id, sizeof(state->upgrade_cancel_id), "%s", id);
     state->upgrade_cancel_issued = issued;
     state->upgrade_cancel_seen = time(NULL);
     /* A run that carries on a plan begun before the abort is stopped too: a hub that
@@ -14841,7 +14156,7 @@ static void hub_rollup_consider(hub_state_t *state, const char *uuid,
   if (!hub_update_next_step(node_kind == 'h' ? NULL : hub_update_bot_root(),
                             step_variant, version, target, step, sizeof(step),
                             why, sizeof(why))) {
-    snprintf(step, sizeof(step), "%s", target);
+    usnprintf(step, sizeof(step), "%s", target);
     if (why[0])
       hub_log_info("[ROLLUP] No step read for %s (%s); aiming at %s\n", hub_who(state, 0, uuid),
                    why,
@@ -14854,8 +14169,8 @@ static void hub_rollup_consider(hub_state_t *state, const char *uuid,
   r->committed = false;
   r->node_kind = node_kind;
   generate_request_id(r->id, sizeof(r->id));
-  snprintf(r->uuid, sizeof(r->uuid), "%s", uuid);
-  snprintf(r->step, sizeof(r->step), "%s", step);
+  usnprintf(r->uuid, sizeof(r->uuid), "%s", uuid);
+  usnprintf(r->step, sizeof(r->step), "%s", step);
   r->started = time(NULL);
 
   /* min_from is "*": the step was already chosen against the manifest, and a
@@ -14868,7 +14183,7 @@ static void hub_rollup_consider(hub_state_t *state, const char *uuid,
      * whatever it relays on is answered "not selected" and ignored here.  A
      * selective PREPARE leaves no roll-up plan behind on anyone, and our own
      * copy coming back around a cycle is dropped by the seen-ring. */
-    snprintf(prepare, sizeof(prepare), "%s|%s|%s|%s|*||%s||%s", r->id,
+    usnprintf(prepare, sizeof(prepare), "%s|%s|%s|%s|*||%s||%s", r->id,
              r->target, r->variant, r->kind, r->step, uuid);
     op_forward_seen_check_and_add(state, r->id);
     hub_client_t *pc = upgrade_find_peer(state, uuid);
@@ -14876,7 +14191,7 @@ static void hub_rollup_consider(hub_state_t *state, const char *uuid,
   } else {
     /* Local bots only for the bot side: the run's bot PREPARE carries no
      * selection, so sent to a peer it would be fanned mesh-wide. */
-    snprintf(prepare, sizeof(prepare), "%s|%s|%s|%s|*|", r->id, r->step,
+    usnprintf(prepare, sizeof(prepare), "%s|%s|%s|%s|*|", r->id, r->step,
              r->variant, r->kind);
     hub_client_t *c = upgrade_find_client(state, uuid, CLIENT_BOT);
     sent = c && send_cmd_to_bot(state, c, CMD_UPGRADE_PREPARE, prepare);
@@ -14919,11 +14234,11 @@ static void hub_rollup_commit(hub_state_t *state) {
   bool sent;
   if (r->node_kind == 'h') {
     /* addressed to the hub itself (4th field), as a run commits a hub */
-    snprintf(commit, sizeof(commit), "%s|%s||%s", r->id, r->step, r->uuid);
+    usnprintf(commit, sizeof(commit), "%s|%s||%s", r->id, r->step, r->uuid);
     hub_client_t *pc = upgrade_find_peer(state, r->uuid);
     sent = pc && peer_send_urgent(state, pc, CMD_UPGRADE_COMMIT, commit);
   } else {
-    snprintf(commit, sizeof(commit), "%s|%s|%s", r->id, r->step, r->variant);
+    usnprintf(commit, sizeof(commit), "%s|%s|%s", r->id, r->step, r->variant);
     hub_client_t *c = upgrade_find_client(state, r->uuid, CLIENT_BOT);
     sent = c && send_cmd_to_bot(state, c, CMD_UPGRADE_COMMIT, commit);
   }
@@ -14950,7 +14265,7 @@ static bool hub_rollup_note_progress(hub_state_t *state, const char *payload) {
   r->stage_last = time(NULL);
   if (strcmp(phase, "ready") == 0) {
     char frame[80];
-    snprintf(frame, sizeof(frame), "%s", r->id);
+    usnprintf(frame, sizeof(frame), "%s", r->id);
     bool sent;
     if (r->node_kind == 'h') {
       hub_client_t *pc = upgrade_find_peer(state, r->uuid);
@@ -14968,7 +14283,7 @@ static bool hub_rollup_note_progress(hub_state_t *state, const char *payload) {
     hub_rollup_commit(state);
   } else if (strcmp(phase, "failed") == 0) {
     char why[192];
-    snprintf(why, sizeof(why), "%s: %s", code[0] ? code : "stage", note);
+    usnprintf(why, sizeof(why), "%s: %s", code[0] ? code : "stage", note);
     hub_rollup_end(state, why, true);
   }
   return true;
@@ -14990,7 +14305,7 @@ static bool hub_upgrade_result_relay(hub_state_t *state, hub_client_t *from,
   if (strcmp(state->follow_id, id) == 0 || strcmp(state->upgrade.id, id) == 0 ||
       (state->rollup.active && strcmp(state->rollup.id, id) == 0))
     return false;
-  snprintf(key, sizeof(key), "ur:%.59s", id);
+  usnprintf(key, sizeof(key), "ur:%.*s", uprec(id, 59), id);
   if (op_forward_seen_check_and_add(state, key)) return false;
   for (int i = 0; i < state->client_count; i++) {
     hub_client_t *c = state->clients[i];
@@ -15117,8 +14432,8 @@ static void hub_rollup_scan_hubs(hub_state_t *state) {
     const mesh_hub_t *m = mesh_hub_find(state, r->uuid);
     if (m && m->version[0] && hub_update_version_cmp(m->version, r->step) >= 0) {
       char uuid[64], ver[ROSTER_VERSION_MAX + 1];
-      snprintf(uuid, sizeof(uuid), "%s", r->uuid);
-      snprintf(ver, sizeof(ver), "%s", m->version);
+      usnprintf(uuid, sizeof(uuid), "%s", r->uuid);
+      usnprintf(ver, sizeof(ver), "%s", m->version);
       hub_rollup_end(state, "back on the step it was given", false);
       hub_rollup_consider(state, uuid, 'h', ver);
     }
@@ -15199,7 +14514,7 @@ static void plan_path_csv(const char *path, int n, char *out, size_t cap) {
   size_t o = 0;
   out[0] = '\0';
   for (int i = 0; i < n; i++) {
-    int w = snprintf(out + o, cap - o, "%s%s", i ? "," : "", path + (size_t)i * 64);
+    int w = usnprintf(out + o, cap - o, "%s%s", i ? "," : "", path + (size_t)i * 64);
     if (w < 0 || (size_t)w >= cap - o) break;
     o += (size_t)w;
   }
@@ -15220,7 +14535,7 @@ static void plan_sel_uuids(hub_state_t *state, const char *sel, char *out,
   upgrade_cand_t *cands = upgrade_candidates(state, &nc);
   if (!cands) return;
   char work[MAX_UPGRADE_SELECT * 80];
-  snprintf(work, sizeof(work), "%s", sel);
+  usnprintf(work, sizeof(work), "%s", sel);
   size_t o = 0;
   char *save = NULL;
   for (char *tok = strtok_r(work, ", ", &save); tok;
@@ -15230,7 +14545,7 @@ static void plan_sel_uuids(hub_state_t *state, const char *sel, char *out,
     char err[256];
     const upgrade_cand_t *c = upgrade_resolve(cands, nc, tok, err, sizeof(err));
     if (!c) continue;
-    int w = snprintf(out + o, cap - o, "%s%s", o ? "," : "", c->uuid);
+    int w = usnprintf(out + o, cap - o, "%s%s", o ? "," : "", c->uuid);
     if (w < 0 || (size_t)w >= cap - o) break;
     o += (size_t)w;
   }
@@ -15238,7 +14553,7 @@ static void plan_sel_uuids(hub_state_t *state, const char *sel, char *out,
 }
 
 /* The oldest version (and its build) among the nodes of one product a run
- * would move: 'b' bots — local and those the roster gossip reports — or 'h'
+ * would move: 'b' bots — local and those the presence view reports — or 'h'
  * hubs, this one included.  "" when no version is known. */
 static void plan_oldest(hub_state_t *state, char kind, const char *uuids,
                         char *ver, size_t vcap, char *var, size_t varcap) {
@@ -15247,8 +14562,8 @@ static void plan_oldest(hub_state_t *state, char kind, const char *uuids,
   do {                                                                         \
     if ((v)[0] && (!uuids[0] || upgrade_sel_lookup(uuids, (u), NULL, 0)) &&   \
         (!ver[0] || hub_update_version_cmp((v), ver) < 0)) {                   \
-      snprintf(ver, vcap, "%s", (v));                                          \
-      snprintf(var, varcap, "%s", (b));                                        \
+      usnprintf(ver, vcap, "%s", (v));                                          \
+      usnprintf(var, varcap, "%s", (b));                                        \
     }                                                                          \
   } while (0)
   if (kind == 'h') {
@@ -15282,41 +14597,41 @@ static int plan_path(const char *root, const char *variant, const char *from,
                      size_t why_size) {
   why[0] = '\0';
   if (!from[0]) {
-    snprintf(path[0], 64, "%s", target);
+    usnprintf(path[0], 64, "%s", target);
     return 1;
   }
   if (hub_update_version_cmp(from, target) >= 0) return 0;
   char cur[64];
-  snprintf(cur, sizeof(cur), "%s", from);
+  usnprintf(cur, sizeof(cur), "%s", from);
   int n = 0;
   while (hub_update_version_cmp(cur, target) < 0) {
     char step[64], err[192] = "";
     if (!hub_update_next_step(root, variant, cur, target, step, sizeof(step),
                               err, sizeof(err))) {
       if (n == 0) {
-        snprintf(path[0], 64, "%s", target);
+        usnprintf(path[0], 64, "%s", target);
         return 1;
       }
       /* A long manifest error is cut to fit (gcc 8 wants the result read). */
-      if (snprintf(why, why_size, "no step from %s towards %s: %s", cur, target,
+      if (usnprintf(why, why_size, "no step from %s towards %s: %s", cur, target,
                    err[0] ? err : "manifest unreadable") >= (int)why_size)
         hub_log_debug("[UPDATE] step error cut to %zu bytes\n", why_size - 1);
       return -1;
     }
     strip_v(step);
     if (hub_update_version_cmp(step, cur) <= 0) {
-      snprintf(why, why_size, "no release in the manifest can be installed over %s",
+      usnprintf(why, why_size, "no release in the manifest can be installed over %s",
                cur);
       return -1;
     }
     if (n >= MAX_UPGRADE_STEPS) {
-      snprintf(why, why_size,
+      usnprintf(why, why_size,
                "the path from %s to %s takes more than %d steps — upgrade to "
                "an intermediate release first", from, target, MAX_UPGRADE_STEPS);
       return -1;
     }
-    snprintf(path[n++], 64, "%s", step);
-    snprintf(cur, sizeof(cur), "%s", step);
+    usnprintf(path[n++], 64, "%s", step);
+    usnprintf(cur, sizeof(cur), "%s", step);
   }
   return n;
 }
@@ -15327,9 +14642,9 @@ static bool plan_compute(hub_state_t *state, const char *bot_ver,
                          const char *sel, upgrade_plan_t *pl, char *why,
                          size_t why_size) {
   memset(pl, 0, sizeof(*pl));
-  snprintf(pl->bot_target, sizeof(pl->bot_target), "%s", bot_ver);
+  usnprintf(pl->bot_target, sizeof(pl->bot_target), "%s", bot_ver);
   strip_v(pl->bot_target);
-  snprintf(pl->hub_target, sizeof(pl->hub_target), "%s", hub_ver ? hub_ver : "");
+  usnprintf(pl->hub_target, sizeof(pl->hub_target), "%s", hub_ver ? hub_ver : "");
   strip_v(pl->hub_target);
   char uuids[MAX_UPGRADE_SELECT * 72], var[16];
   plan_sel_uuids(state, sel, uuids, sizeof(uuids));
@@ -15353,11 +14668,11 @@ static bool plan_compute(hub_state_t *state, const char *bot_ver,
  * steps out: its final target, which every node of it already runs. */
 static void plan_step_targets(const upgrade_plan_t *pl, int i, char *bot,
                               char *hub) {
-  if (pl->bot_steps == 0) snprintf(bot, 64, "%s", pl->bot_target);
-  else snprintf(bot, 64, "%s", pl->bot_path[i < pl->bot_steps ? i : pl->bot_steps - 1]);
+  if (pl->bot_steps == 0) usnprintf(bot, 64, "%s", pl->bot_target);
+  else usnprintf(bot, 64, "%s", pl->bot_path[i < pl->bot_steps ? i : pl->bot_steps - 1]);
   if (!pl->hub_target[0]) hub[0] = '\0';
-  else if (pl->hub_steps == 0) snprintf(hub, 64, "%s", pl->hub_target);
-  else snprintf(hub, 64, "%s", pl->hub_path[i < pl->hub_steps ? i : pl->hub_steps - 1]);
+  else if (pl->hub_steps == 0) usnprintf(hub, 64, "%s", pl->hub_target);
+  else usnprintf(hub, 64, "%s", pl->hub_path[i < pl->hub_steps ? i : pl->hub_steps - 1]);
 }
 
 static void plan_stop(hub_state_t *state, const char *summary) {
@@ -15383,8 +14698,8 @@ static void plan_hold(hub_state_t *state, const char *why, bool rerun, const cha
   for (char *c = pl->hold; *c; c++)
     if (*c == '|') *c = '/';
   pl->hold_rerun = rerun;
-  snprintf(pl->hold_uuid, sizeof(pl->hold_uuid), "%s", uuid ? uuid : "");
-  snprintf(pl->hold_ver, sizeof(pl->hold_ver), "%s", ver ? ver : "");
+  usnprintf(pl->hold_uuid, sizeof(pl->hold_uuid), "%s", uuid ? uuid : "");
+  usnprintf(pl->hold_ver, sizeof(pl->hold_ver), "%s", ver ? ver : "");
   pl->run_id[0] = '\0';
   pl->progressed = time(NULL);
   pl->next_at = 0;
@@ -15402,7 +14717,7 @@ static void plan_close_step(hub_state_t *state) {
   pl->progressed = time(NULL);
   if (pl->step + 1 >= steps) {
     char why[96];
-    snprintf(why, sizeof(why), "done: all %d steps completed", steps);
+    usnprintf(why, sizeof(why), "done: all %d steps completed", steps);
     plan_stop(state, why);
     return;
   }
@@ -15481,16 +14796,16 @@ static void node_past(const hub_state_t *state, const char *uuid, node_past_t *p
         if (!strcmp(n->state, "already") || !strcmp(n->state, "skipped") || !strcmp(n->state, "idle"))
           break;
         if (!p->records) {
-          snprintf(p->arch, sizeof(p->arch), "%s", n->arch);
-          snprintf(p->libc, sizeof(p->libc), "%s", n->libc);
-          snprintf(p->base, sizeof(p->base), "%s", n->base);
-          snprintf(p->last, sizeof(p->last), "%.31s", !strcmp(n->state, "done") ? n->to : n->from);
+          usnprintf(p->arch, sizeof(p->arch), "%s", n->arch);
+          usnprintf(p->libc, sizeof(p->libc), "%s", n->libc);
+          usnprintf(p->base, sizeof(p->base), "%s", n->base);
+          usnprintf(p->last, sizeof(p->last), "%.*s", uprec(!strcmp(n->state, "done") ? n->to : n->from, 31), !strcmp(n->state, "done") ? n->to : n->from);
         }
         p->records++;
         bool bad = !strcmp(n->state, "failed") || n->code[0];
         if (bad && p->records <= 3) {
           p->bad++;
-          if (!p->code[0]) snprintf(p->code, sizeof(p->code), "%s", n->code);
+          if (!p->code[0]) usnprintf(p->code, sizeof(p->code), "%s", n->code);
         }
         if (n->back > n->committed && n->committed && p->records <= 3 &&
             n->back - n->committed > p->restart)
@@ -15545,7 +14860,7 @@ static bool plan_node_blocked(char kind, const node_past_t *p, const char *cur,
     const char *ver = paths + (size_t)s * 64;
     if (cur && cur[0] && hub_update_version_cmp(cur, ver) >= 0) continue;
     if (hub_update_has_build(root, p->base, ver, p->arch, p->libc)) continue;
-    snprintf(why, why_size, "no %s build for %s/%s, and no source", ver, p->arch, p->libc);
+    usnprintf(why, why_size, "no %s build for %s/%s, and no source", ver, p->arch, p->libc);
     return true;
   }
   return false;
@@ -15574,8 +14889,8 @@ static void plan_flood(hub_state_t *state, const upgrade_plan_t *pl, const hub_c
 /* This hub directs `pl`.  Its name rides along: a hub that boots mid-plan logs the
  * director before any link has told it who that is. */
 static void plan_stamp_driver(const hub_state_t *state, upgrade_plan_t *pl) {
-  snprintf(pl->driver, sizeof(pl->driver), "%s", state->hub_uuid);
-  snprintf(pl->driver_name, sizeof(pl->driver_name), "%s",
+  usnprintf(pl->driver, sizeof(pl->driver), "%s", state->hub_uuid);
+  usnprintf(pl->driver_name, sizeof(pl->driver_name), "%s",
            hub_upgrade_plan_field_ok(state->hub_friendly_name) ? state->hub_friendly_name : "");
 }
 
@@ -15600,11 +14915,11 @@ static void hub_plan_single_start(hub_state_t *state) {
   long long rev = s->rev;
   memset(s, 0, sizeof(*s));
   s->active = s->single = true;
-  snprintf(s->bot_target, sizeof(s->bot_target), "%s", u->target_ver);
-  snprintf(s->hub_target, sizeof(s->hub_target), "%s", u->hub_ver);
-  snprintf(s->variant, sizeof(s->variant), "%s", u->variant);
-  snprintf(s->kind, sizeof(s->kind), "%s", u->kind);
-  snprintf(s->run_id, sizeof(s->run_id), "%s", u->id);
+  usnprintf(s->bot_target, sizeof(s->bot_target), "%s", u->target_ver);
+  usnprintf(s->hub_target, sizeof(s->hub_target), "%s", u->hub_ver);
+  usnprintf(s->variant, sizeof(s->variant), "%s", u->variant);
+  usnprintf(s->kind, sizeof(s->kind), "%s", u->kind);
+  usnprintf(s->run_id, sizeof(s->run_id), "%s", u->id);
   plan_stamp_driver(state, s);
   s->started = u->started;
   s->rev = rev + 1;
@@ -15648,7 +14963,7 @@ static void hub_plan_cancelled(hub_state_t *state, time_t issued) {
 
 static void hub_plan_send_digest(hub_state_t *state, hub_client_t *c) {
   char frame[64];
-  snprintf(frame, sizeof(frame), "D|%lld|%lld", (long long)state->splan.started, state->splan.rev);
+  usnprintf(frame, sizeof(frame), "D|%lld|%lld", (long long)state->splan.started, state->splan.rev);
   peer_send_urgent(state, c, CMD_UPGRADE_PLAN, frame);
 }
 
@@ -15676,17 +14991,17 @@ void hub_plan_boot(hub_state_t *state) {
     return;
   char bot[64], hub[64];
   if (s->single) {
-    snprintf(bot, sizeof(bot), "%s", s->bot_target);
-    snprintf(hub, sizeof(hub), "%s", s->hub_target);
+    usnprintf(bot, sizeof(bot), "%s", s->bot_target);
+    usnprintf(hub, sizeof(hub), "%s", s->hub_target);
   } else {
     plan_step_targets(s, s->step, bot, hub);
   }
-  snprintf(state->follow_id, sizeof(state->follow_id), "%s", s->run_id);
-  snprintf(state->follow_origin, sizeof(state->follow_origin), "%s", s->driver);
-  snprintf(state->follow_target, sizeof(state->follow_target), "%s", bot);
-  snprintf(state->follow_hub_target, sizeof(state->follow_hub_target), "%s", hub);
-  snprintf(state->follow_variant, sizeof(state->follow_variant), "%s", s->variant);
-  snprintf(state->follow_bot_variant, sizeof(state->follow_bot_variant), "%s", s->variant);
+  usnprintf(state->follow_id, sizeof(state->follow_id), "%s", s->run_id);
+  usnprintf(state->follow_origin, sizeof(state->follow_origin), "%s", s->driver);
+  usnprintf(state->follow_target, sizeof(state->follow_target), "%s", bot);
+  usnprintf(state->follow_hub_target, sizeof(state->follow_hub_target), "%s", hub);
+  usnprintf(state->follow_variant, sizeof(state->follow_variant), "%s", s->variant);
+  usnprintf(state->follow_bot_variant, sizeof(state->follow_bot_variant), "%s", s->variant);
   state->follow_self_ready = false;
   state->follow_prepared = time(NULL);
   hub_log_info("[UPGRADE] Back in run %s, driven by %s\n", s->run_id,
@@ -15715,7 +15030,7 @@ static void plan_left_add(upgrade_plan_t *pl, const char *uuid) {
   if (!len || plan_left_has(pl, uuid) || count >= MAX_PLAN_LEFT ||
       have + len + 2 > sizeof(pl->left))
     return;
-  snprintf(pl->left + have, sizeof(pl->left) - have, "%s%s", have ? "," : "", uuid);
+  usnprintf(pl->left + have, sizeof(pl->left) - have, "%s%s", have ? "," : "", uuid);
 }
 
 /* Resume on the driver: an admin's word, or the held node reaching the step. */
@@ -15759,7 +15074,7 @@ static void hub_plan_process(hub_state_t *state, hub_client_t *peer, const char 
   case 'B': {
     if ((long long)s->started != atoll(a) || s->rev != atoll(b)) break;
     char key[96];
-    snprintf(key, sizeof(key), "pb:%s:%s", s->driver, c);
+    usnprintf(key, sizeof(key), "pb:%s:%s", s->driver, c);
     if (op_forward_seen_check_and_add(state, key)) break;
     state->splan_seen = time(NULL);
     plan_send_all(state, payload, peer);
@@ -15767,7 +15082,7 @@ static void hub_plan_process(hub_state_t *state, hub_client_t *peer, const char 
   }
   case 'C': {
     char key[96];
-    snprintf(key, sizeof(key), "pc:%s:%s", a, b);
+    usnprintf(key, sizeof(key), "pc:%s:%s", a, b);
     if (op_forward_seen_check_and_add(state, key)) break;
     if ((long long)state->plan.started == atoll(a)) plan_continue(state, true);
     plan_send_all(state, payload, peer);
@@ -15795,6 +15110,15 @@ static void hub_plan_process(hub_state_t *state, hub_client_t *peer, const char 
       }
       *s = *t;
       state->splan_seen = time(NULL);
+      /* The run this hub followed is over: stop following it.  Left set, every
+       * local bot's presence on the target sent the director a "back" RESULT
+       * for a finished run, for as long as this hub stayed up (2.5.6). */
+      if (!t->active && state->follow_id[0] && strcmp(state->follow_id, t->run_id) == 0) {
+        state->follow_id[0] = '\0';
+        state->follow_prepared = 0;
+        state->follow_self_ready = false;
+        hub_log_info("[UPGRADE] Run %s is over; no longer following it\n", t->run_id);
+      }
       hub_config_write(state);
       plan_flood(state, t, peer);
     }
@@ -15815,7 +15139,7 @@ static void hub_plan_watch(hub_state_t *state, time_t now) {
     if (now - state->plan_beat >= UPGRADE_PLAN_BEAT) {
       char frame[96];
       state->plan_beat = now;
-      snprintf(frame, sizeof(frame), "B|%lld|%lld|%lld", (long long)s->started, s->rev,
+      usnprintf(frame, sizeof(frame), "B|%lld|%lld|%lld", (long long)s->started, s->rev,
                (long long)now);
       plan_send_all(state, frame, NULL);
     }
@@ -15836,10 +15160,10 @@ static void hub_plan_watch(hub_state_t *state, time_t now) {
   /* One director: nobody takes over.  The plan stops; upgrade start carries on. */
   char why[160];
   if (s->single)
-    snprintf(why, sizeof(why), "director %.60s lost", hub_who(state, 'h', s->driver));
+    usnprintf(why, sizeof(why), "director %.*s lost", uprec(hub_who(state, 'h', s->driver), 60), hub_who(state, 'h', s->driver));
   else
-    snprintf(why, sizeof(why), "director %.60s lost at step %d/%d; upgrade start carries on",
-             hub_who(state, 'h', s->driver), s->step + 1, plan_steps(s));
+    usnprintf(why, sizeof(why), "director %.*s lost at step %d/%d; upgrade start carries on",
+             uprec(hub_who(state, 'h', s->driver), 60), hub_who(state, 'h', s->driver), s->step + 1, plan_steps(s));
   splan_stop(state, why);
 }
 
@@ -15855,14 +15179,14 @@ static void hub_upgrade_prepare_late(hub_state_t *state, hub_client_t *client,
       return;
     client->late_prepared = true;
     upgrade_add_node(u, client->id, 'b', client->fd, version);
-    snprintf(frame, sizeof(frame), "%s|%s|%s|%s|%s|", u->id, u->target_ver, u->variant, u->kind,
+    usnprintf(frame, sizeof(frame), "%s|%s|%s|%s|%s|", u->id, u->target_ver, u->variant, u->kind,
              u->min_from);
     send_cmd_to_bot(state, client, CMD_UPGRADE_PREPARE, frame);
   } else if (state->follow_id[0] && hub_config_frozen(state) && !state->follow_sel[0] &&
              state->follow_target[0] &&
              hub_update_version_cmp(version, state->follow_target) < 0) {
     client->late_prepared = true;
-    snprintf(frame, sizeof(frame), "%s|%s|%s||*|", state->follow_id, state->follow_target,
+    usnprintf(frame, sizeof(frame), "%s|%s|%s||*|", state->follow_id, state->follow_target,
              state->follow_bot_variant);
     send_cmd_to_bot(state, client, CMD_UPGRADE_PREPARE, frame);
   }
@@ -15910,7 +15234,7 @@ static int upgrade_hubs_missing(hub_state_t *state, char *names, size_t size) {
     if (p->uuid[0] && nn < HUBS_MAX) named[nn++] = p->uuid;
     missing++;
     if (used < size) {
-      int w = snprintf(names + used, size - used, "%s%s", used ? ", " : "",
+      int w = usnprintf(names + used, size - used, "%s%s", used ? ", " : "",
                        p->friendly_name[0] ? p->friendly_name : p->ip);
       if (w > 0) used += (size_t)w;
     }
@@ -15925,7 +15249,7 @@ static int upgrade_hubs_missing(hub_state_t *state, char *names, size_t size) {
       if (nn < HUBS_MAX) named[nn++] = L->uuid;
       missing++;
       if (used < size) {
-        int w = snprintf(names + used, size - used, "%s%s", used ? ", " : "",
+        int w = usnprintf(names + used, size - used, "%s%s", used ? ", " : "",
                          L->name[0] ? L->name : L->uuid);
         if (w > 0) used += (size_t)w;
       }
@@ -15972,8 +15296,8 @@ static void rc_want(hub_rollcall_t *rc, const char *uuid, const char *name, bool
     *full = true;
     return;
   }
-  snprintf(rc->want[rc->want_n], sizeof(rc->want[0]), "%s", uuid);
-  snprintf(rc->want_name[rc->want_n], sizeof(rc->want_name[0]), "%s", name && name[0] ? name : uuid);
+  usnprintf(rc->want[rc->want_n], sizeof(rc->want[0]), "%s", uuid);
+  usnprintf(rc->want_name[rc->want_n], sizeof(rc->want_name[0]), "%s", name && name[0] ? name : uuid);
   rc->want_n++;
 }
 
@@ -16007,21 +15331,21 @@ static int rollcall_begin(hub_state_t *state, rollcall_purpose_t purpose, char *
   if (full || rc->want_n == 0) return 0;
   unsigned char rb[16];
   if (RAND_bytes(rb, sizeof(rb)) != 1) return 0;
-  for (size_t i = 0; i < sizeof(rb); i++) snprintf(rc->id + 2 * i, 3, "%02x", rb[i]);
+  for (size_t i = 0; i < sizeof(rb); i++) usnprintf(rc->id + 2 * i, 3, "%02x", rb[i]);
   secure_wipe(rb, sizeof(rb));
   (void)op_forward_seen_check_and_add(state, rc->id); /* our own, back around a cycle */
   rc->active = true;
   rc->origin = true;
   rc->purpose = purpose;
   char frame[160];
-  snprintf(frame, sizeof(frame), "%s|%s|%lld", rc->id, state->hub_uuid, (long long)now);
+  usnprintf(frame, sizeof(frame), "%s|%s|%lld", rc->id, state->hub_uuid, (long long)now);
   for (int i = 0; i < state->client_count; i++) {
     hub_client_t *c = state->clients[i];
     if (c->type == CLIENT_HUB && c->authenticated)
       peer_send_urgent(state, c, CMD_HUB_ROLLCALL, frame);
   }
   hub_log_debug("[UPGRADE] Roll call %s: asking %d hub(s)\n", rc->id, rc->want_n);
-  snprintf(id_out, ROLLCALL_ID_LEN, "%s", rc->id);
+  usnprintf(id_out, ROLLCALL_ID_LEN, "%s", rc->id);
   return 1;
 }
 
@@ -16036,7 +15360,7 @@ static void rollcall_end(hub_state_t *state, hub_rollcall_t *rc) {
     if (rc->got[i]) continue;
     missing++;
     if (used < sizeof(gone)) {
-      int w = snprintf(gone + used, sizeof(gone) - used, "%s%s", used ? ", " : "", rc->want_name[i]);
+      int w = usnprintf(gone + used, sizeof(gone) - used, "%s%s", used ? ", " : "", rc->want_name[i]);
       if (w > 0) used += (size_t)w;
     }
   }
@@ -16044,7 +15368,7 @@ static void rollcall_end(hub_state_t *state, hub_rollcall_t *rc) {
                 rc->want_n - missing, rc->want_n);
   rollcall_purpose_t purpose = rc->purpose;
   char id[ROLLCALL_ID_LEN];
-  snprintf(id, sizeof(id), "%s", rc->id);
+  usnprintf(id, sizeof(id), "%s", rc->id);
   rc->active = false;
   if (purpose == RC_FOR_START && state->upg_start_wait.active &&
       strcmp(state->upg_start_wait.rc, id) == 0) {
@@ -16054,7 +15378,7 @@ static void rollcall_end(hub_state_t *state, hub_rollcall_t *rc) {
     state->step_rollcall.outcome = missing ? 2 : 1;
     state->step_rollcall.missing = missing;
     state->step_rollcall.at = time(NULL);
-    snprintf(state->step_rollcall.gone, sizeof(state->step_rollcall.gone), "%s", gone);
+    usnprintf(state->step_rollcall.gone, sizeof(state->step_rollcall.gone), "%s", gone);
   }
 }
 
@@ -16075,7 +15399,7 @@ static void process_hub_rollcall(hub_state_t *state, hub_client_t *peer, const c
   hub_rollcall_t *rc = rc_alloc(state, time(NULL));
   if (rc) {
     rc->active = true;
-    snprintf(rc->id, sizeof(rc->id), "%s", id);
+    usnprintf(rc->id, sizeof(rc->id), "%s", id);
     rc->from_fd = peer->fd;
     rc->from_serial = peer->conn_serial;
   } else {
@@ -16089,7 +15413,7 @@ static void process_hub_rollcall(hub_state_t *state, hub_client_t *peer, const c
       peer_send_urgent(state, c, CMD_HUB_ROLLCALL, payload);
   }
   char ack[160];
-  snprintf(ack, sizeof(ack), "%s|%s", id, state->hub_uuid);
+  usnprintf(ack, sizeof(ack), "%s|%s", id, state->hub_uuid);
   peer_send_urgent(state, peer, CMD_HUB_ROLLCALL_ACK, ack);
 }
 
@@ -16146,7 +15470,7 @@ static void upgrade_start_resume(hub_state_t *state, int missing, const char *go
       admin = c;
   }
   char payload[sizeof(state->upg_start_wait.payload)];
-  snprintf(payload, sizeof(payload), "%s", state->upg_start_wait.payload);
+  usnprintf(payload, sizeof(payload), "%s", state->upg_start_wait.payload);
   secure_wipe(&state->upg_start_wait, sizeof(state->upg_start_wait));
   if (!admin) {
     hub_log_info("[UPGRADE] The console that asked for the start is gone; nothing started\n");
@@ -16154,7 +15478,7 @@ static void upgrade_start_resume(hub_state_t *state, int missing, const char *go
   }
   if (missing > 0) {
     char why[512];
-    snprintf(why, sizeof(why), "%d hub%s did not answer: %s", missing, missing == 1 ? "" : "s",
+    usnprintf(why, sizeof(why), "%d hub%s did not answer: %s", missing, missing == 1 ? "" : "s",
              gone);
     (void)admin_err(state, admin, "upg.hubs_missing", why,
                     "bring it back, or remove it with hub del; then start again");
@@ -16169,7 +15493,7 @@ static bool plan_hubs_answered(hub_state_t *state, int *missing, char *gone, siz
   time_t now = time(NULL);
   if (state->step_rollcall.outcome && now - state->step_rollcall.at <= ROLLCALL_WAIT + 2) {
     *missing = state->step_rollcall.outcome == 2 ? state->step_rollcall.missing : 0;
-    snprintf(gone, size, "%s", state->step_rollcall.gone);
+    usnprintf(gone, size, "%s", state->step_rollcall.gone);
     state->step_rollcall.outcome = 0;
     return true;
   }
@@ -16190,7 +15514,7 @@ static bool plan_start_step(hub_state_t *state, hub_client_t *admin,
   if (!hub_upgrade_start(state, admin, bot, pl->variant, pl->kind, min_from,
                          hub, pl->sel, msg, msg_size))
     return false;
-  snprintf(pl->run_id, sizeof(pl->run_id), "%s", state->upgrade.id);
+  usnprintf(pl->run_id, sizeof(pl->run_id), "%s", state->upgrade.id);
   pl->progressed = time(NULL);
   pl->next_at = 0;
   pl->mesh_until = 0;
@@ -16212,7 +15536,7 @@ static bool hub_upgrade_plan_begin(hub_state_t *state, hub_client_t *admin,
                                    char *msg, size_t msg_size) {
   upgrade_plan_t *pl = &state->plan;
   if (pl->active) {
-    snprintf(msg, msg_size,
+    usnprintf(msg, msg_size,
              "ERROR: a multi-step upgrade to %s is in progress (step %d/%d) — "
              "upgrade abort stops it", pl->bot_target, pl->step + 1,
              plan_steps(pl));
@@ -16230,7 +15554,7 @@ static bool hub_upgrade_plan_begin(hub_state_t *state, hub_client_t *admin,
   char why[256];
   if (!plan_compute(state, target_ver, hub_ver, variant, sel, &np, why,
                     sizeof(why))) {
-    snprintf(msg, msg_size, "ERROR: %s", why);
+    usnprintf(msg, msg_size, "ERROR: %s", why);
     return false;
   }
   /* A build missing for a host history knows: refused now, not part way up. */
@@ -16245,8 +15569,8 @@ static bool hub_upgrade_plan_begin(hub_state_t *state, hub_client_t *admin,
       if (cands[i].kind != 'b' && !(hub_ver && hub_ver[0])) continue;
       const char *cur = cands[i].kind == 's' ? HUB_VERSION : plan_node_version(state, cands[i].uuid);
       if (plan_node_blocked(cands[i].kind, &p, cur, &np, why2, sizeof(why2))) {
-        snprintf(msg, msg_size, "ERROR: %.60s (on %.24s): %s",
-                 cands[i].name[0] ? cands[i].name : cands[i].uuid, cur[0] ? cur : "?", why2);
+        usnprintf(msg, msg_size, "ERROR: %.*s (on %.*s): %s",
+                 uprec(cands[i].name[0] ? cands[i].name : cands[i].uuid, 60), cands[i].name[0] ? cands[i].name : cands[i].uuid, uprec(cur[0] ? cur : "?", 24), cur[0] ? cur : "?", why2);
         free(cands);
         return false;
       }
@@ -16259,12 +15583,12 @@ static bool hub_upgrade_plan_begin(hub_state_t *state, hub_client_t *admin,
   if ((variant && strlen(variant) >= sizeof(np.variant)) ||
       (kind && strlen(kind) >= sizeof(np.kind)) ||
       (sel && (strlen(sel) >= sizeof(np.sel) || !hub_upgrade_plan_field_ok(sel)))) {
-    snprintf(msg, msg_size, "ERROR: bad variant, kind or selection");
+    usnprintf(msg, msg_size, "ERROR: bad variant, kind or selection");
     return false;
   }
-  snprintf(np.variant, sizeof(np.variant), "%s", variant ? variant : "");
-  snprintf(np.kind, sizeof(np.kind), "%s", kind ? kind : "");
-  snprintf(np.sel, sizeof(np.sel), "%s", sel ? sel : "");
+  usnprintf(np.variant, sizeof(np.variant), "%s", variant ? variant : "");
+  usnprintf(np.kind, sizeof(np.kind), "%s", kind ? kind : "");
+  usnprintf(np.sel, sizeof(np.sel), "%s", sel ? sel : "");
   np.started = time(NULL);
   np.active = true;
   *pl = np;
@@ -16289,11 +15613,11 @@ static void plan_note_run_end(hub_state_t *state, upgrade_phase_t phase) {
   if (!pl->active || !pl->run_id[0] || strcmp(pl->run_id, u->id) != 0) return;
   int steps = plan_steps(pl);
   char why[320];
-  snprintf(pl->last_run, sizeof(pl->last_run), "%s", pl->run_id);
+  usnprintf(pl->last_run, sizeof(pl->last_run), "%s", pl->run_id);
   pl->run_id[0] = '\0';
   pl->progressed = time(NULL);
   if ((phase != UPG_DONE && phase != UPG_PARTIAL) || u->build_stopped) {
-    snprintf(why, sizeof(why), "step %d/%d %s: %s", pl->step + 1, steps,
+    usnprintf(why, sizeof(why), "step %d/%d %s: %s", pl->step + 1, steps,
              upgrade_phase_name(phase), u->summary);
     pl->self_target[0] = '\0';
     plan_hold(state, why, true, "", "");
@@ -16326,9 +15650,9 @@ static void plan_note_run_end(hub_state_t *state, upgrade_phase_t phase) {
       reach = hub_update_version_cmp(next, want) >= 0;
     }
     if (!reach) {
-      snprintf(why, sizeof(why), "step %d/%d left %.40s behind on %.20s (%.60s), and the next step "
-               "would lock it out", pl->step + 1, steps, n->name[0] ? n->name : n->uuid,
-               n->cur_version, n->reason);
+      usnprintf(why, sizeof(why), "step %d/%d left %.*s behind on %.*s (%.*s), and the next step "
+               "would lock it out", pl->step + 1, steps, uprec(n->name[0] ? n->name : n->uuid, 40), n->name[0] ? n->name : n->uuid,
+               uprec(n->cur_version, 20), n->cur_version, uprec(n->reason, 60), n->reason);
       plan_hold(state, why, false, n->uuid, to);
       return;
     }
@@ -16354,12 +15678,12 @@ static void hub_plan_tick(hub_state_t *state, time_t now) {
     bool same = hub_update_version_cmp(HUB_VERSION, pl->self_target) == 0;
     if (same && !linked && now - pl->progressed < UPGRADE_CONFIRM_SECS) return;
     char want[64];
-    snprintf(want, sizeof(want), "%s", pl->self_target);
+    usnprintf(want, sizeof(want), "%s", pl->self_target);
     pl->self_target[0] = '\0';
     if (!same) {
       char note[192] = "", why[320];
-      if (!hub_update_failback_note(note, sizeof(note))) snprintf(note, sizeof(note), "no reason left");
-      snprintf(why, sizeof(why), "this hub is back on %s, not %s: %.180s", HUB_VERSION, want, note);
+      if (!hub_update_failback_note(note, sizeof(note))) usnprintf(note, sizeof(note), "no reason left");
+      usnprintf(why, sizeof(why), "this hub is back on %s, not %s: %.*s", HUB_VERSION, want, uprec(note, 180), note);
       plan_hold(state, why, true, "", "");
       return;
     }
@@ -16370,8 +15694,8 @@ static void hub_plan_tick(hub_state_t *state, time_t now) {
   if (pl->hold[0]) {
     if (pl->progressed > 0 && now - pl->progressed > UPGRADE_PLAN_TTL) {
       char why[256];
-      snprintf(why, sizeof(why), "stopped at step %d of %d: %.200s", pl->step + 1, plan_steps(pl),
-               pl->hold);
+      usnprintf(why, sizeof(why), "stopped at step %d of %d: %.*s", pl->step + 1, plan_steps(pl),
+               uprec(pl->hold, 200), pl->hold);
       plan_stop(state, why);
       return;
     }
@@ -16391,7 +15715,7 @@ static void hub_plan_tick(hub_state_t *state, time_t now) {
     pl->run_id[0] = '\0';
     if (++pl->reruns > UPGRADE_PLAN_RERUNS) {
       char why[128];
-      snprintf(why, sizeof(why), "step %d/%d was cut off by a restart %d times", pl->step + 1,
+      usnprintf(why, sizeof(why), "step %d/%d was cut off by a restart %d times", pl->step + 1,
                plan_steps(pl), pl->reruns);
       plan_hold(state, why, true, "", "");
       return;
@@ -16429,7 +15753,7 @@ static void hub_plan_tick(hub_state_t *state, time_t now) {
     if (!plan_hubs_answered(state, &hm, gone, sizeof(gone))) return; /* the hubs are being asked */
     if (hm > 0) {
       if (now < pl->mesh_until) return;
-      snprintf(why, sizeof(why), "step %d/%d needs every hub; %d missing: %s; upgrade start "
+      usnprintf(why, sizeof(why), "step %d/%d needs every hub; %d missing: %s; upgrade start "
                "carries on", pl->step + 1, plan_steps(pl), hm, gone);
       plan_stop(state, why);
       return;
@@ -16443,9 +15767,9 @@ static void hub_plan_tick(hub_state_t *state, time_t now) {
   char msg[640];
   if (!plan_start_step(state, NULL, "", msg, sizeof(msg))) {
     char why[192];
-    snprintf(why, sizeof(why), "step %d/%d could not start: %.140s",
+    usnprintf(why, sizeof(why), "step %d/%d could not start: %.*s",
              pl->step + 1, plan_steps(pl),
-             strncmp(msg, "ERROR: ", 7) == 0 ? msg + 7 : msg);
+             uprec(strncmp(msg, "ERROR: ", 7) == 0 ? msg + 7 : msg, 140), strncmp(msg, "ERROR: ", 7) == 0 ? msg + 7 : msg);
     plan_hold(state, why, true, "", "");
   }
 }
@@ -16458,9 +15782,9 @@ static int upgrade_cancel_flood(hub_state_t *state) {
   generate_request_id(id, sizeof(id));
   op_forward_seen_check_and_add(state, id);
   time_t now = time(NULL);
-  snprintf(state->upgrade_cancel_id, sizeof(state->upgrade_cancel_id), "%s", id);
+  usnprintf(state->upgrade_cancel_id, sizeof(state->upgrade_cancel_id), "%s", id);
   state->upgrade_cancel_issued = state->upgrade_cancel_seen = now;
-  snprintf(fwd, sizeof(fwd), "%s|%lld|A|%lld", id, (long long)now, (long long)now);
+  usnprintf(fwd, sizeof(fwd), "%s|%lld|A|%lld", id, (long long)now, (long long)now);
   int told = 0;
   for (int i = 0; i < state->client_count; i++) {
     hub_client_t *c = state->clients[i];
@@ -16478,7 +15802,9 @@ static void upgrade_plan_preview(hub_state_t *state, const char *payload,
   if (!payload || payload[8] != '|') return;
   char bot[64] = "", hub[64] = "", sel[MAX_UPGRADE_SELECT * 80] = "";
   wire_field(payload, 1, bot, sizeof(bot));
-  wire_field(payload, 2, hub, sizeof(hub));
+  /* a hub field that is there but too long is refused, not read as "no hub" */
+  bool hub_given = strchr(payload + 9, '|') != NULL;
+  if (!wire_field(payload, 2, hub, sizeof(hub)) && hub_given) return;
   wire_tail(payload, 3, sel, sizeof(sel));
   if (!bot[0] || !hub_upgrade_plan_field_ok(bot) ||
       (hub[0] && !hub_upgrade_plan_field_ok(hub)))
@@ -16579,8 +15905,8 @@ static bool admin_cron_set(hub_state_t *state, hub_client_t *client, const char 
   if (is_hub && target[0] && strspn(target, "0123456789") == strlen(target)) {
     int n = atoi(target);
     if (n >= 1 && n <= state->peer_count && state->peers[n - 1].uuid[0]) {
-      snprintf(uuid, sizeof(uuid), "%s", state->peers[n - 1].uuid);
-      snprintf(name, sizeof(name), "%s", state->peers[n - 1].friendly_name);
+      usnprintf(uuid, sizeof(uuid), "%s", state->peers[n - 1].uuid);
+      usnprintf(name, sizeof(name), "%s", state->peers[n - 1].friendly_name);
     }
   }
   if (!uuid[0]) {
@@ -16590,8 +15916,8 @@ static bool admin_cron_set(hub_state_t *state, hub_client_t *client, const char 
     const upgrade_cand_t *c = cands ? upgrade_resolve(cands, nc, target, err, sizeof(err)) : NULL;
     bool right = c && (is_hub ? c->kind != 'b' : c->kind == 'b');
     if (right) {
-      snprintf(uuid, sizeof(uuid), "%s", c->uuid);
-      snprintf(name, sizeof(name), "%s", c->name);
+      usnprintf(uuid, sizeof(uuid), "%s", c->uuid);
+      usnprintf(name, sizeof(name), "%s", c->name);
     }
     free(cands);
     if (!right)
@@ -16666,18 +15992,18 @@ static bool hub_upgrade_stage_watch(hub_state_t *state, time_t now) {
     n->state = UPG_NODE_UNABLE;
     n->left = true;
     left++;
-    snprintf(n->stage_code, sizeof(n->stage_code), "%s", silent ? "silent" : "limit");
+    usnprintf(n->stage_code, sizeof(n->stage_code), "%s", silent ? "silent" : "limit");
     if (silent)
-      snprintf(n->reason, sizeof(n->reason), "stage: no word for %d s", UPGRADE_STAGE_SILENCE);
+      usnprintf(n->reason, sizeof(n->reason), "stage: no word for %d s", UPGRADE_STAGE_SILENCE);
     else
-      snprintf(n->reason, sizeof(n->reason), "stage: still %s at its %d s limit",
+      usnprintf(n->reason, sizeof(n->reason), "stage: still %s at its %d s limit",
                n->stage_phase[0] ? n->stage_phase : "going", limit);
     hub_log_warning("[UPGRADE] %s left run %s: %s\n", hub_who(state, n->kind == 'b' ? 'b' : 'h', n->uuid), u->id,
                     n->reason);
   }
   if (left >= 2 && left * 100 > touched * UPGRADE_STOP_PERCENT) {
     char why[192];
-    snprintf(why, sizeof(why), "%d of %d nodes could not stage it: something is wrong beyond one "
+    usnprintf(why, sizeof(why), "%d of %d nodes could not stage it: something is wrong beyond one "
              "host, and nothing has changed", left, touched);
     hub_upgrade_abort(state, why);
     return true;
@@ -16713,7 +16039,7 @@ static bool hub_upgrade_weigh_failures(hub_state_t *state) {
         upgrade_node_t *o = &u->nodes[k];
         if (o->state != UPG_NODE_READY || o->kind == 'b') continue;
         o->state = UPG_NODE_UNABLE;
-        snprintf(o->reason, sizeof(o->reason), "a peer hub failed: no more hubs move");
+        usnprintf(o->reason, sizeof(o->reason), "a peer hub failed: no more hubs move");
       }
       continue;
     }
@@ -16727,29 +16053,29 @@ static bool hub_upgrade_weigh_failures(hub_state_t *state) {
     /* Stop this build: nothing more of it moves, and what moved comes back. */
     u->build_stopped = true;
     char why[128], msg[256];
-    snprintf(why, sizeof(why), "%d nodes of the %s %s/%s build failed", same, n->variant, n->arch,
+    usnprintf(why, sizeof(why), "%d nodes of the %s %s/%s build failed", same, n->variant, n->arch,
              n->libc);
-    snprintf(msg, sizeof(msg), "%s|%s", u->id, why);
+    usnprintf(msg, sizeof(msg), "%s|%s", u->id, why);
     hub_log_warning("[UPGRADE] %s: stopping that build\n", why);
     for (int k = 0; k < u->node_count; k++) {
       upgrade_node_t *o = &u->nodes[k];
       if (!upgrade_same_build(o, n)) continue;
       if (o->state == UPG_NODE_READY) {
         o->state = UPG_NODE_UNABLE;
-        snprintf(o->reason, sizeof(o->reason), "%s", why);
+        usnprintf(o->reason, sizeof(o->reason), "%s", why);
       } else if (o->state == UPG_NODE_DONE || o->state == UPG_NODE_COMMITTED) {
         hub_client_t *c = o->via[0] ? NULL : upgrade_find_client(state, o->uuid, CLIENT_BOT);
         if (o->via[0]) {
           hub_client_t *peer = upgrade_find_peer(state, o->via);
           char relay[320];
-          snprintf(relay, sizeof(relay), "%s|%s|%s", u->id, o->uuid, why);
+          usnprintf(relay, sizeof(relay), "%s|%s|%s", u->id, o->uuid, why);
           if (peer) peer_send_urgent(state, peer, CMD_UPGRADE_ABORT, relay);
         } else if (c) {
           send_cmd_to_bot(state, c, CMD_UPGRADE_ABORT, msg);
         }
         o->state = UPG_NODE_FAILED;
         o->counted = true;
-        snprintf(o->reason, sizeof(o->reason), "rolled back: %.100s", why);
+        usnprintf(o->reason, sizeof(o->reason), "rolled back: %.*s", uprec(why, 100), why);
       }
     }
   }
@@ -16764,7 +16090,7 @@ static void stage_note_read(upgrade_node_t *n, const char *phase, const char *no
   size_t at = note[0] == '~' ? 1 : 0, digits = 0;
   while (isdigit((unsigned char)note[at + digits]) && digits < 4) digits++;
   if (digits == 0 || digits > 3 || note[at + digits] != '%' || atoi(note + at) > 100) return;
-  snprintf(n->stage_pct, sizeof(n->stage_pct), "%.*s", (int)(at + digits + 1), note);
+  usnprintf(n->stage_pct, sizeof(n->stage_pct), "%.*s", (int)(at + digits + 1), note);
   const char *rest = note + at + digits + 1;
   if (*rest == ' ') rest++;
   upgrade_clean(n->stage_detail, sizeof(n->stage_detail), rest);
@@ -16788,7 +16114,7 @@ static void hub_upgrade_note_progress(hub_state_t *state, const char *payload) {
     return;
   }
   n->stage_last = time(NULL);
-  snprintf(n->stage_phase, sizeof(n->stage_phase), "%s", phase);
+  usnprintf(n->stage_phase, sizeof(n->stage_phase), "%s", phase);
   stage_note_read(n, phase, note);
   if (strcmp(phase, "building") == 0 || strcmp(code, "src") == 0) n->is_src = true;
   if (n->state != UPG_NODE_READY) return;
@@ -16796,13 +16122,13 @@ static void hub_upgrade_note_progress(hub_state_t *state, const char *payload) {
     n->staged = true;
     n->staged_at = time(NULL);
   } else if (strcmp(phase, "failed") == 0) {
-    snprintf(n->stage_code, sizeof(n->stage_code), "%s", code);
+    usnprintf(n->stage_code, sizeof(n->stage_code), "%s", code);
     char why[sizeof(code) + 2 + sizeof(note)]; /* "<code>: <note>" whole */
-    snprintf(why, sizeof(why), "%s: %s", code[0] ? code : "stage", note);
+    usnprintf(why, sizeof(why), "%s: %s", code[0] ? code : "stage", note);
     /* A signature or hash that does not hold is the release's fault, not this host's. */
     if (strcmp(code, "sig") == 0 || strcmp(code, "hash") == 0) {
       char stop[256];
-      snprintf(stop, sizeof(stop), "the release is bad: %.200s", why);
+      usnprintf(stop, sizeof(stop), "the release is bad: %.*s", uprec(why, 200), why);
       n->state = UPG_NODE_UNABLE;
       upgrade_clean(n->reason, sizeof(n->reason), why);
       hub_upgrade_abort(state, stop);
@@ -16821,7 +16147,7 @@ static void process_peer_upgrade_stage(hub_state_t *state, hub_client_t *peer, c
   char id[64] = "", key[96];
   wire_field(payload, 0, id, sizeof(id));
   if (!id[0]) return;
-  snprintf(key, sizeof(key), "st:%.60s", id);
+  usnprintf(key, sizeof(key), "st:%.*s", uprec(id, 60), id);
   if (op_forward_seen_check_and_add(state, key)) return;
   for (int i = 0; i < state->client_count; i++) {
     hub_client_t *c = state->clients[i];
@@ -16842,7 +16168,7 @@ static void hub_upgrade_stage_tick(hub_state_t *state) {
    * host could not take its first choice.  As ircbot. */
   if (strncmp(status, "staged|", 7) == 0 && strstr(status, "; the ") != NULL)
     hub_log_info("[UPGRADE] Stage of %s: %s\n", id, status);
-  snprintf(payload, sizeof(payload), "%s|%s|%s", id, state->hub_uuid, status);
+  usnprintf(payload, sizeof(payload), "%s|%s|%s", id, state->hub_uuid, status);
   bool following = strcmp(state->follow_id, id) == 0;
   hub_client_t *origin = following ? upgrade_find_peer(state, state->follow_origin) : NULL;
   if (origin) peer_send_urgent(state, origin, CMD_UPGRADE_PROGRESS, payload);
@@ -16878,7 +16204,7 @@ void hub_upgrade_tick(hub_state_t *state, time_t now) {
     for (int i = 0; i < u->node_count; i++) {
       if (u->nodes[i].state != UPG_NODE_PENDING) continue;
       u->nodes[i].state = UPG_NODE_UNABLE;
-      snprintf(u->nodes[i].reason, sizeof(u->nodes[i].reason),
+      usnprintf(u->nodes[i].reason, sizeof(u->nodes[i].reason),
                "no answer to PREPARE");
     }
     int ready = upgrade_count(u, UPG_NODE_READY, 0);
@@ -16904,9 +16230,9 @@ void hub_upgrade_tick(hub_state_t *state, time_t now) {
     }
     if (staging) {
       char key[96], frame[96];
-      snprintf(key, sizeof(key), "st:%.60s", u->id);
+      usnprintf(key, sizeof(key), "st:%.*s", uprec(u->id, 60), u->id);
       op_forward_seen_check_and_add(state, key);
-      snprintf(frame, sizeof(frame), "%s", u->id);
+      usnprintf(frame, sizeof(frame), "%s", u->id);
       for (int i = 0; i < state->client_count; i++) {
         hub_client_t *c = state->clients[i];
         if (c->type == CLIENT_BOT && c->authenticated) send_cmd_to_bot(state, c, CMD_UPGRADE_STAGE, frame);
@@ -16954,7 +16280,7 @@ void hub_upgrade_tick(hub_state_t *state, time_t now) {
     if (now - n->back_at <= UPGRADE_OPS_GRACE) continue;
     n->state = UPG_NODE_DONE;
     n->done_at = now;
-    snprintf(n->reason, sizeof(n->reason), "back on target; no ready report");
+    usnprintf(n->reason, sizeof(n->reason), "back on target; no ready report");
     hub_log_info("[UPGRADE] %s: back %ld s without a ready report; done\n",
                  hub_who(state, 0, n->uuid), (long)(now - n->back_at));
   }
@@ -16972,8 +16298,8 @@ void hub_upgrade_tick(hub_state_t *state, time_t now) {
     if (now - n->committed_at <= limit) continue;
     n->state = UPG_NODE_FAILED;
     n->done_at = now;
-    snprintf(n->stage_code, sizeof(n->stage_code), "late");
-    snprintf(n->reason, sizeof(n->reason), "did not return on %s in time",
+    usnprintf(n->stage_code, sizeof(n->stage_code), "late");
+    usnprintf(n->reason, sizeof(n->reason), "did not return on %s in time",
              upgrade_node_target(u, n));
   }
   if (hub_upgrade_weigh_failures(state)) return;
@@ -17041,11 +16367,11 @@ void hub_upgrade_tick(hub_state_t *state, time_t now) {
       unable++;
   char done_msg[192];
   int failed = upgrade_count(u, UPG_NODE_FAILED, 0);
-  snprintf(done_msg, sizeof(done_msg),
+  usnprintf(done_msg, sizeof(done_msg),
            "%d node(s) now on the target, %d could not take it, %d failed",
            upgrade_count(u, UPG_NODE_DONE, 0), unable, failed);
   if (!failed && !u->build_stopped)
-    snprintf(done_msg, sizeof(done_msg), "%d node(s) now on the target, %d could not take it",
+    usnprintf(done_msg, sizeof(done_msg), "%d node(s) now on the target, %d could not take it",
              upgrade_count(u, UPG_NODE_DONE, 0), unable);
   upgrade_finish(state, failed || u->build_stopped ? UPG_PARTIAL : UPG_DONE, done_msg);
 }
@@ -17077,7 +16403,7 @@ static void upgrade_route_note(hub_state_t *state, const char *uuid,
   if (!uuid || !uuid[0] || !via || !via[0]) return;
   for (int i = 0; i < state->follow_route_count; i++) {
     if (strcmp(state->follow_routes[i].uuid, uuid) != 0) continue;
-    snprintf(state->follow_routes[i].via, sizeof(state->follow_routes[i].via),
+    usnprintf(state->follow_routes[i].via, sizeof(state->follow_routes[i].via),
              "%s", via);
     return;
   }
@@ -17087,8 +16413,8 @@ static void upgrade_route_note(hub_state_t *state, const char *uuid,
     return;
   }
   upgrade_route_t *r = &state->follow_routes[state->follow_route_count++];
-  snprintf(r->uuid, sizeof(r->uuid), "%s", uuid);
-  snprintf(r->via, sizeof(r->via), "%s", via);
+  usnprintf(r->uuid, sizeof(r->uuid), "%s", uuid);
+  usnprintf(r->via, sizeof(r->via), "%s", via);
 }
 
 /* The next hop toward `uuid`, or NULL when this hub never saw it. */
@@ -17118,7 +16444,7 @@ static void hub_upgrade_answer_ready(hub_state_t *state, hub_client_t *peer,
    * field after it is unambiguous.  After the kind: how many local bots this
    * hub relayed the PREPARE to, so the driver waits for their answers. */
   char payload[640];
-  snprintf(payload, sizeof(payload), "%s|%s|%s|%s|%s|%s|%d|%s|h|%d", id,
+  usnprintf(payload, sizeof(payload), "%s|%s|%s|%s|%s|%s|%d|%s|h|%d", id,
            state->hub_uuid, HUB_VERSION, hub_update_host_variant(), arch, libc,
            ready ? 1 : 0, clean_reason, relayed);
   peer_send_urgent(state, peer, CMD_UPGRADE_READY, payload);
@@ -17137,7 +16463,7 @@ static void hub_upgrade_answer_result_uuid(hub_state_t *state,
   char clean_detail[192];
   upgrade_clean(clean_detail, sizeof(clean_detail), detail);
   char payload[640];
-  snprintf(payload, sizeof(payload), "%s|%s|%s|%s|%s", id, uuid, status,
+  usnprintf(payload, sizeof(payload), "%s|%s|%s|%s|%s", id, uuid, status,
            HUB_VERSION, clean_detail);
   peer_send_urgent(state, peer, CMD_UPGRADE_RESULT, payload);
 }
@@ -17224,28 +16550,28 @@ static void process_peer_upgrade_prepare(hub_state_t *state,
   bool self_picked =
       !selective || upgrade_sel_lookup(sel, state->hub_uuid, self_variant,
                                        sizeof(self_variant));
-  if (!self_variant[0]) snprintf(self_variant, sizeof(self_variant), "%s", variant);
+  if (!self_variant[0]) usnprintf(self_variant, sizeof(self_variant), "%s", variant);
   if (!self_picked)
-    snprintf(why, sizeof(why), "not selected");
+    usnprintf(why, sizeof(why), "not selected");
   else if (hub_ver[0])
     ready = hub_update_can_take(hub_ver, self_variant, min_from, why,
                                 sizeof(why));
   else
-    snprintf(why, sizeof(why), "no hub target in this run");
-  snprintf(state->follow_id, sizeof(state->follow_id), "%s", id);
+    usnprintf(why, sizeof(why), "no hub target in this run");
+  usnprintf(state->follow_id, sizeof(state->follow_id), "%s", id);
   {
     char origin[64];
-    snprintf(origin, sizeof(origin), "%s", upgrade_peer_uuid(state, peer));
-    snprintf(state->follow_origin, sizeof(state->follow_origin), "%s", origin);
+    usnprintf(origin, sizeof(origin), "%s", upgrade_peer_uuid(state, peer));
+    usnprintf(state->follow_origin, sizeof(state->follow_origin), "%s", origin);
   }
-  snprintf(state->follow_target, sizeof(state->follow_target), "%s", ver);
-  snprintf(state->follow_variant, sizeof(state->follow_variant), "%s",
+  usnprintf(state->follow_target, sizeof(state->follow_target), "%s", ver);
+  usnprintf(state->follow_variant, sizeof(state->follow_variant), "%s",
            self_variant[0] ? self_variant : hub_update_host_variant());
-  snprintf(state->follow_hub_target, sizeof(state->follow_hub_target), "%s",
+  usnprintf(state->follow_hub_target, sizeof(state->follow_hub_target), "%s",
            hub_ver);
-  snprintf(state->follow_bot_variant, sizeof(state->follow_bot_variant), "%s",
+  usnprintf(state->follow_bot_variant, sizeof(state->follow_bot_variant), "%s",
            variant);
-  snprintf(state->follow_sel, sizeof(state->follow_sel), "%s", sel);
+  usnprintf(state->follow_sel, sizeof(state->follow_sel), "%s", sel);
   state->follow_self_ready = ready;
   state->follow_prepared = time(NULL);
   upgrade_routes_clear(state);
@@ -17259,12 +16585,12 @@ static void process_peer_upgrade_prepare(hub_state_t *state,
   if (!selective) {
     pending_rollup_t *r = &state->rollup;
     r->have_plan = true;
-    snprintf(r->target, sizeof(r->target), "%s", ver);
-    snprintf(r->variant, sizeof(r->variant), "%s", variant);
-    snprintf(r->kind, sizeof(r->kind), "%s", kind);
-    snprintf(r->min_from, sizeof(r->min_from), "%s",
+    usnprintf(r->target, sizeof(r->target), "%s", ver);
+    usnprintf(r->variant, sizeof(r->variant), "%s", variant);
+    usnprintf(r->kind, sizeof(r->kind), "%s", kind);
+    usnprintf(r->min_from, sizeof(r->min_from), "%s",
              min_from[0] ? min_from : "*");
-    snprintf(r->hub_target, sizeof(r->hub_target), "%s", hub_ver);
+    usnprintf(r->hub_target, sizeof(r->hub_target), "%s", hub_ver);
     r->plan_set = time(NULL);
     state->rollup_try_count = 0;
     hub_config_write(state); /* the plan survives a restart (Task 13) */
@@ -17285,7 +16611,7 @@ static void process_peer_upgrade_prepare(hub_state_t *state,
         !upgrade_sel_lookup(sel, c->id, bot_variant, sizeof(bot_variant)))
       continue;
     char bot_prepare[1024];
-    snprintf(bot_prepare, sizeof(bot_prepare), "%s|%s|%s|%s|%s|", id, ver,
+    usnprintf(bot_prepare, sizeof(bot_prepare), "%s|%s|%s|%s|%s|", id, ver,
              bot_variant[0] ? bot_variant : variant, kind, min_from);
     if (send_cmd_to_bot(state, c, CMD_UPGRADE_PREPARE, bot_prepare)) relayed++;
   }
@@ -17299,7 +16625,7 @@ static void process_peer_upgrade_prepare(hub_state_t *state,
    * forward them up, so the driver sees one flat node table.  Rebuilt from
    * the checked fields, so anything in a reserved slot goes no further. */
   char fwd[600 + sizeof(sel)];
-  snprintf(fwd, sizeof(fwd), "%s|%s|%s|%s|%s||%s|%s%s", id, ver, variant, kind,
+  usnprintf(fwd, sizeof(fwd), "%s|%s|%s|%s|%s||%s|%s%s", id, ver, variant, kind,
            min_from, hub_ver, sel[0] ? "|" : "", sel);
   int fanned = 0;
   for (int i = 0; i < state->client_count; i++) {
@@ -17314,7 +16640,7 @@ static void process_peer_upgrade_prepare(hub_state_t *state,
   /* A frame an older driver drops: this hub can get a build ready before COMMIT. */
   if (ready) {
     char pr[160];
-    snprintf(pr, sizeof(pr), "%s|%s|ready|", id, state->hub_uuid);
+    usnprintf(pr, sizeof(pr), "%s|%s|ready|", id, state->hub_uuid);
     peer_send_urgent(state, peer, CMD_UPGRADE_PROGRESS, pr);
   }
 }
@@ -17349,7 +16675,7 @@ static bool hub_upgrade_relay_upstream(hub_state_t *state, hub_client_t *from,
   /* Taken by value: upgrade_peer_uuid() points into state->peers, and the
    * route table it would be copied into lives in the same object. */
   char from_uuid[64];
-  snprintf(from_uuid, sizeof(from_uuid), "%s", upgrade_peer_uuid(state, from));
+  usnprintf(from_uuid, sizeof(from_uuid), "%s", upgrade_peer_uuid(state, from));
   /* A frame coming DOWN from the driver's direction is not an answer to
    * relay; nothing below us is reached through the hop we answer to. */
   if (from_uuid[0] && strcmp(from_uuid, state->follow_origin) == 0)
@@ -17422,7 +16748,7 @@ static void process_peer_upgrade_commit(hub_state_t *state, hub_client_t *peer,
     hub_client_t *bot = upgrade_find_client(state, target_uuid, CLIENT_BOT);
     if (bot) {
       char relay[192];
-      snprintf(relay, sizeof(relay), "%s|%s|%s", id, ver, variant);
+      usnprintf(relay, sizeof(relay), "%s|%s|%s", id, ver, variant);
       if (!send_cmd_to_bot(state, bot, CMD_UPGRADE_COMMIT, relay))
         hub_upgrade_answer_result_uuid(state, peer, id, target_uuid, "skip",
                                        "bot not reachable through this hub");
@@ -17483,7 +16809,7 @@ static void process_peer_upgrade_abort(hub_state_t *state, hub_client_t *peer,
     hub_client_t *bot = upgrade_find_client(state, uuid, CLIENT_BOT);
     if (bot) {
       char relay[256];
-      snprintf(relay, sizeof(relay), "%s|", id);
+      usnprintf(relay, sizeof(relay), "%s|", id);
       upgrade_clean(relay + strlen(relay), sizeof(relay) - strlen(relay),
                     reason);
       send_cmd_to_bot(state, bot, CMD_UPGRADE_ABORT, relay);
@@ -17520,7 +16846,7 @@ static void process_peer_upgrade_abort(hub_state_t *state, hub_client_t *peer,
 /* Called once per authenticated peer link.  If this process is the product of
  * an upgrade another hub drove, the marker left behind by hub_update_commit()
  * says which run it belongs to; report whether we came up on the version that
- * run was aiming at.  The driver also infers success from the roster gossip,
+ * run was aiming at.  The driver also infers success from the presence view,
  * so a lost RESULT costs nothing. */
 void hub_upgrade_report_pending(hub_state_t *state, hub_client_t *peer) {
   /* A recent `upgrade abort` goes to every link that comes up: the hub it
@@ -17528,7 +16854,7 @@ void hub_upgrade_report_pending(hub_state_t *state, hub_client_t *peer) {
   if (state->upgrade_cancel_id[0] &&
       time(NULL) - state->upgrade_cancel_seen < UPGRADE_CANCEL_HOLD) {
     char fwd[128];
-    snprintf(fwd, sizeof(fwd), "%s|%lld|A|%lld", state->upgrade_cancel_id,
+    usnprintf(fwd, sizeof(fwd), "%s|%lld|A|%lld", state->upgrade_cancel_id,
              (long long)time(NULL), (long long)state->upgrade_cancel_issued);
     peer_send_urgent(state, peer, CMD_UPGRADE_FORGET, fwd);
   }
@@ -17542,7 +16868,7 @@ void hub_upgrade_report_pending(hub_state_t *state, hub_client_t *peer) {
                                 state->upgrade_report_status, state->upgrade_report_detail);
     return;
   }
-  snprintf(state->upgrade_installed_id, sizeof(state->upgrade_installed_id), "%s", id);
+  usnprintf(state->upgrade_installed_id, sizeof(state->upgrade_installed_id), "%s", id);
   bool ok = hub_update_version_cmp(HUB_VERSION, want) == 0 &&
             (!want_variant[0] ||
              strcmp(want_variant, hub_update_host_variant()) == 0);
@@ -17552,11 +16878,11 @@ void hub_upgrade_report_pending(hub_state_t *state, hub_client_t *peer) {
   char detail[192];
   if (ok) hub_update_failback_confirm();
   else if (!hub_update_failback_note(detail, sizeof(detail)))
-    snprintf(detail, sizeof(detail), "wanted %s%s%s", want,
+    usnprintf(detail, sizeof(detail), "wanted %s%s%s", want,
              want_variant[0] ? "/" : "", want_variant);
-  snprintf(state->upgrade_report_status, sizeof(state->upgrade_report_status), "%s",
+  usnprintf(state->upgrade_report_status, sizeof(state->upgrade_report_status), "%s",
            ok ? "ok" : "version-mismatch");
-  snprintf(state->upgrade_report_detail, sizeof(state->upgrade_report_detail), "%s",
+  usnprintf(state->upgrade_report_detail, sizeof(state->upgrade_report_detail), "%s",
            ok ? "" : detail);
   state->upgrade_report_until = time(NULL) + UPGRADE_RESULT_RESEND;
   hub_upgrade_answer_result(state, peer, id, state->upgrade_report_status,
@@ -17739,7 +17065,7 @@ static void hub_upgrade_releases(hub_state_t *state, const char *payload,
           have[at][0] = '\0';
         }
         size_t hl = strlen(have[at]);
-        snprintf(have[at] + hl, sizeof(have[at]) - hl, "%s%s", hl ? "," : "",
+        usnprintf(have[at] + hl, sizeof(have[at]) - hl, "%s%s", hl ? "," : "",
                  variants[v]);
       }
     }
@@ -17874,7 +17200,7 @@ static hub_client_t *bot_relay_local_target(hub_state_t *state,
 static bool bot_relay_deliver(hub_client_t *target, const char *sender_uuid,
                               const char *sealed) {
   char forwarded[MAX_BUFFER];
-  int len = snprintf(forwarded, sizeof(forwarded), "%s|%s", sender_uuid,
+  int len = usnprintf(forwarded, sizeof(forwarded), "%s|%s", sender_uuid,
                      sealed);
   if (len <= 0 || len + 5 > MAX_BUFFER) {
     hub_log_warning("[HUB] CMD_BOT_RELAY: forwarded payload too long\n");
@@ -17897,7 +17223,7 @@ static int bot_relay_forward(hub_state_t *state, const char *request_id,
                              int exclude_fd) {
   char *fwd = malloc(MAX_BUFFER);
   if (!fwd) return 0;
-  int len = snprintf(fwd, MAX_BUFFER, "%s|%lld|%s|%s|%s", request_id,
+  int len = usnprintf(fwd, MAX_BUFFER, "%s|%lld|%s|%s|%s", request_id,
                      origin_ts, sender_uuid, target_uuid, sealed);
   int sent = 0;
   if (len > 0 && len + 5 <= MAX_BUFFER) {
@@ -18038,7 +17364,7 @@ static void hub_activity_stamp_user(hub_state_t *state, hub_user_record_t *u,
                 new_bucket ? " (first this hour: sent to peers)" : "");
   if (!new_bucket) return;
   char line[80];
-  int len = snprintf(line, sizeof(line), "a|%s|%lld\n", u->uuid,
+  int len = usnprintf(line, sizeof(line), "a|%s|%lld\n", u->uuid,
                      (long long)now);
   if (len > 0 && len < (int)sizeof(line))
     activity_flood(state, line, len, -1);
@@ -18113,11 +17439,11 @@ static void process_activity(hub_state_t *state, hub_client_t *from,
     if (!slot || (long long)*slot >= ts) continue; /* unknown or not newer */
     *slot = (time_t)ts;
     raised++;
-    int w = is_ban    ? snprintf(fwd + fwd_len, (size_t)(MAX_BUFFER - fwd_len),
+    int w = is_ban    ? usnprintf(fwd + fwd_len, (size_t)(MAX_BUFFER - fwd_len),
                                  "B|%s|%s|%lld\n", bchan, bmask, ts)
-            : is_mask ? snprintf(fwd + fwd_len, (size_t)(MAX_BUFFER - fwd_len),
+            : is_mask ? usnprintf(fwd + fwd_len, (size_t)(MAX_BUFFER - fwd_len),
                                  "m|%s|%s|%lld\n", uuid, mask, ts)
-                      : snprintf(fwd + fwd_len, (size_t)(MAX_BUFFER - fwd_len), "a|%s|%lld\n",
+                      : usnprintf(fwd + fwd_len, (size_t)(MAX_BUFFER - fwd_len), "a|%s|%lld\n",
                                  uuid, ts);
     if (w > 0 && w < MAX_BUFFER - fwd_len - 5) fwd_len += w;
   }
@@ -18146,7 +17472,7 @@ void hub_activity_send_bans(hub_state_t *state, hub_client_t *peer) {
       if (strcmp(e->key, "B") == 0 && e->last_used > 0 &&
           hub_global_value_active(e->value) && wire_field(e->value, 0, chan, sizeof(chan)) &&
           wire_field(e->value, 1, mask, sizeof(mask)))
-        w = snprintf(line, sizeof(line), "B|%s|%s|%lld\n", chan, mask,
+        w = usnprintf(line, sizeof(line), "B|%s|%s|%lld\n", chan, mask,
                      (long long)e->last_used);
       if (w < 0 || w >= (int)sizeof(line)) w = 0;
     }
@@ -18204,7 +17530,7 @@ static void process_activity_query(hub_state_t *state, hub_client_t *bot,
   const int cap = MAX_BUFFER - 64;
   char *frame = malloc((size_t)cap);
   if (!frame) return;
-  int hdr = snprintf(frame, (size_t)cap, "%s|1\n", req);
+  int hdr = usnprintf(frame, (size_t)cap, "%s|1\n", req);
   int len = hdr;
   for (int pass = 0; pass < (masks ? 2 : 1); pass++) {
     int n = pass == 0 ? state->user_record_count : state->mask_record_count;
@@ -18214,12 +17540,12 @@ static void process_activity_query(hub_state_t *state, hub_client_t *bot,
       if (pass == 0) {
         const hub_user_record_t *u = &state->user_records[i];
         if (u->last_seen <= 0 || (!all && strcmp(u->uuid, who) != 0)) continue;
-        w = snprintf(line, sizeof(line), "a|%s|%lld\n", u->uuid,
+        w = usnprintf(line, sizeof(line), "a|%s|%lld\n", u->uuid,
                      (long long)u->last_seen);
       } else {
         const hub_mask_record_t *m = &state->mask_records[i];
         if (m->last_used <= 0 || (!all && strcmp(m->uuid, who) != 0)) continue;
-        w = snprintf(line, sizeof(line), "m|%s|%s|%lld\n", m->uuid, m->mask,
+        w = usnprintf(line, sizeof(line), "m|%s|%s|%lld\n", m->uuid, m->mask,
                      (long long)m->last_used);
       }
       if (w <= 0 || w >= (int)sizeof(line)) continue;
@@ -18256,21 +17582,18 @@ static void process_bot_command(hub_state_t *state, hub_client_t *client,
   case CMD_BOT_IRC_SRC:
     if (hub_pool_irc_src(state, client, payload)) {
       hub_roster_mark_dirty(state, true);
-      hub_presence_event(state);
     }
     break;
 
   case CMD_BOT_IRC_LINK:
     if (hub_pool_irc_link(state, client, payload)) {
       hub_roster_mark_dirty(state, true);
-      hub_presence_event(state);
     }
     break;
 
   case CMD_BOT_CHAN_STATE:
     if (hub_bot_chan_state(state, client, payload)) {
       hub_roster_mark_dirty(state, true);
-      hub_presence_event(state);
     } else if (!hub_chan_state_ok(payload)) {
       hub_log_debug("[HUB] Malformed channel state from %s dropped\n", hub_who_client(state, client));
     }
@@ -18324,7 +17647,7 @@ static void process_bot_command(hub_state_t *state, hub_client_t *client,
     char key[32], val[1024];
     long long ts = 0; /* "key|val" with no stamp means now */
     client->cfg_sent_valid = false; /* as for CMD_CONFIG_PUSH */
-    if (sscanf(payload, "%31[^|]|%1023[^|]|%lld", key, val, &ts) < 2) {
+    if (usscanf(payload, "%31[^|]|%1023[^|]|%lld", key, val, &ts) < 2) {
       hub_log_warning("[HUB] Invalid CMD_BOT_DELTA from %s — ignoring\n",
                       hub_who_client(state, client));
       break;
@@ -18397,7 +17720,7 @@ static void process_bot_command(hub_state_t *state, hub_client_t *client,
      * stored value. */
     uint64_t seq = hub_next_lamport_seq(state);
     char delta_line[MAX_BUFFER];
-    int dlen = snprintf(delta_line, sizeof(delta_line),
+    int dlen = usnprintf(delta_line, sizeof(delta_line),
                         "b|%s|%s|%s|%lld\n",
                         client->id, key, val, ts);
     if (dlen <= 0 || dlen >= (int)sizeof(delta_line)) break;
@@ -18405,7 +17728,7 @@ static void process_bot_command(hub_state_t *state, hub_client_t *client,
     /* Forward as a single DELTA message to every peer hub.
      * The coalesce key and Lamport seq on the queued_msg_t handle dedup. */
     char coalesce[160];
-    snprintf(coalesce, sizeof(coalesce), "%s|%s|%s",
+    usnprintf(coalesce, sizeof(coalesce), "%s|%s|%s",
              state->hub_uuid, client->id, key);
 
     sync_send_to_peers(state, delta_line, -1, false, LANE_DELTA, coalesce, seq);
@@ -18637,7 +17960,7 @@ static void send_config_to_bot(hub_state_t *state, hub_client_t *client,
    * collapses to one frame per bot per drain cycle — full or delta, the
    * newer replaces the queued one whole (queued_msg_replace_payload). */
   char coalesce[160];
-  snprintf(coalesce, sizeof(coalesce), "%s|cfg_data|%s",
+  usnprintf(coalesce, sizeof(coalesce), "%s|cfg_data|%s",
            state->hub_uuid, client->id);
 
   queued_msg_t *m =
@@ -18824,7 +18147,7 @@ bool hub_handle_client_data(hub_state_t *state, hub_client_t *client) {
 
             /* Parse pipe-separated fields without sscanf-quirks. */
             char work[MAX_BUFFER];
-            snprintf(work, sizeof(work), "%s", payload + 6);
+            usnprintf(work, sizeof(work), "%s", payload + 6);
             char *sp_v2;
             char *t_uuid    = strtok_r(work,  "|", &sp_v2);
             char *t_port    = strtok_r(NULL,  "|", &sp_v2);
@@ -18839,11 +18162,11 @@ bool hub_handle_client_data(hub_state_t *state, hub_client_t *client) {
               hub_disconnect_client(state, client);
               return false;
             }
-            snprintf(peer_uuid,    sizeof(peer_uuid),    "%s", t_uuid);
-            snprintf(peer_name,    sizeof(peer_name),    "%s", t_name);
-            snprintf(peer_bind_ip, sizeof(peer_bind_ip), "%s", t_bind);
-            snprintf(ts_str,       sizeof(ts_str),       "%s", t_ts);
-            snprintf(sig_b64,      sizeof(sig_b64),      "%s", t_sig);
+            usnprintf(peer_uuid,    sizeof(peer_uuid),    "%s", t_uuid);
+            usnprintf(peer_name,    sizeof(peer_name),    "%s", t_name);
+            usnprintf(peer_bind_ip, sizeof(peer_bind_ip), "%s", t_bind);
+            usnprintf(ts_str,       sizeof(ts_str),       "%s", t_ts);
+            usnprintf(sig_b64,      sizeof(sig_b64),      "%s", t_sig);
             claimed_port = atoi(t_port);
 
             /* Locate peer entry by UUID; require stored pubkey. */
@@ -18867,7 +18190,7 @@ bool hub_handle_client_data(hub_state_t *state, hub_client_t *client) {
 
             /* Reconstruct the transcript the sender committed to and verify. */
             char transcript[512];
-            int tlen = snprintf(transcript, sizeof(transcript),
+            int tlen = usnprintf(transcript, sizeof(transcript),
                                 "irchub-peer-auth-v3|%s|%s|%d|%s|%s",
                                 peer_uuid, ts_str, claimed_port,
                                 peer_name, peer_bind_ip);
@@ -18946,15 +18269,15 @@ bool hub_handle_client_data(hub_state_t *state, hub_client_t *client) {
             }
             state->peers[peer_idx].connected = true;
             state->peers[peer_idx].fd = client->fd;
-            snprintf(state->peers[peer_idx].remote_ip,
+            usnprintf(state->peers[peer_idx].remote_ip,
                      sizeof(state->peers[peer_idx].remote_ip), "%s", client->ip);
             if (!state->peers[peer_idx].friendly_name[0] &&
                 hub_name_valid(peer_name)) {
-              snprintf(state->peers[peer_idx].friendly_name,
+              usnprintf(state->peers[peer_idx].friendly_name,
                        sizeof(state->peers[peer_idx].friendly_name),
                        "%s", peer_name);
             }
-            snprintf(client->id, sizeof(client->id), "%s",
+            usnprintf(client->id, sizeof(client->id), "%s",
                      state->peers[peer_idx].friendly_name[0] ?
                      state->peers[peer_idx].friendly_name :
                      (hub_name_valid(peer_name) ? peer_name : "HUB-PEER"));
@@ -18973,7 +18296,6 @@ bool hub_handle_client_data(hub_state_t *state, hub_client_t *client) {
             hub_link_offer(state, client, peer_uuid);
             hub_netid_link_up(state, client); /* 2.5.5: our id before any sync */
             hub_p2_link_up(state, client);
-            hub_roster_send_to_peer(state, client);
 
             /* Initial full state sync to the newly authenticated peer. */
             {
@@ -19141,14 +18463,8 @@ bool hub_handle_client_data(hub_state_t *state, hub_client_t *client) {
                 }
                 hub_peer_sync_release(state, client);
               } else if (cmd == CMD_BOT_ROSTER) {
-                process_bot_roster(state, client, payload_ptr);
-                if (client->refused) { /* a peer below MESH_MIN_VERSION */
-                  secure_wipe(plain, (size_t)packet_len + 1);
-                  free(plain);
-                  hub_disconnect_client(state, client);
-                  return false;
-                }
-                hub_peer_sync_release(state, client);
+                /* retired 2.5.6 (presence v2 carries it, G1): a 2.5.5 hub still
+                 * sends it during the roll; read as a quiet no-op */
               } else if (cmd == CMD_UPGRADE_HISTORY) {
                 hub_uhist_process(state, client, payload_ptr);
               } else if (cmd == CMD_UPGRADE_PLAN) {
@@ -19346,7 +18662,7 @@ void hub_console_status_line(hub_state_t *state, const char *tree, char *out,
       char *save = NULL;
       for (char *t = strtok_r(row, "|", &save); t && nf < 9;
            t = strtok_r(NULL, "|", &save))
-        snprintf(f[nf++], sizeof(f[0]), "%s", t);
+        usnprintf(f[nf++], sizeof(f[0]), "%s", t);
       if (nf >= 5 && strcmp(f[0], "H") == 0) {
         hubs_total++;
         if (strcmp(f[4], "0") == 0) split = true;
@@ -19356,7 +18672,7 @@ void hub_console_status_line(hub_state_t *state, const char *tree, char *out,
         bool dup = false;
         for (int k = 0; k < nseen && !dup; k++) dup = strcmp(seen[k], f[3]) == 0;
         if (!dup && nseen < MAX_BOTS) {
-          snprintf(seen[nseen++], sizeof(seen[0]), "%.39s", f[3]);
+          usnprintf(seen[nseen++], sizeof(seen[0]), "%.*s", uprec(f[3], 39), f[3]);
           bots_on++;
         }
       }
@@ -19372,9 +18688,9 @@ void hub_console_status_line(hub_state_t *state, const char *tree, char *out,
       total++;
       if (u->nodes[i].state == UPG_NODE_DONE) done++;
     }
-    snprintf(upg, sizeof(upg), "%d/%d", done, total);
+    usnprintf(upg, sizeof(upg), "%d/%d", done, total);
   }
-  snprintf(out, out_size,
+  usnprintf(out, out_size,
            "name=%s|hubs=%d/%d|bots=%d/%d|upg=%s|frozen=%d|rollup=%d|split=%d|"
            "loglevel=%d|consolelevel=%d",
            state->hub_friendly_name[0] ? state->hub_friendly_name : "hub",
@@ -19396,6 +18712,6 @@ void hub_console_upg_line(hub_state_t *state, char *out, size_t out_size) {
     if (u->nodes[i].state == UPG_NODE_DONE) done++;
     if (u->nodes[i].state == UPG_NODE_FAILED) failed++;
   }
-  snprintf(out, out_size, "%s|%s|%d/%d|%d", u->id, upgrade_phase_name(u->phase),
+  usnprintf(out, out_size, "%s|%s|%d/%d|%d", u->id, upgrade_phase_name(u->phase),
            done, total, failed);
 }

@@ -11,9 +11,11 @@ Four interchangeable programs. Any bot works with any hub, and C and Rust hubs p
 | Project | Language | Role |
 |---------|----------|------|
 | [ircbot](https://github.com/robertclemens/ircbot) | C | IRC bot |
-| [ircbot.rs](https://github.com/robertclemens/ircbot.rs) | Rust (no `unsafe`) | IRC bot, a 1:1 port of ircbot |
+| [ircbot.rs](https://github.com/robertclemens/ircbot.rs) | Rust (`unsafe` forbidden) | IRC bot, a 1:1 port of ircbot |
 | **[irchub](https://github.com/robertclemens/irchub)** | C | Hub: config sync, mesh, SSH admin console |
-| [irchub.rs](https://github.com/robertclemens/irchub.rs) | Rust (no `unsafe`) | Hub, a 1:1 port of irchub |
+| [irchub.rs](https://github.com/robertclemens/irchub.rs) | Rust (`unsafe` forbidden) | Hub, a 1:1 port of irchub |
+
+`unsafe` forbidden: the compiler refuses `unsafe` anywhere in the Rust repos' own code. The crates they build on are not `unsafe`-free; see *Memory safety* in [ircbot.rs](https://github.com/robertclemens/ircbot.rs#memory-safety) and [irchub.rs](https://github.com/robertclemens/irchub.rs#memory-safety).
 
 ```mermaid
 flowchart LR

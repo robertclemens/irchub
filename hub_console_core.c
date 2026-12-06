@@ -12,6 +12,7 @@
  * hides them under the build's -D_POSIX_C_SOURCE. */
 #define _DEFAULT_SOURCE
 #include "hub.h"
+#include "utf8_cut.h"
 #include "hub_console.h"
 #include "hub_reply.h"
 #include <sys/stat.h>
@@ -160,7 +161,7 @@ static int build_creds(hub_state_t *state, console_cred_t *out, int max) {
         same++;
     }
     if (same != 1) continue;
-    snprintf(out[n].name, sizeof(out[n].name), "%s", u->name);
+    usnprintf(out[n].name, sizeof(out[n].name), "%s", u->name);
     memcpy(out[n].ed_pub, pub, 32);
     n++;
   }
@@ -247,7 +248,7 @@ void hub_console_handoff(hub_state_t *state, hub_client_t *c) {
   bool admitted = state->console_ctl_fd >= 0 && hub_console_ssh_admit(state, c->ip);
   if (admitted) {
     char msg[128];
-    snprintf(msg, sizeof(msg), "NEW|%d|%s", fd, c->ip);
+    usnprintf(msg, sizeof(msg), "NEW|%d|%s", fd, c->ip);
     sent = console_ctl_write(state->console_ctl_fd, msg);
   }
   if (sent) {
@@ -309,14 +310,14 @@ static void ctl_open(hub_state_t *state, char *args) {
     return;
   }
   set_nonblock(fd);
-  snprintf(l->admin, sizeof(l->admin), "%s", name);
+  usnprintf(l->admin, sizeof(l->admin), "%s", name);
   memcpy(l->ed_pub, pub, 32);
   l->log_level = -1;
   l->log_next = g_log_next;
   c->fd = fd;
   c->conn_serial = hub_next_conn_serial();
-  snprintf(c->ip, sizeof(c->ip), "%s", ip);
-  snprintf(c->id, sizeof(c->id), "ADMIN:%s", name);
+  usnprintf(c->ip, sizeof(c->ip), "%s", ip);
+  usnprintf(c->id, sizeof(c->id), "ADMIN:%s", name);
   c->type = CLIENT_ADMIN;
   c->authenticated = true;
   c->internal = true;
@@ -487,7 +488,7 @@ static void console_subscribe(struct hub_console_link *l, const char *topics) {
   int want_log = -1;
   bool replay = false;
   char buf[256];
-  snprintf(buf, sizeof(buf), "%s", topics);
+  usnprintf(buf, sizeof(buf), "%s", topics);
   char *save = NULL;
   for (char *t = strtok_r(buf, ",", &save); t; t = strtok_r(NULL, ",", &save)) {
     if (strcmp(t, "status") == 0) l->sub_status = true;
@@ -539,7 +540,7 @@ bool hub_console_frame(hub_state_t *state, hub_client_t *c, uint8_t op,
       static const char OOM[] = "err|internal.oom|msg=out of memory";
       return hub_console_send(c, CONSOLE_REPLY, OOM, sizeof(OOM) - 1);
     }
-    int n = snprintf(out, rl + 32, "ok|network.tree%s%s", rl ? "\n" : "", rows);
+    int n = usnprintf(out, rl + 32, "ok|network.tree%s%s", rl ? "\n" : "", rows);
     bool ok = hub_console_send(c, CONSOLE_REPLY, out, (size_t)n);
     free(out);
     free(rows);
@@ -590,7 +591,7 @@ static void push_log(hub_client_t *c) {
     const console_log_entry_t *e = &g_log_ring[l->log_next % CONSOLE_LOG_RING];
     if (e->seq != l->log_next || e->level > l->log_level) continue;
     char data[CONSOLE_LOG_LINE_MAX + 16];
-    snprintf(data, sizeof(data), "%s|%s", log_level_word(e->level), e->text);
+    usnprintf(data, sizeof(data), "%s|%s", log_level_word(e->level), e->text);
     send_event(c, "log", data);
     secure_wipe(data, sizeof(data));
   }
@@ -641,7 +642,7 @@ void hub_console_tick(hub_state_t *state) {
     struct hub_console_link *l = c->console;
     if (now != last_snap) {
       if (l->sub_status && status[0] && strcmp(status, l->status_last) != 0) {
-        snprintf(l->status_last, sizeof(l->status_last), "%s", status);
+        usnprintf(l->status_last, sizeof(l->status_last), "%s", status);
         send_event(c, "status", status);
       }
       if (l->sub_tree && rows &&
@@ -651,7 +652,7 @@ void hub_console_tick(hub_state_t *state) {
         send_event(c, "tree", rows);
       }
       if (l->sub_upg && upg[0] && strcmp(upg, l->upg_last) != 0) {
-        snprintf(l->upg_last, sizeof(l->upg_last), "%s", upg);
+        usnprintf(l->upg_last, sizeof(l->upg_last), "%s", upg);
         send_event(c, "upg", upg);
       }
     }
@@ -662,9 +663,9 @@ void hub_console_tick(hub_state_t *state) {
       const char *f = me ? hub_user_flags(state, me->uuid) : "";
       if (!l->me_sent || strcmp(f, l->me_last) != 0) {
         char ev[16];
-        snprintf(ev, sizeof(ev), "flags=%s", f);
+        usnprintf(ev, sizeof(ev), "flags=%s", f);
         if (send_event(c, "me", ev)) {
-          snprintf(l->me_last, sizeof(l->me_last), "%s", f);
+          usnprintf(l->me_last, sizeof(l->me_last), "%s", f);
           l->me_sent = true;
         }
       }
@@ -672,7 +673,7 @@ void hub_console_tick(hub_state_t *state) {
     push_log(c);
     if (l->drops && l->outq_len - l->outq_off + 64 < CONSOLE_CORE_OUTQ_MAX) {
       char n[32];
-      snprintf(n, sizeof(n), "%lu", l->drops);
+      usnprintf(n, sizeof(n), "%lu", l->drops);
       l->drops = 0;
       send_event(c, "drop", n);
     }

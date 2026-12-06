@@ -1,4 +1,5 @@
 #include "field_codec.h"
+#include "utf8_cut.h"
 #include "hub.h"
 #include "glob_overlap.h"
 
@@ -183,14 +184,14 @@ static bool check_tok(const char *name, const char *value, void *vctx) {
   if (!name[0] || !setting_find(name)) {
     if (!name[0]) {
       c->st = HUB_MODES_BAD_SETTING;
-      if (c->bad && c->bad_cap) snprintf(c->bad, c->bad_cap, "?");
+      if (c->bad && c->bad_cap) usnprintf(c->bad, c->bad_cap, "?");
       return false;
     }
     return true;
   }
   if (hub_setting_check(name, value, c->net_default) != HUB_MODES_OK) {
     c->st = HUB_MODES_BAD_SETTING;
-    if (c->bad && c->bad_cap) snprintf(c->bad, c->bad_cap, "%s", name);
+    if (c->bad && c->bad_cap) usnprintf(c->bad, c->bad_cap, "%s", name);
     return false;
   }
   return true;
@@ -219,7 +220,7 @@ static bool get_tok(const char *name, const char *value, void *vctx) {
   get_ctx_t *g = vctx;
   if (strcmp(name, g->want) != 0) return true;
   g->found = true;
-  if (g->out && g->cap) snprintf(g->out, g->cap, "%s", value);
+  if (g->out && g->cap) usnprintf(g->out, g->cap, "%s", value);
   return false;
 }
 
@@ -256,7 +257,7 @@ hub_modes_status_t hub_settings_set(char *settings, size_t cap, const char *name
     if (*p == ',') p++;
   }
   if (value) {
-    int w = snprintf(out + o, sizeof(out) - o, "%s%s=%s", o ? "," : "", name, value);
+    int w = usnprintf(out + o, sizeof(out) - o, "%s%s=%s", o ? "," : "", name, value);
     if (w < 0 || (size_t)w >= sizeof(out) - o) return HUB_MODES_TOO_LONG;
     o += (size_t)w;
   }
@@ -315,7 +316,7 @@ static bool frozen(const hub_state_t *state) {
 static void announce_record(hub_state_t *state, const char *key, const char *value,
                             time_t ts) {
   char line[1200];
-  int w = snprintf(line, sizeof(line), "%s|%s|%ld\n", key, value, (long)ts);
+  int w = usnprintf(line, sizeof(line), "%s|%s|%ld\n", key, value, (long)ts);
   if (w > 0 && w < (int)sizeof(line)) hub_broadcast_sync_to_peers(state, line, -1);
   state->config_dirty = true;
   state->bot_config_pending = true;
@@ -406,9 +407,9 @@ hub_modes_status_t hub_chanset_put(hub_state_t *state, const char *chan,
   char value[C_MODES_MAX + C_SETTINGS_MAX + MAX_CHAN + 16];
   if (!modes[0] && !settings[0]) {
     if (!had) return HUB_MODES_OK;  /* already the defaults */
-    snprintf(value, sizeof(value), "%s|||del", name);
+    usnprintf(value, sizeof(value), "%s|||del", name);
   } else {
-    snprintf(value, sizeof(value), "%s|%s|%s|add", name, modes, settings);
+    usnprintf(value, sizeof(value), "%s|%s|%s|add", name, modes, settings);
   }
   time_t ts = hub_lww_next_ts(hub_storage_global_ts(state, "C", name));
   if (!hub_storage_put_record(state, "C", value, ts)) return HUB_MODES_FULL;
@@ -426,7 +427,7 @@ hub_modes_status_t hub_netset_put(hub_state_t *state, const char *modes,
   st = hub_settings_check(settings, true, NULL, 0);
   if (st != HUB_MODES_OK) return st;
   char value[C_MODES_MAX + D_SETTINGS_MAX + 8];
-  snprintf(value, sizeof(value), "%s|%s", modes, settings);
+  usnprintf(value, sizeof(value), "%s|%s", modes, settings);
   time_t ts = hub_lww_next_ts(hub_storage_global_ts(state, "D", ""));
   if (!hub_storage_put_record(state, "D", value, ts)) return HUB_MODES_FULL;
   announce_record(state, "D", value, ts);
@@ -446,7 +447,7 @@ int hub_setting_effective(const hub_state_t *state, const char *chan,
     return 'c';
   if (hub_netset_get(state, &cs) && hub_settings_get(cs.settings, name, out, cap))
     return 'n';
-  if (out && cap) snprintf(out, cap, "%s", d->def);
+  if (out && cap) usnprintf(out, cap, "%s", d->def);
   return 'b';
 }
 
@@ -456,7 +457,7 @@ static bool bot_entry_value(const bot_config_t *b, const char *key, char *out,
                             size_t cap) {
   for (int k = 0; k < b->entry_count; k++)
     if (strcmp(b->entries[k].key, key) == 0) {
-      snprintf(out, cap, "%s", b->entries[k].value);
+      usnprintf(out, cap, "%s", b->entries[k].value);
       return true;
     }
   if (cap) out[0] = '\0';
@@ -508,7 +509,7 @@ hub_modes_status_t hub_ban_protected(const hub_state_t *state, const char *mask,
     if (!glob_match(mask, h)) continue;  /* h is a literal host, not a pattern */
     if (who && who_cap) {
       bot_entry_value(b, "n", n, sizeof(n));
-      snprintf(who, who_cap, "bot %s", n[0] ? n : b->uuid);
+      usnprintf(who, who_cap, "bot %s", n[0] ? n : b->uuid);
     }
     return HUB_MODES_PROTECTED;
   }
@@ -523,10 +524,10 @@ hub_modes_status_t hub_ban_protected(const hub_state_t *state, const char *mask,
         break;
       }
     char um[sizeof(m->mask)];
-    snprintf(um, sizeof(um), "%s", m->mask);
+    usnprintf(um, sizeof(um), "%s", m->mask);
     field_unescape_inplace(um);
     if (!u || !u->is_active || !hostmask_overlap(mask, um)) continue;
-    if (who && who_cap) snprintf(who, who_cap, "user %s", u->name);
+    if (who && who_cap) usnprintf(who, who_cap, "user %s", u->name);
     return HUB_MODES_PROTECTED;
   }
   return HUB_MODES_OK;
@@ -547,7 +548,7 @@ static bool mask_shape(const char *s) {
 /* "chan|mask" key for the ban lookup. */
 static int ban_find(const hub_state_t *state, const char *chan, const char *mask) {
   char id[MAX_CHAN + BAN_MASK_MAX + 4];
-  snprintf(id, sizeof(id), "%s|%s", chan, mask);
+  usnprintf(id, sizeof(id), "%s|%s", chan, mask);
   return hub_global_find(state, "B", id);
 }
 
@@ -575,7 +576,7 @@ hub_modes_status_t hub_ban_add(hub_state_t *state, const char *chan, const char 
   bool global = chan && strcmp(chan, "*") == 0;
   char cname[MAX_CHAN];
   if (global) {
-    snprintf(cname, sizeof(cname), "*");
+    usnprintf(cname, sizeof(cname), "*");
   } else {
     if (!chan_name_shape(chan)) return HUB_MODES_BAD_CHAN;
     if (!hub_chan_live(state, chan, cname, sizeof(cname))) return HUB_MODES_NOT_MANAGED;
@@ -601,7 +602,7 @@ hub_modes_status_t hub_ban_add(hub_state_t *state, const char *chan, const char 
   /* The setter is stored as one token: anything outside [A-Za-z0-9._-]
    * (an admin name may hold more) becomes '_'. */
   char who_set[BAN_SETTER_MAX];
-  snprintf(who_set, sizeof(who_set), "%s", setter ? setter : "");
+  usnprintf(who_set, sizeof(who_set), "%s", setter ? setter : "");
   for (char *p = who_set; *p; p++) {
     unsigned char c = (unsigned char)*p;
     if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
@@ -613,10 +614,10 @@ hub_modes_status_t hub_ban_add(hub_state_t *state, const char *chan, const char 
   if (idx >= 0)
     entry_field(&state->global_entries[idx], 1, mname, sizeof(mname));
   else
-    snprintf(mname, sizeof(mname), "%s", mask);
+    usnprintf(mname, sizeof(mname), "%s", mask);
 
   char value[B_LINE_MAX + 64];
-  int w = snprintf(value, sizeof(value), "%s|%s|%lld|%s|%s|%s|add", cname, mname,
+  int w = usnprintf(value, sizeof(value), "%s|%s|%lld|%s|%s|%s|add", cname, mname,
                    (long long)expires, sticky ? "s" : "", who_set, reason);
   if (w <= 0 || w >= (int)sizeof(value)) return HUB_MODES_TOO_LONG;
   time_t prev = idx >= 0 ? state->global_entries[idx].timestamp : 0;
@@ -637,7 +638,7 @@ hub_modes_status_t hub_ban_del(hub_state_t *state, const char *chan, const char 
   char c[MAX_CHAN], m[BAN_MASK_MAX + 1], value[B_LINE_MAX + 64];
   entry_field(e, 0, c, sizeof(c));
   entry_field(e, 1, m, sizeof(m));
-  snprintf(value, sizeof(value), "%s|%s|0||||del", c, m);
+  usnprintf(value, sizeof(value), "%s|%s|0||||del", c, m);
   time_t ts = hub_lww_next_ts(e->timestamp);
   if (!hub_storage_put_record(state, "B", value, ts)) return HUB_MODES_NOT_FOUND;
   announce_record(state, "B", value, ts);
@@ -694,8 +695,8 @@ bool hub_ban_bot_write(hub_state_t *state, const char *bot_uuid, const char *val
   if (frozen(state) || !hub_record_valid("B", value)) return false;
 
   config_entry_t probe;  /* parse the fields with the entry helpers */
-  snprintf(probe.key, sizeof(probe.key), "B");
-  snprintf(probe.value, sizeof(probe.value), "%s", value);
+  usnprintf(probe.key, sizeof(probe.key), "B");
+  usnprintf(probe.value, sizeof(probe.value), "%s", value);
   char chan[MAX_CHAN], mask[BAN_MASK_MAX + 1], ex[16], flags[8], setter[BAN_SETTER_MAX],
       op[8];
   entry_field(&probe, 0, chan, sizeof(chan));
@@ -705,7 +706,7 @@ bool hub_ban_bot_write(hub_state_t *state, const char *bot_uuid, const char *val
   entry_field(&probe, 4, setter, sizeof(setter));
   {
     const char *lp = strrchr(probe.value, '|');
-    snprintf(op, sizeof(op), "%s", lp ? lp + 1 : "");
+    usnprintf(op, sizeof(op), "%s", lp ? lp + 1 : "");
   }
 
   /* A bot bans in one channel the hub manages, and signs its own bans. */
@@ -781,20 +782,20 @@ void hub_bans_sweep(hub_state_t *state, time_t now) {
     char c[MAX_CHAN], m[BAN_MASK_MAX + 1], value[B_LINE_MAX + 64];
     entry_field(e, 0, c, sizeof(c));
     entry_field(e, 1, m, sizeof(m));
-    snprintf(value, sizeof(value), "%s|%s|0||||del", c, m);
+    usnprintf(value, sizeof(value), "%s|%s|0||||del", c, m);
     /* One second past the record's own stamp: every hub sweeping the same ban
      * writes the same tombstone at the same stamp, so they agree without
      * talking, and any newer edit (an extension made on another hub) wins. */
     time_t ts = hub_ts_add(e->timestamp, 1);
     if (!hub_storage_put_record(state, "B", value, ts)) continue;
     swept++;
-    int w = snprintf(out + off, sizeof(out) - off, "B|%s|%ld\n", value, (long)ts);
+    int w = usnprintf(out + off, sizeof(out) - off, "B|%s|%ld\n", value, (long)ts);
     if (w > 0 && (size_t)w < sizeof(out) - off) {
       off += (size_t)w;
     } else {
       out[off] = '\0'; /* drop the cut-off line: send complete lines only */
       if (off) hub_broadcast_sync_to_peers(state, out, -1);
-      w = snprintf(out, sizeof(out), "B|%s|%ld\n", value, (long)ts);
+      w = usnprintf(out, sizeof(out), "B|%s|%ld\n", value, (long)ts);
       off = w > 0 ? (size_t)w : 0;
     }
   }

@@ -13,6 +13,7 @@
  * uhist_parse() validates every field and bound, whether the body came from a
  * peer, the config file or this hub. */
 #include "hub_uhist.h"
+#include "utf8_cut.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -56,7 +57,7 @@ static bool uh_put_raw(char *out, size_t cap, size_t *off, const char *s) {
 
 static bool uh_put_ll(char *out, size_t cap, size_t *off, long long v) {
   char b[24];
-  snprintf(b, sizeof(b), "%lld", v);
+  usnprintf(b, sizeof(b), "%lld", v);
   return uh_put_raw(out, cap, off, b);
 }
 
@@ -322,7 +323,7 @@ static bool uh_merge(hub_state_t *state, const uhist_view_t *v, const char *body
   n->body = copy;
   n->rev = v->rev;
   n->started = (time_t)v->started;
-  snprintf(n->id, sizeof(n->id), "%s", v->id);
+  usnprintf(n->id, sizeof(n->id), "%s", v->id);
   state->uhist_count++;
   hub_uhist_trim(state);
   return true;
@@ -362,10 +363,10 @@ static void uh_flood(hub_state_t *state, const char *body, const hub_client_t *e
 
 void hub_uhist_send_digest(hub_state_t *state, hub_client_t *c) {
   char d[UHIST_DIGEST_MAX];
-  int o = snprintf(d, sizeof(d), "D|%d|", hub_uhist_keep(state));
+  int o = usnprintf(d, sizeof(d), "D|%d|", hub_uhist_keep(state));
   for (int i = 0; i < state->uhist_count; i++) {
     const uhist_rec_t *r = &state->uhist[i];
-    o += snprintf(d + o, sizeof(d) - (size_t)o, "%s%s:%lld:%lld", i ? "," : "", r->id, r->rev,
+    o += usnprintf(d + o, sizeof(d) - (size_t)o, "%s%s:%lld:%lld", i ? "," : "", r->id, r->rev,
                   (long long)r->started);
   }
   hub_peer_enqueue_sync(state, c, CMD_UPGRADE_HISTORY, LANE_BULK, d, NULL, 0);
@@ -478,7 +479,7 @@ void hub_uhist_plan_by(const hub_state_t *state, long long plan_id, char *out, s
     uhist_view_t v;
     if (!hub_uhist_parse(state->uhist[i].body, &v)) continue;
     bool hit = v.plan_id == plan_id && strcmp(v.driver_uuid, state->hub_uuid) == 0 && v.by[0];
-    if (hit) snprintf(out, cap, "%s", v.by);
+    if (hit) usnprintf(out, cap, "%s", v.by);
     hub_uhist_view_free(&v);
     if (hit) return;
   }
@@ -490,7 +491,7 @@ void hub_uhist_boot(hub_state_t *state) {
   bool changed = false;
   char ids[MAX_UPGRADE_HISTORY][64];
   int n = state->uhist_count;
-  for (int i = 0; i < n; i++) snprintf(ids[i], sizeof(ids[i]), "%s", state->uhist[i].id);
+  for (int i = 0; i < n; i++) usnprintf(ids[i], sizeof(ids[i]), "%s", state->uhist[i].id);
   for (int i = 0; i < n; i++) {
     int at = hub_uhist_find(state, ids[i]);
     if (at < 0) continue;
@@ -503,8 +504,8 @@ void hub_uhist_boot(hub_state_t *state) {
     bool amend = false;
     time_t now = time(NULL);
     if (strcmp(v.result, "running") == 0) {
-      snprintf(v.result, sizeof(v.result), "interrupted");
-      snprintf(v.summary, sizeof(v.summary), "this hub restarted before the run finished");
+      usnprintf(v.result, sizeof(v.result), "interrupted");
+      usnprintf(v.summary, sizeof(v.summary), "this hub restarted before the run finished");
       v.ended = (long long)now;
       amend = true;
     } else if (strcmp(v.result, "aborted") != 0) {
@@ -516,20 +517,20 @@ void hub_uhist_boot(hub_state_t *state) {
                   (!want[0] || strcmp(want, hub_update_host_variant()) == 0);
         int done = 0, unable = 0;
         nd->done = (long long)now;
-        snprintf(nd->state, sizeof(nd->state), "%s", ok ? "done" : "failed");
+        usnprintf(nd->state, sizeof(nd->state), "%s", ok ? "done" : "failed");
         if (!ok)
-          snprintf(nd->reason, sizeof(nd->reason), "came back on %s/%s", HUB_VERSION,
+          usnprintf(nd->reason, sizeof(nd->reason), "came back on %s/%s", HUB_VERSION,
                    hub_update_host_variant());
         for (int m = 0; m < v.node_count; m++) {
           if (strcmp(v.nodes[m].state, "done") == 0) done++;
           else if (strcmp(v.nodes[m].state, "unable") == 0) unable++;
         }
         if (ok) {
-          snprintf(v.summary, sizeof(v.summary), "%d node(s) now on the target, %d could not take it",
+          usnprintf(v.summary, sizeof(v.summary), "%d node(s) now on the target, %d could not take it",
                    done, unable);
         } else {
-          snprintf(v.result, sizeof(v.result), "partial");
-          snprintf(v.summary, sizeof(v.summary), "%d node(s) upgraded, but this hub stayed on %s",
+          usnprintf(v.result, sizeof(v.result), "partial");
+          usnprintf(v.summary, sizeof(v.summary), "%d node(s) upgraded, but this hub stayed on %s",
                    done, HUB_VERSION);
         }
         v.ended = (long long)now;

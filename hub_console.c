@@ -9,6 +9,7 @@
  * never calls hub_log: refusals and audit lines go to the core as FAIL / LOG
  * frames and are logged there. */
 #include "hub_console_ui.h"
+#include "utf8_cut.h"
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
@@ -70,7 +71,7 @@ void console_limits_get(hub_conn_cfg_t *out) {
 
 void console_publish_hubname(const char *name) {
   pthread_mutex_lock(&g_pub_mu);
-  snprintf(g_hubname, sizeof(g_hubname), "%s", name);
+  usnprintf(g_hubname, sizeof(g_hubname), "%s", name);
   pthread_mutex_unlock(&g_pub_mu);
 }
 
@@ -124,12 +125,12 @@ void console_ssh_fingerprint(const unsigned char pub[32], char *out, size_t out_
   EVP_Digest(blob, bl, h, NULL, EVP_sha256(), NULL);
   char *b64 = base64_encode(h, 32);
   if (!b64) {
-    snprintf(out, out_size, "SHA256:?");
+    usnprintf(out, out_size, "SHA256:?");
     return;
   }
   size_t l = strlen(b64);
   while (l > 0 && b64[l - 1] == '=') b64[--l] = '\0';
-  snprintf(out, out_size, "SHA256:%s", b64);
+  usnprintf(out, out_size, "SHA256:%s", b64);
   free(b64);
 }
 
@@ -189,14 +190,14 @@ static char *openssh_private_pem(const unsigned char seed[32], const unsigned ch
     free(b64);
     return NULL;
   }
-  size_t p = (size_t)snprintf(pem, cap, "-----BEGIN OPENSSH PRIVATE KEY-----\n");
+  size_t p = (size_t)usnprintf(pem, cap, "-----BEGIN OPENSSH PRIVATE KEY-----\n");
   for (size_t i = 0; i < bl64; i += 70) {
     size_t n = bl64 - i < 70 ? bl64 - i : 70;
     memcpy(pem + p, b64 + i, n);
     p += n;
     pem[p++] = '\n';
   }
-  snprintf(pem + p, cap - p, "-----END OPENSSH PRIVATE KEY-----\n");
+  usnprintf(pem + p, cap - p, "-----END OPENSSH PRIVATE KEY-----\n");
   secure_wipe(b64, bl64);
   free(b64);
   return pem;
@@ -256,10 +257,10 @@ static long long now_ms(void) {
 static void ctl_log(int level, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 static void ctl_log(int level, const char *fmt, ...) {
   char msg[600];
-  int o = snprintf(msg, sizeof(msg), "LOG|%d|", level);
+  int o = usnprintf(msg, sizeof(msg), "LOG|%d|", level);
   va_list ap;
   va_start(ap, fmt);
-  vsnprintf(msg + o, sizeof(msg) - (size_t)o, fmt, ap);
+  vusnprintf(msg + o, sizeof(msg) - (size_t)o, fmt, ap);
   va_end(ap);
   if (g_ctl >= 0) (void)console_ctl_write(g_ctl, msg);
 }
@@ -277,7 +278,7 @@ static void clean_name(const char *in, char *out, size_t cap) {
 static void sess_drop(csess_t *x, const char *why) {
   if (!x->drop) {
     x->drop = true;
-    snprintf(x->why, sizeof(x->why), "%s", why);
+    usnprintf(x->why, sizeof(x->why), "%s", why);
   }
 }
 
@@ -344,7 +345,7 @@ enum { REFUSE_NONE, REFUSE_KEYTYPE, REFUSE_UNKNOWN, REFUSE_WRONG_KEY, REFUSE_OTH
 static void refuse_note(csess_t *x, int rank, const char *why) {
   if (rank < x->refuse_rank) return;
   x->refuse_rank = rank;
-  snprintf(x->refuse_why, sizeof(x->refuse_why), "%s", why);
+  usnprintf(x->refuse_why, sizeof(x->refuse_why), "%s", why);
 }
 
 static bool key_matches(csess_t *x, const char *user, ssh_key key) {
@@ -388,7 +389,7 @@ static bool key_matches(csess_t *x, const char *user, ssh_key key) {
   if (!is_ed) {
     refuse_note(x, REFUSE_KEYTYPE, "not an Ed25519 key");
   } else if (owner[0]) {
-    snprintf(why, sizeof(why), known ? "the key offered belongs to admin '%s', not to this one"
+    usnprintf(why, sizeof(why), known ? "the key offered belongs to admin '%s', not to this one"
                                      : "no such admin; the key offered belongs to admin '%s'",
              owner);
     refuse_note(x, REFUSE_OTHERS_KEY, why);
@@ -411,10 +412,10 @@ static void report_fail(csess_t *x, const char *why) {
   char name[72], msg[384];
   clean_name(x->user, name, sizeof(name));
   if (x->refuse_why[0])
-    snprintf(msg, sizeof(msg), "FAIL|%s|%s|%s (%s)", x->ip, name[0] ? name : "?", why,
+    usnprintf(msg, sizeof(msg), "FAIL|%s|%s|%s (%s)", x->ip, name[0] ? name : "?", why,
              x->refuse_why);
   else
-    snprintf(msg, sizeof(msg), "FAIL|%s|%s|%s", x->ip, name[0] ? name : "?", why);
+    usnprintf(msg, sizeof(msg), "FAIL|%s|%s|%s", x->ip, name[0] ? name : "?", why);
   (void)console_ctl_write(g_ctl, msg);
 }
 
@@ -422,7 +423,7 @@ static int cb_auth_pubkey(ssh_session s, const char *user, struct ssh_key_struct
                           char signature_state, void *ud) {
   csess_t *x = ud;
   if (x->authed || x->drop) return SSH_AUTH_DENIED;
-  snprintf(x->user, sizeof(x->user), "%s", user ? user : "");
+  usnprintf(x->user, sizeof(x->user), "%s", user ? user : "");
   bool ok = key_matches(x, user, pubkey);
   if (ok && signature_state == SSH_PUBLICKEY_STATE_NONE) return SSH_AUTH_SUCCESS;
   if (ok && signature_state == SSH_PUBLICKEY_STATE_VALID) {
@@ -577,7 +578,7 @@ static int cb_shell(ssh_session s, ssh_channel c, void *ud) {
   (void)fcntl(sv[1], F_SETFD, FD_CLOEXEC);
   (void)fcntl(sv[0], F_SETFL, fcntl(sv[0], F_GETFL, 0) | O_NONBLOCK);
   char msg[160];
-  snprintf(msg, sizeof(msg), "OPEN|%d|%s|%s", sv[1], x->user, x->ip);
+  usnprintf(msg, sizeof(msg), "OPEN|%d|%s|%s", sv[1], x->user, x->ip);
   if (!console_ctl_write(g_ctl, msg)) {
     close(sv[0]);
     close(sv[1]);
@@ -589,7 +590,7 @@ static int cb_shell(ssh_session s, ssh_channel c, void *ud) {
   x->shell = true;
   char hub[64];
   pthread_mutex_lock(&g_pub_mu);
-  snprintf(hub, sizeof(hub), "%s", g_hubname);
+  usnprintf(hub, sizeof(hub), "%s", g_hubname);
   pthread_mutex_unlock(&g_pub_mu);
   /* TERM=dumb, or no pty at all, is line mode (docs/console.md §3). */
   bool line_mode = !x->have_pty || strcmp(x->term, "dumb") == 0;
@@ -759,7 +760,7 @@ static void sess_new(int fd, const char *ip) {
   }
   x->core_fd = -1;
   x->lim = lim;
-  snprintf(x->ip, sizeof(x->ip), "%s", ip);
+  usnprintf(x->ip, sizeof(x->ip), "%s", ip);
   x->start_ms = now_ms();
   x->s = ssh_new();
   if (!x->s || ssh_bind_accept_fd(g_bind, x->s, fd) != SSH_OK) {

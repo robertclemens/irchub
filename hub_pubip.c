@@ -20,6 +20,7 @@
  * a day (hub_pubip_tick, non-blocking, one UDP socket, polled each loop).
  * The answer is kept in public|<ip>|<ts> and cannot be set by hand. */
 #include "hub.h"
+#include "utf8_cut.h"
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -220,7 +221,7 @@ bool hub_pubip_lookup(char *out, size_t cap, int *src) {
   if (h) {
     struct in_addr a;
     if (strcmp(h, "off") == 0 || inet_pton(AF_INET, h, &a) != 1) return false;
-    snprintf(out, cap, "%s", h);
+    usnprintf(out, cap, "%s", h);
     if (src) *src = -1;
     return true;
   }
@@ -270,7 +271,7 @@ static void pubip_found(hub_state_t *state, const char *ip, int src, time_t now)
   if (changed)
     hub_log_info("[HUB] Public address %s (looked up via %s)\n", ip,
                  src >= 0 ? hub_pubip_source_name(src) : "test hook");
-  snprintf(state->public_ip, sizeof(state->public_ip), "%s", ip);
+  usnprintf(state->public_ip, sizeof(state->public_ip), "%s", ip);
   state->public_ip_at = now;
   /* the timestamp alone is not worth a config rewrite: a day-old one only
    * says the last restart looked */

@@ -13,9 +13,9 @@
  * and passes on what changed.  Entries nobody re-announced within
  * KNOWN_HUB_TTL drop out.  A bot whose hl| names a fingerprint outside the
  * set is held (hub_logic.c hub_bot_foreign_check) -- only once this hub's id
- * is sealed, so a rolling upgrade never holds a bot because a 2.5.4 hub
- * between two 2.5.5 ones does not pass the set on. */
+ * is sealed, so a bot is never held on a set the peers have not yet agreed. */
 #include "hub.h"
+#include "utf8_cut.h"
 
 #include <ctype.h>
 #include <openssl/rand.h>
@@ -48,10 +48,10 @@ static bool uuid_ok(const char *u) {
 static void id_set(hub_state_t *state, const char *hex_in, bool sealed, const char *why) {
   /* hex_in may be state->net_id itself (a seal): copy before the write */
   char hex[NETID_HEX_LEN + 1];
-  snprintf(hex, sizeof(hex), "%s", hex_in);
+  usnprintf(hex, sizeof(hex), "%s", hex_in);
   bool same = strcmp(state->net_id, hex) == 0;
   if (same && state->net_sealed == sealed) return;
-  snprintf(state->net_id, sizeof(state->net_id), "%s", hex);
+  usnprintf(state->net_id, sizeof(state->net_id), "%s", hex);
   state->net_sealed = sealed;
   state->net_id_ts = time(NULL);
   state->net_changed_at = state->net_id_ts;
@@ -69,13 +69,13 @@ static void id_set(hub_state_t *state, const char *hex_in, bool sealed, const ch
 static bool mint_hex(char hex[NETID_HEX_LEN + 1]) {
   unsigned char rnd[NETID_HEX_LEN / 2];
   if (RAND_bytes(rnd, sizeof(rnd)) != 1) return false;
-  for (size_t i = 0; i < sizeof(rnd); i++) snprintf(hex + 2 * i, 3, "%02x", rnd[i]);
+  for (size_t i = 0; i < sizeof(rnd); i++) usnprintf(hex + 2 * i, 3, "%02x", rnd[i]);
   OPENSSL_cleanse(rnd, sizeof(rnd));
   return true;
 }
 
-/* Upgraded hubs (no net_id| from before 2.5.5) mint a provisional id when
- * they first need one.  A hub waiting to join (net_join|) never mints. */
+/* A hub with no net_id| (it lost its store) mints a provisional id when it
+ * first needs one.  A hub waiting to join (net_join|) never mints. */
 void hub_netid_ensure(hub_state_t *state) {
   if (state->net_id[0] || state->net_join[0]) return;
   char hex[NETID_HEX_LEN + 1];
@@ -91,7 +91,7 @@ void hub_netid_ensure(hub_state_t *state) {
 bool hub_netid_setup_mint(hub_state_t *state) {
   char hex[NETID_HEX_LEN + 1];
   if (!mint_hex(hex)) return false;
-  snprintf(state->net_id, sizeof(state->net_id), "%s", hex);
+  usnprintf(state->net_id, sizeof(state->net_id), "%s", hex);
   state->net_sealed = true;
   state->net_id_ts = time(NULL);
   state->net_join[0] = '\0';
@@ -113,7 +113,7 @@ void hub_netid_join_reset(hub_state_t *state, const char *hex) {
   state->net_id[0] = '\0';
   state->net_sealed = false;
   state->net_id_ts = 0;
-  snprintf(state->net_join, sizeof(state->net_join), "%s", hex);
+  usnprintf(state->net_join, sizeof(state->net_join), "%s", hex);
   state->net_join_ts = now;
   state->known_hub_count = 0;
   state->net_changed_at = now;
@@ -142,7 +142,7 @@ static bool known_merge(hub_state_t *state, const char *fp, const char *uuid, ti
     if (ts < k->ts || (ts == k->ts && (k->gone || !gone))) return false;
     k->ts = ts;
     k->gone = gone;
-    if (uuid[0]) snprintf(k->uuid, sizeof(k->uuid), "%s", uuid);
+    if (uuid[0]) usnprintf(k->uuid, sizeof(k->uuid), "%s", uuid);
     return true;
   }
   if (state->known_hub_count >= MAX_KNOWN_HUBS) {
@@ -155,8 +155,8 @@ static bool known_merge(hub_state_t *state, const char *fp, const char *uuid, ti
     i = state->known_hub_count++;
   }
   known_hub_t *k = &state->known_hubs[i];
-  snprintf(k->fp, sizeof(k->fp), "%s", fp);
-  snprintf(k->uuid, sizeof(k->uuid), "%s", uuid);
+  usnprintf(k->fp, sizeof(k->fp), "%s", fp);
+  usnprintf(k->uuid, sizeof(k->uuid), "%s", uuid);
   k->ts = ts;
   k->gone = gone;
   return true;
@@ -255,7 +255,7 @@ bool hub_netid_hl_unknown(const hub_state_t *state, const char *hl, char *bad,
         /* every unknown "<addr>/<fp>", ','-joined (as many as fit) */
         if (bad && bad_cap) {
           size_t o = strlen(bad);
-          int w = snprintf(bad + o, bad_cap - o, "%s%.*s", o ? "," : "", (int)(end - p), p);
+          int w = usnprintf(bad + o, bad_cap - o, "%s%.*s", o ? "," : "", (int)(end - p), p);
           if (w < 0 || (size_t)w >= bad_cap - o) bad[o] = '\0';
         }
         found = true;
@@ -272,9 +272,9 @@ bool hub_netid_load_line(hub_state_t *state, const char *key, const char *value)
   if (strcmp(key, "net_id") == 0) {
     char hex[NETID_HEX_LEN + 2] = "", flag[4] = "";
     long long ts = 0;
-    if (sscanf(value, "%33[^|]|%3[^|]|%lld", hex, flag, &ts) == 3 &&
+    if (usscanf(value, "%33[^|]|%3[^|]|%lld", hex, flag, &ts) == 3 &&
         hub_netid_valid(hex) && (flag[0] == 'P' || flag[0] == 'S') && !flag[1]) {
-      snprintf(state->net_id, sizeof(state->net_id), "%.*s", NETID_HEX_LEN, hex);
+      usnprintf(state->net_id, sizeof(state->net_id), "%.*s", NETID_HEX_LEN, hex);
       state->net_sealed = flag[0] == 'S';
       state->net_id_ts = (time_t)(ts > 0 ? ts : 0);
     }
@@ -283,8 +283,8 @@ bool hub_netid_load_line(hub_state_t *state, const char *key, const char *value)
   if (strcmp(key, "net_join") == 0) {
     char hex[NETID_HEX_LEN + 2] = "";
     long long ts = 0;
-    if (sscanf(value, "%33[^|]|%lld", hex, &ts) == 2 && hub_netid_valid(hex)) {
-      snprintf(state->net_join, sizeof(state->net_join), "%.*s", NETID_HEX_LEN, hex);
+    if (usscanf(value, "%33[^|]|%lld", hex, &ts) == 2 && hub_netid_valid(hex)) {
+      usnprintf(state->net_join, sizeof(state->net_join), "%.*s", NETID_HEX_LEN, hex);
       state->net_join_ts = (time_t)(ts > 0 ? ts : 0);
     }
     return true;
@@ -315,19 +315,19 @@ int hub_netid_format(const hub_state_t *state, char *out, size_t cap) {
   size_t o = 0;
   out[0] = '\0';
   if (state->net_id[0]) {
-    int w = snprintf(out, cap, "net_id|%s|%c|%lld\n", state->net_id,
+    int w = usnprintf(out, cap, "net_id|%s|%c|%lld\n", state->net_id,
                      state->net_sealed ? 'S' : 'P', (long long)state->net_id_ts);
     if (w < 0 || (size_t)w >= cap) return -1;
     o = (size_t)w;
   } else if (state->net_join[0]) {
-    int w = snprintf(out, cap, "net_join|%s|%lld\n", state->net_join,
+    int w = usnprintf(out, cap, "net_join|%s|%lld\n", state->net_join,
                      (long long)state->net_join_ts);
     if (w < 0 || (size_t)w >= cap) return -1;
     o = (size_t)w;
   }
   for (int i = 0; i < state->known_hub_count; i++) {
     const known_hub_t *k = &state->known_hubs[i];
-    int w = snprintf(out + o, cap - o, "hubkey|%s|%s|%lld%s\n", k->fp, k->uuid,
+    int w = usnprintf(out + o, cap - o, "hubkey|%s|%s|%lld%s\n", k->fp, k->uuid,
                      (long long)k->ts, k->gone ? "|d" : "");
     if (w < 0 || (size_t)w >= cap - o) return -1;
     o += (size_t)w;
@@ -370,13 +370,13 @@ void hub_netid_link_up(hub_state_t *state, hub_client_t *c) {
 
 void hub_netid_send_peer(hub_state_t *state, hub_client_t *c) {
   char buf[64 + MAX_KNOWN_HUBS * (HL_FP_LEN + 64 + 24)];
-  int o = snprintf(buf, sizeof(buf), "%s|%c|", state->net_id,
+  int o = usnprintf(buf, sizeof(buf), "%s|%c|", state->net_id,
                    state->net_id[0] ? (state->net_sealed ? 'S' : 'P') : '-');
   time_t now = time(NULL);
   for (int i = 0; i < state->known_hub_count && o > 0 && (size_t)o < sizeof(buf); i++) {
     const known_hub_t *k = &state->known_hubs[i];
     if (now - k->ts >= KNOWN_HUB_TTL) continue;
-    int w = snprintf(buf + o, sizeof(buf) - (size_t)o, "%s%s/%s/%lld%s",
+    int w = usnprintf(buf + o, sizeof(buf) - (size_t)o, "%s%s/%s/%lld%s",
                      buf[o - 1] == '|' ? "" : ",", k->fp, k->uuid, (long long)k->ts,
                      k->gone ? "/d" : "");
     if (w < 0 || (size_t)w >= sizeof(buf) - (size_t)o) break;
@@ -389,7 +389,7 @@ void hub_netid_send_bot(hub_state_t *state, hub_client_t *c) {
   hub_netid_ensure(state);
   if (!state->net_id[0]) return;
   char buf[NETID_HEX_LEN + 4];
-  snprintf(buf, sizeof(buf), "%s|%c", state->net_id, state->net_sealed ? 'S' : 'P');
+  usnprintf(buf, sizeof(buf), "%s|%c", state->net_id, state->net_sealed ? 'S' : 'P');
   hub_client_send(state, c, CMD_NET_ID, buf);
 }
 
@@ -402,7 +402,7 @@ bool hub_netid_peer_rx(hub_state_t *state, hub_client_t *c, const char *payload)
     hub_log_warning("[NET] oversized network id frame from %s: ignored\n", c->ip);
     return true;
   }
-  snprintf(work, sizeof(work), "%s", payload);
+  usnprintf(work, sizeof(work), "%s", payload);
   char *list = NULL;
   char *bar1 = strchr(work, '|');
   char *bar2 = bar1 ? strchr(bar1 + 1, '|') : NULL;
@@ -419,8 +419,8 @@ bool hub_netid_peer_rx(hub_state_t *state, hub_client_t *c, const char *payload)
     return true;
   }
   char who[160];
-  if (p && p->uuid[0]) snprintf(who, sizeof(who), "%s", hub_who(state, 'h', p->uuid));
-  else snprintf(who, sizeof(who), "hub %s", c->ip);
+  if (p && p->uuid[0]) usnprintf(who, sizeof(who), "%s", hub_who(state, 'h', p->uuid));
+  else usnprintf(who, sizeof(who), "hub %s", c->ip);
 
   /* Waiting to join (-setup "not the first hub"): only the network named
    * at setup is taken; any other id is refused, and a peer with none yet
@@ -459,7 +459,7 @@ bool hub_netid_peer_rx(hub_state_t *state, hub_client_t *c, const char *payload)
       if (p->net_bad)
         hub_log_info("[NET] %s now agrees on network %.8s\n", who, tid);
       p->net_bad = false;
-      snprintf(p->net_id, sizeof(p->net_id), "%.*s", NETID_HEX_LEN, tid);
+      usnprintf(p->net_id, sizeof(p->net_id), "%.*s", NETID_HEX_LEN, tid);
       p->net_flag = tf;
     }
     if (!ours)

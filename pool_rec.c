@@ -1,6 +1,7 @@
 /* pool_rec.c — server pool records N|, S| and R| (2.5.4).  See pool_rec.h.
  * Byte-identical in irchub and ircbot. */
 #include "pool_rec.h"
+#include "utf8_cut.h"
 
 #include <openssl/evp.h>
 #include <stdio.h>
@@ -128,9 +129,9 @@ bool pool_srv_uuid(const char *net_id, const char *host, int port, char *out) {
   char key[POOL_NET_ID_MAX + 1 + POOL_HOST_MAX + 8];
   size_t hl = strlen(host);
   if (hl > 1 && host[hl - 1] == '.') hl--;
-  size_t k = (size_t)snprintf(key, sizeof(key), "%s|", net_id);
+  size_t k = (size_t)usnprintf(key, sizeof(key), "%s|", net_id);
   for (size_t i = 0; i < hl; i++) key[k++] = afold(host[i]);
-  k += (size_t)snprintf(key + k, sizeof(key) - k, ":%d", port);
+  k += (size_t)usnprintf(key + k, sizeof(key) - k, ":%d", port);
   unsigned char h[EVP_MAX_MD_SIZE];
   unsigned int hlen = 0;
   if (!EVP_Digest(key, k, h, &hlen, EVP_sha256(), NULL) || hlen < 16) return false;
@@ -172,10 +173,10 @@ bool pool_net_parse(const char *value, pool_net_t *out) {
       !num_ok(f[5], POOL_PACE_GAP_MAX, &n.pace_gap) || !op_parse(f[6], &n.deleted))
     return false;
   if (out) {
-    snprintf(n.net_id, sizeof(n.net_id), "%s", f[0]);
-    snprintf(n.label, sizeof(n.label), "%s", f[1]);
-    snprintf(n.name, sizeof(n.name), "%s", f[2]);
-    snprintf(n.aliases, sizeof(n.aliases), "%s", f[3]);
+    usnprintf(n.net_id, sizeof(n.net_id), "%s", f[0]);
+    usnprintf(n.label, sizeof(n.label), "%s", f[1]);
+    usnprintf(n.name, sizeof(n.name), "%s", f[2]);
+    usnprintf(n.aliases, sizeof(n.aliases), "%s", f[3]);
     *out = n;
   }
   return true;
@@ -197,23 +198,23 @@ bool pool_srv_parse(const char *value, pool_srv_t *out) {
   if (!pool_srv_uuid(f[1], f[2], s.port, want) || strcmp(want, f[0]) != 0) return false;
   if (out) {
     memcpy(s.uuid, want, sizeof(s.uuid));
-    snprintf(s.net_id, sizeof(s.net_id), "%s", f[1]);
-    snprintf(s.host, sizeof(s.host), "%s", f[2]);
-    snprintf(s.seen, sizeof(s.seen), "%s", f[7]);
+    usnprintf(s.net_id, sizeof(s.net_id), "%s", f[1]);
+    usnprintf(s.host, sizeof(s.host), "%s", f[2]);
+    usnprintf(s.seen, sizeof(s.seen), "%s", f[7]);
     *out = s;
   }
   return true;
 }
 
 int pool_net_format(const pool_net_t *n, char *buf, size_t cap) {
-  int w = snprintf(buf, cap, "%s|%s|%s|%s|%d|%d|%s", n->net_id, n->label, n->name,
+  int w = usnprintf(buf, cap, "%s|%s|%s|%s|%d|%d|%s", n->net_id, n->label, n->name,
                    n->aliases, n->split_wait, n->pace_gap, n->deleted ? "del" : "add");
   if (w < 0 || (size_t)w >= cap || !pool_net_parse(buf, NULL)) return -1;
   return w;
 }
 
 int pool_srv_format(const pool_srv_t *s, char *buf, size_t cap) {
-  int w = snprintf(buf, cap, "%s|%s|%s|%d|%d|%d|%s|%s|%s", s->uuid, s->net_id, s->host,
+  int w = usnprintf(buf, cap, "%s|%s|%s|%d|%d|%d|%s|%s|%s", s->uuid, s->net_id, s->host,
                    s->port, s->weight, s->max, pool_state_name(s->state), s->seen,
                    s->deleted ? "del" : "add");
   if (w < 0 || (size_t)w >= cap || !pool_srv_parse(buf, NULL)) return -1;
@@ -292,14 +293,14 @@ static int order_body(const pool_order_t *o, char *buf, size_t cap) {
       o->slot < 0 || o->slot >= o->slots ||
       o->gap < 0 || o->gap > POOL_PACE_GAP_MAX)
     return -1;
-  int w = snprintf(buf, cap, "%d|%d|%d|", o->slot, o->slots, o->gap);
+  int w = usnprintf(buf, cap, "%d|%d|%d|", o->slot, o->slots, o->gap);
   if (w < 0 || (size_t)w >= cap) return -1;
   size_t off = (size_t)w;
   for (int i = 0; i < o->n; i++) {
     if (!uuid_shape(o->ids[i], strlen(o->ids[i]))) return -1;
     for (int j = 0; j < i; j++)
       if (strcmp(o->ids[i], o->ids[j]) == 0) return -1;
-    w = snprintf(buf + off, cap - off, "%s%s", i ? "," : "", o->ids[i]);
+    w = usnprintf(buf + off, cap - off, "%s%s", i ? "," : "", o->ids[i]);
     if (w < 0 || (size_t)w >= cap - off) return -1;
     off += (size_t)w;
   }
@@ -311,7 +312,7 @@ int pool_order_format(pool_order_t *o, char *buf, size_t cap) {
   int bl = order_body(o, body, sizeof(body));
   if (bl < 0) return -1;
   o->gen = fnv32(body, (size_t)bl);
-  int w = snprintf(buf, cap, "%08x|%s", o->gen, body);
+  int w = usnprintf(buf, cap, "%08x|%s", o->gen, body);
   if (w < 0 || (size_t)w >= cap) return -1;
   return w;
 }

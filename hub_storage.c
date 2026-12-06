@@ -1,4 +1,5 @@
 #include "hub.h"
+#include "utf8_cut.h"
 #include <ctype.h>
 
 #include <strings.h>
@@ -13,7 +14,7 @@ static bot_config_t *get_or_create_bot(hub_state_t *state, const char *uuid) {
   if (state->bot_count < MAX_BOTS) {
     bot_config_t *b = &state->bots[state->bot_count++];
     memset(b, 0, sizeof(bot_config_t));
-    snprintf(b->uuid, sizeof(b->uuid), "%s", uuid);
+    usnprintf(b->uuid, sizeof(b->uuid), "%s", uuid);
     b->is_active = true;
     return b;
   }
@@ -270,7 +271,14 @@ bool hub_storage_update_global_entry(hub_state_t *state, const char *key,
   // Sanitize op parameter - strip leading and trailing pipes from malformed input
   char clean_op[16] = "";
   if (op) {
-    snprintf(clean_op, sizeof(clean_op), "%s", op);
+    /* an over-long op is cut, never inside a UTF-8 sequence (Rust trunc) */
+    size_t ol = strlen(op);
+    if (ol >= sizeof(clean_op)) {
+      ol = sizeof(clean_op) - 1;
+      while (ol > 0 && ((unsigned char)op[ol] & 0xC0) == 0x80) ol--;
+    }
+    memcpy(clean_op, op, ol);
+    clean_op[ol] = '\0';
     // Strip leading pipes
     char *op_start = clean_op;
     while (*op_start == '|') {
@@ -293,22 +301,22 @@ bool hub_storage_update_global_entry(hub_state_t *state, const char *key,
   // Format value based on key type
   if (strcmp(key, "c") == 0) {
     if (extra && extra[0])
-      snprintf(combined_value, sizeof(combined_value), "%s|%s|%s", value, extra,
+      usnprintf(combined_value, sizeof(combined_value), "%s|%s|%s", value, extra,
                safe_op);
     else
-      snprintf(combined_value, sizeof(combined_value), "%s||%s", value,
+      usnprintf(combined_value, sizeof(combined_value), "%s||%s", value,
                safe_op);
   } else if (strcmp(key, "m") == 0) {
-    snprintf(combined_value, sizeof(combined_value), "%s|%s", value,
+    usnprintf(combined_value, sizeof(combined_value), "%s|%s", value,
              safe_op);
   } else if (strcmp(key, "o") == 0) {
     /* Legacy global oper mask: the password slot is always stored empty.
      * Oper passwords are retired; one arriving from an old config, an old
      * peer or an old admin client must not be kept, synced or listed. */
     (void)extra;
-    snprintf(combined_value, sizeof(combined_value), "%s||%s", value, safe_op);
+    usnprintf(combined_value, sizeof(combined_value), "%s||%s", value, safe_op);
   } else {
-    snprintf(combined_value, sizeof(combined_value), "%s", value);
+    usnprintf(combined_value, sizeof(combined_value), "%s", value);
   }
 
   int i = found_idx;
@@ -346,7 +354,7 @@ bool hub_storage_update_global_entry(hub_state_t *state, const char *key,
   if (global_room(state, key)) {
     hub_log_debug("[STORAGE] Global %s=%s: NEW entry ts=%ld\n", key, value, (long)ts);
     config_entry_t *e = &state->global_entries[state->global_entry_count++];
-    snprintf(e->key, sizeof(e->key), "%s", key);
+    usnprintf(e->key, sizeof(e->key), "%s", key);
     size_t len = strlen(combined_value);
     if (len >= sizeof(e->value))
       len = sizeof(e->value) - 1;
@@ -557,7 +565,14 @@ static bool storage_update_entry(hub_state_t *state, const char *uuid,
   // Sanitize op parameter - strip leading and trailing pipes from malformed input
   char clean_op[16] = "";
   if (op) {
-    snprintf(clean_op, sizeof(clean_op), "%s", op);
+    /* an over-long op is cut, never inside a UTF-8 sequence (Rust trunc) */
+    size_t ol = strlen(op);
+    if (ol >= sizeof(clean_op)) {
+      ol = sizeof(clean_op) - 1;
+      while (ol > 0 && ((unsigned char)op[ol] & 0xC0) == 0x80) ol--;
+    }
+    memcpy(clean_op, op, ol);
+    clean_op[ol] = '\0';
     // Strip leading pipes
     char *op_start = clean_op;
     while (*op_start == '|') {
@@ -580,23 +595,23 @@ static bool storage_update_entry(hub_state_t *state, const char *uuid,
   if (strcmp(key, "c") == 0) {
     // Channel: value|extra|op
     if (extra && extra[0]) {
-      snprintf(combined_value, sizeof(combined_value), "%s|%s|%s", value, extra,
+      usnprintf(combined_value, sizeof(combined_value), "%s|%s|%s", value, extra,
                safe_op);
     } else {
-      snprintf(combined_value, sizeof(combined_value), "%s||%s", value,
+      usnprintf(combined_value, sizeof(combined_value), "%s||%s", value,
                safe_op);
     }
   } else if (strcmp(key, "m") == 0) {
     // Mask: value|op
-    snprintf(combined_value, sizeof(combined_value), "%s|%s", value,
+    usnprintf(combined_value, sizeof(combined_value), "%s|%s", value,
              safe_op);
   } else if (strcmp(key, "o") == 0) {
     // Oper: value|extra|op
-    snprintf(combined_value, sizeof(combined_value), "%s|%s|%s", value,
+    usnprintf(combined_value, sizeof(combined_value), "%s|%s|%s", value,
              extra ? extra : "", safe_op);
   } else {
     // Simple value (a, p, h)
-    snprintf(combined_value, sizeof(combined_value), "%s", value);
+    usnprintf(combined_value, sizeof(combined_value), "%s", value);
   }
 
   // Determine Type: Singleton or List
@@ -631,7 +646,7 @@ static bool storage_update_entry(hub_state_t *state, const char *uuid,
         memcpy(stored_first, b->entries[i].value, len);
         stored_first[len] = 0;
       } else {
-        snprintf(stored_first, sizeof(stored_first), "%.*s",
+        usnprintf(stored_first, sizeof(stored_first), "%.*s",
                  (int)(sizeof(stored_first) - 1), b->entries[i].value);
       }
 
@@ -685,7 +700,7 @@ static bool storage_update_entry(hub_state_t *state, const char *uuid,
   // New Entry
   if (b->entry_count < MAX_BOT_ENTRIES) {
     config_entry_t *e = &b->entries[b->entry_count++];
-    snprintf(e->key, sizeof(e->key), "%s", key);
+    usnprintf(e->key, sizeof(e->key), "%s", key);
     size_t len = strlen(combined_value);
     if (len >= sizeof(e->value))
       len = sizeof(e->value) - 1;
@@ -763,7 +778,7 @@ void hub_generate_bot_payload(hub_state_t *state, const char *uuid, char *buffer
                                       sizeof(POOL_DEFAULT_NET)) == 0)
         have_default_net = true;
     }
-    written = snprintf(buffer + offset, (size_t)(max_len - offset), "%s|%s|%ld\n", e->key,
+    written = usnprintf(buffer + offset, (size_t)(max_len - offset), "%s|%s|%ld\n", e->key,
                        e->value, (long)e->timestamp);
     if (written < 0 || written >= (max_len - offset))
       break;
@@ -772,25 +787,17 @@ void hub_generate_bot_payload(hub_state_t *state, const char *uuid, char *buffer
   /* No N| stored yet: the default (name not learned, split_wait 0, the
    * default pace gap), stamp 0 so any real record beats it. */
   if (!have_default_net) {
-    written = snprintf(buffer + offset, (size_t)(max_len - offset),
+    written = usnprintf(buffer + offset, (size_t)(max_len - offset),
                        "N|" POOL_DEFAULT_NET "|" POOL_DEFAULT_NET "|||0|%d|add|0\n",
                        hub_pool_default_pace());
     if (written > 0 && written < (max_len - offset)) offset += written;
   }
   /* R|: this bot's server order (hub_pool.c), stamp 0: computed, not stored. */
   {
-    /* a 2.5.5 bot keeps to its order (an empty one = unplaced); a 2.5.4
-     * bot dials entries the order leaves out, and cannot take an empty one */
-    bool capped = false;
-    for (int i = 0; i < state->client_count; i++) {
-      const hub_client_t *c = state->clients[i];
-      if (c->type == CLIENT_BOT && c->authenticated && strcmp(c->id, uuid) == 0 &&
-          c->bot_version[0])
-        capped = hub_update_version_cmp(c->bot_version, "2.5.5") >= 0;
-    }
-    const char *ord = hub_pool_order_line(state, uuid, capped);
+    /* the bot keeps to its order (an empty one = unplaced) */
+    const char *ord = hub_pool_order_line(state, uuid);
     if (ord) {
-      written = snprintf(buffer + offset, (size_t)(max_len - offset), "R|%s|0\n", ord);
+      written = usnprintf(buffer + offset, (size_t)(max_len - offset), "R|%s|0\n", ord);
       if (written > 0 && written < (max_len - offset)) offset += written;
     }
   }
@@ -808,7 +815,7 @@ void hub_generate_bot_payload(hub_state_t *state, const char *uuid, char *buffer
   // 1b. Add usermask records (new format: m| lines)
   for (int i = 0; i < state->mask_record_count; i++) {
     hub_mask_record_t *m = &state->mask_records[i];
-    written = snprintf(buffer + offset, (size_t)(max_len - offset),
+    written = usnprintf(buffer + offset, (size_t)(max_len - offset),
                        "m|%s|%s|%s|%ld|%ld\n",
                        m->uuid, m->mask,
                        m->is_active ? "add" : "del",
@@ -823,7 +830,7 @@ void hub_generate_bot_payload(hub_state_t *state, const char *uuid, char *buffer
   // 1b. Add purge_days setting (allows bots to validate purge policies)
   // Format: pd|<days>|<timestamp>
   time_t now = time(NULL);
-  written = snprintf(buffer + offset, (size_t)(max_len - offset), "pd|%d|%ld\n",
+  written = usnprintf(buffer + offset, (size_t)(max_len - offset), "pd|%d|%ld\n",
                      state->purge_days_setting, (long)now);
   if (written > 0 && written < (max_len - offset)) {
     offset += written;
@@ -835,7 +842,7 @@ void hub_generate_bot_payload(hub_state_t *state, const char *uuid, char *buffer
   // `now` — bots would take that as newest, drop 'h' and then refuse the
   // network's actual (older) value.
   if (state->opt_flags_ts > 0) {
-    written = snprintf(buffer + offset, (size_t)(max_len - offset), "O|%s|%lld\n",
+    written = usnprintf(buffer + offset, (size_t)(max_len - offset), "O|%s|%lld\n",
                        state->opt_flags, (long long)state->opt_flags_ts);
     if (written > 0 && written < (max_len - offset)) {
       offset += written;
@@ -856,7 +863,7 @@ void hub_generate_bot_payload(hub_state_t *state, const char *uuid, char *buffer
             strcmp(e->key, "p") == 0) {
           continue;
         }
-        written = snprintf(buffer + offset, (size_t)(max_len - offset), "%s|%s|%ld\n",
+        written = usnprintf(buffer + offset, (size_t)(max_len - offset), "%s|%s|%ld\n",
                            e->key, e->value, (long)e->timestamp);
         if (written < 0 || written >= (max_len - offset))
           break;
@@ -880,7 +887,7 @@ void hub_generate_bot_payload(hub_state_t *state, const char *uuid, char *buffer
         }
       break;
     }
-    written = snprintf(buffer + offset, (size_t)(max_len - offset), "hm|%ld|%s\n",
+    written = usnprintf(buffer + offset, (size_t)(max_len - offset), "hm|%ld|%s\n",
                        own ? (long)own->timestamp : 0L,
                        own && own->value[0] ? own->value : "-");
     if (written < 0 || written >= (max_len - offset)) return;
@@ -911,14 +918,14 @@ void hub_generate_bot_payload(hub_state_t *state, const char *uuid, char *buffer
     unsigned char raw[COMBINED_KEY_LEN];
     bool key_ok = pub && hub_crypto_pubkey_b64_decode(pub->value, raw);
     if (key_ok && (long)pub->timestamp > ts) ts = (long)pub->timestamp;
-    written = snprintf(buffer + offset, (size_t)(max_len - offset), "b|%s|%s|%s|%ld\n",
+    written = usnprintf(buffer + offset, (size_t)(max_len - offset), "b|%s|%s|%s|%ld\n",
                        h->value, b->uuid, key_ok ? pub->value : "", ts);
     if (written < 0 || written >= (max_len - offset))
       break;
     offset += written;
     trusted_lines++;
   }
-  written = snprintf(buffer + offset, (size_t)(max_len - offset), "T|%d\n",
+  written = usnprintf(buffer + offset, (size_t)(max_len - offset), "T|%d\n",
                      trusted_lines);
   if (written > 0 && written < (max_len - offset))
     offset += written;
@@ -1164,7 +1171,7 @@ bool hub_storage_put_record(hub_state_t *state, const char *key, const char *val
     config_entry_t *e = &state->global_entries[i];
     char norm[sizeof(e->value)];
     if (key[0] == 'D') {
-      snprintf(norm, sizeof(norm), "%s", value);
+      usnprintf(norm, sizeof(norm), "%s", value);
     } else {
       /* The stored channel / mask spelling stays: the first writer's. */
       size_t il = ident_len(key, e->value), vl = ident_len(key, value);
@@ -1226,8 +1233,8 @@ bool hub_storage_put_record(hub_state_t *state, const char *key, const char *val
     return false;
   }
   config_entry_t *e = &state->global_entries[state->global_entry_count++];
-  snprintf(e->key, sizeof(e->key), "%s", key);
-  snprintf(e->value, sizeof(e->value), "%s", value);
+  usnprintf(e->key, sizeof(e->key), "%s", key);
+  usnprintf(e->value, sizeof(e->value), "%s", value);
   e->timestamp = ts;
   e->last_used = 0;
   hub_global_note_new(state, state->global_entry_count - 1);
@@ -1348,21 +1355,21 @@ int hub_chan_cascade_del(hub_state_t *state, const char *chan, time_t ts,
     bool is_c = strcmp(e->key, "C") == 0, is_b = strcmp(e->key, "B") == 0;
     if ((!is_c && !is_b) || !entry_active(e) || !entry_chan_eq(e, chan)) continue;
     /* Canonical tombstones: every hub writes the same text for the same stamp. */
-    int w = snprintf(nv, sizeof(nv), is_c ? "%.*s|||del" : "%.*s|0||||del",
+    int w = usnprintf(nv, sizeof(nv), is_c ? "%.*s|||del" : "%.*s|0||||del",
                      (int)ident_len(e->key, e->value), e->value);
     if (w <= 0 || w >= (int)sizeof(nv)) continue;
     char tag[2] = {e->key[0], 0};
     if (!hub_storage_put_record(state, tag, nv, ts)) continue;
     changed++;
     if (!announce) continue;
-    int n = snprintf(out + off, sizeof(out) - off, "%s|%s|%ld\n", tag, nv, (long)ts);
+    int n = usnprintf(out + off, sizeof(out) - off, "%s|%s|%ld\n", tag, nv, (long)ts);
     if (n > 0 && (size_t)n < sizeof(out) - off) {
       off += (size_t)n;
     } else {
       out[off] = '\0'; /* drop the cut-off line: send complete lines only */
       if (off) hub_broadcast_sync_to_peers(state, out, -1);
       off = 0;
-      n = snprintf(out, sizeof(out), "%s|%s|%ld\n", tag, nv, (long)ts);
+      n = usnprintf(out, sizeof(out), "%s|%s|%ld\n", tag, nv, (long)ts);
       if (n > 0) off = (size_t)n;
     }
   }
@@ -1432,19 +1439,19 @@ bool hub_learned_put(hub_state_t *state, const char *chan, const char *key, int 
     if (ts < l->ts) return false;
     if (ts == l->ts) {
       char in[MAX_KEY + 16], cur[MAX_KEY + 16];
-      snprintf(in, sizeof(in), "%s|%d", key, modes);
-      snprintf(cur, sizeof(cur), "%s|%d", l->key, l->modes);
+      usnprintf(in, sizeof(in), "%s|%d", key, modes);
+      usnprintf(cur, sizeof(cur), "%s|%d", l->key, l->modes);
       if (strcmp(in, cur) <= 0) return false;
     }
-    snprintf(l->key, sizeof(l->key), "%s", key);
+    usnprintf(l->key, sizeof(l->key), "%s", key);
     l->modes = modes;
     l->ts = ts;
     return true;
   }
   if (state->chan_learned_count >= MAX_CHANNELS) return false;
   hub_chan_learned_t *l = &state->chan_learned[state->chan_learned_count++];
-  snprintf(l->chan, sizeof(l->chan), "%s", name);
-  snprintf(l->key, sizeof(l->key), "%s", key);
+  usnprintf(l->chan, sizeof(l->chan), "%s", name);
+  usnprintf(l->key, sizeof(l->key), "%s", key);
   l->modes = modes;
   l->ts = ts;
   return true;
@@ -1453,7 +1460,7 @@ bool hub_learned_put(hub_state_t *state, const char *chan, const char *key, int 
 bool hub_learned_ingest(hub_state_t *state, const char *body) {
   char buf[K_LINE_MAX];
   if (!body || strlen(body) >= sizeof(buf)) return false;
-  snprintf(buf, sizeof(buf), "%s", body);
+  usnprintf(buf, sizeof(buf), "%s", body);
   char *f[4];
   char *p = buf;
   for (int n = 0; n < 4; n++) {
@@ -1479,7 +1486,7 @@ void hub_learned_drop(hub_state_t *state, const char *chan) {
 }
 
 int hub_learned_format(const hub_chan_learned_t *l, char *buf, size_t cap) {
-  int w = snprintf(buf, cap, "K|%s|%s|%d|%ld\n", l->chan, l->key, l->modes, (long)l->ts);
+  int w = usnprintf(buf, cap, "K|%s|%s|%d|%ld\n", l->chan, l->key, l->modes, (long)l->ts);
   return (w < 0 || (size_t)w >= cap) ? -1 : w;
 }
 
