@@ -636,6 +636,8 @@ static void process_peer_sync(hub_state_t *state, char *payload, int origin_fd,
  * with a zero byte has strlen < its real length). */
 static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
                                  int cmd, char *payload, int payload_len);
+static bool addr_lookup_gate(hub_state_t *state, hub_client_t *client, int cmd,
+                             const char *payload, const char *addr, bool *done);
 static void process_bot_command(hub_state_t *state, hub_client_t *client,
                                 int cmd, char *payload);
 
@@ -907,9 +909,13 @@ void hub_known_ip_note(hub_state_t *state, const char *ip) {
  * roster (any hub's), a bot or peer that authenticated here lately, or a
  * console login within SSH_SUCCESS_MEMORY. */
 static bool ip_known(const hub_state_t *state, const char *ip, time_t now) {
-    for (int i = 0; i < state->peer_count; i++)
-        if (strcmp(state->peers[i].ip, ip) == 0 || strcmp(state->peers[i].remote_ip, ip) == 0)
-            return true;
+    for (int i = 0; i < state->peer_count; i++) {
+        const hub_peer_config_t *p = &state->peers[i];
+        if (strcmp(p->ip, ip) == 0 || strcmp(p->remote_ip, ip) == 0) return true;
+        /* 2.5.6: what its host name last resolved to */
+        for (int k = 0; k < p->resolved_n; k++)
+            if (strcmp(p->resolved[k], ip) == 0) return true;
+    }
     for (int i = 0; i < state->known_ip_count; i++)
         if (strcmp(state->known_ips[i].ip, ip) == 0)
             return now - state->known_ips[i].last_ok < KNOWN_IP_MEMORY;
@@ -1267,16 +1273,16 @@ bool hub_peer_key_decode(const char *b64, unsigned char key[COMBINED_KEY_LEN]) {
 /* Check one hub's fields and append it to the peer table: what the console's
  * hub add and -setup's "a hub of that network" both write.  uuid and name may
  * be empty.  false = refused: *code, msg and *hint say why (nothing added). */
-bool hub_peer_add(hub_state_t *state, const char *ip_in, int port, const char *uuid,
-                  const char *name, const char *key_b64, const char **code, char *msg,
-                  size_t cap, const char **hint) {
-  static const char usage[] = "hub add <ip> <port> <uuid> <name|-> <key>";
+static bool peer_add_do(hub_state_t *state, const char *ip_in, int port, const char *uuid,
+                        const char *name, const char *key_b64, const char **code, char *msg,
+                        size_t cap, const char **hint, bool commit) {
+  static const char usage[] = "hub add <ip|host> <port> <uuid> <name|-> <key>";
   *hint = NULL;
-  /* An IP literal, v4 or v6, kept in canonical text: the dial never
-   * resolves names (it runs on the event loop). */
-  char ip[HUB_IP_TEXT_MAX];
-  if (!ip_in || !hub_ip_canon(ip_in, ip, sizeof(ip))) {
-    usnprintf(msg, cap, "%.*s is not an IPv4 or IPv6 address", uprec(ip_in ? ip_in : "", 64), ip_in ? ip_in : "");
+  /* An IP literal, v4 or v6, kept in canonical text, or (2.5.6) a host
+   * name, kept in lowercase and looked up per dial off the event loop. */
+  char ip[HUB_ADDR_MAX];
+  if (!ip_in || !hub_addr_canon(ip_in, ip, sizeof(ip))) {
+    usnprintf(msg, cap, "%.*s is not an IPv4 or IPv6 address or a host name", uprec(ip_in ? ip_in : "", 64), ip_in ? ip_in : "");
     *code = "peer.bad_address";
     *hint = usage;
     return false;
@@ -1317,9 +1323,17 @@ bool hub_peer_add(hub_state_t *state, const char *ip_in, int port, const char *u
     *hint = "the key from that hub's hub show";
     return false;
   }
+  if (!commit) return true;
   hub_peer_config_t *np = &state->peers[state->peer_count];
   memset(np, 0, sizeof(*np));
-  usnprintf(np->ip, sizeof(np->ip), "%.*s", uprec(ip, 63), ip);
+  usnprintf(np->ip, sizeof(np->ip), "%s", ip);
+  /* the lookup that let a host name in: its answer is the first dial's */
+  const hub_resolve_result_t *ok = state->addr_ok;
+  if (ok && ok->err == HUB_RESOLVE_OK && strcmp(ok->name, ip) == 0) {
+    memcpy(np->resolved, ok->addr, sizeof(np->resolved));
+    np->resolved_n = ok->n;
+    np->resolved_at = time(NULL);
+  }
   np->port = port;
   if (uuid && uuid[0]) usnprintf(np->uuid, sizeof(np->uuid), "%s", uuid);
   if (name && name[0]) usnprintf(np->friendly_name, sizeof(np->friendly_name), "%s", name);
@@ -1332,6 +1346,18 @@ bool hub_peer_add(hub_state_t *state, const char *ip_in, int port, const char *u
   state->config_dirty = true;
   hub_netid_peers_changed(state);
   return true;
+}
+
+bool hub_peer_add(hub_state_t *state, const char *ip, int port, const char *uuid,
+                  const char *name, const char *key_b64, const char **code, char *msg,
+                  size_t cap, const char **hint) {
+  return peer_add_do(state, ip, port, uuid, name, key_b64, code, msg, cap, hint, true);
+}
+
+bool hub_peer_add_check(hub_state_t *state, const char *ip, int port, const char *uuid,
+                        const char *name, const char *key_b64, const char **code, char *msg,
+                        size_t cap, const char **hint) {
+  return peer_add_do(state, ip, port, uuid, name, key_b64, code, msg, cap, hint, false);
 }
 
 /* 8-4-4-4-12 hex digits (a hub or bot uuid). */
@@ -1380,7 +1406,7 @@ bool hub_parse_uint(const char *s, unsigned long max, unsigned long *out) {
 /* hub_ip_acl_parse, the matcher and the list add/remove: hub_addr.c (2.5.5 H4). */
 
 bool check_ip_access_lists(hub_state_t *state, const char *ip) {
-    int verdict = hub_ip_acl_verdict(state, ip, false);
+    int verdict = hub_ip_acl_check(state, ip, false);   /* counts the entry's hit */
     if (verdict == 0) return true;
     hub_log_warning("[ACCESS_CONTROL] IP %s denied (%s)\n", ip,
             verdict == 1 ? "denylist" : "not in allowlist");
@@ -2453,7 +2479,11 @@ bool hub_roster_p2_own(hub_state_t *state, p2_items_t *out) {
     if (!peer->uuid[0]) continue;
     o = 0;
     body[0] = '\0';
-    p2_body_add(body, cap, &o, peer->friendly_name[0] ? peer->friendly_name : peer->ip);
+    /* a host name is cut to the 63 bytes an older hub's field holds */
+    char label[64];
+    usnprintf(label, sizeof(label), "%.*s", uprec(peer->friendly_name[0] ? peer->friendly_name : peer->ip, 63),
+              peer->friendly_name[0] ? peer->friendly_name : peer->ip);
+    p2_body_add(body, cap, &o, label);
     p2_body_num(body, cap, &o, peer_is_linked(state, peer) ? 1 : 0);
     p2_body_num(body, cap, &o, p);
     hub_p2_items_set(out, 'l', peer->uuid, body); /* a uuid no id passes: not carried */
@@ -5692,7 +5722,7 @@ static int network_hubs(hub_state_t *state, int *up) {
 }
 
 /* bot|uuid|nick|online|ver|base|started|server|hub|hub_uuid|hub_name|ip|
- *     since|fp|seen|auth|auth_ts|mask|network|link|place|of|chans — every
+ *     since|fp|seen|mask|network|link|place|of|chans — every
  *     field the hub has for one bot.  started is the bot's own start
  *     (uptime), since its link to its hub; mask the stored h (also offline). */
 static void reply_bot(hub_state_t *state, reply_t *r, const bot_config_t *b) {
@@ -5753,10 +5783,6 @@ static void reply_bot(hub_state_t *state, reply_t *r, const bot_config_t *b) {
     reply_kv(r, "fp", fp);
   }
   reply_kvi(r, "seen", (long long)seen);
-  /* An active record is the authorization ("t" only stamps the record's
-   * sync time, the newest authorization or sync of it). */
-  reply_kvb(r, "auth", b->is_active);
-  if (b->last_sync_time > 0) reply_kvi(r, "auth_ts", (long long)b->last_sync_time);
 }
 
 /* Index of the configured peer `sel` names: its number in peer list
@@ -5792,8 +5818,10 @@ static void peer_key_fp(const hub_peer_config_t *p, char fp[KEY_FP_LEN + 1]) {
 }
 
 /* peer|n|uuid|name|ip|port|remote_ip|up|since|base|ver|started|bots|fp
- * [|bots_list|gossip]: since = the link's connect time while up, the time
- * it went down while down (absent: never up since this hub started). */
+ * [|bots_list|gossip][|named|resolved|resolved_at|resolve_err|resolve_err_at]:
+ * since = the link's connect time while up, the time it went down while down
+ * (absent: never up since this hub started).  named (show only): the address
+ * is a host name; resolved its last answer, resolve_err its last failure. */
 static void reply_peer(hub_state_t *state, reply_t *r, int i, bool detail) {
   hub_peer_config_t *p = &state->peers[i];
   hub_client_t *c = peer_client(state, p);
@@ -5804,7 +5832,27 @@ static void reply_peer(hub_state_t *state, reply_t *r, int i, bool detail) {
   if (p->friendly_name[0]) reply_kv(r, "name", p->friendly_name);
   reply_kv(r, "ip", p->ip);
   reply_kvi(r, "port", p->port);
-  if (p->remote_ip[0]) reply_kv(r, "remote_ip", p->remote_ip);
+  /* 2.5.6, a host name: where it was seen from shows in the list only when
+   * that is not one of the addresses the name resolved to */
+  bool seen_resolved = false;
+  for (int k = 0; !detail && k < p->resolved_n; k++)
+    seen_resolved = seen_resolved || strcmp(p->resolved[k], p->remote_ip) == 0;
+  if (p->remote_ip[0] && !seen_resolved) reply_kv(r, "remote_ip", p->remote_ip);
+  if (detail && hub_addr_is_name(p->ip)) {
+    reply_kvb(r, "named", true);
+    char list[HUB_RESOLVE_MAX * (HUB_IP_TEXT_MAX + 1)] = "";
+    size_t o = 0;
+    for (int k = 0; k < p->resolved_n; k++)
+      o += (size_t)usnprintf(list + o, sizeof(list) - o, "%s%s", k ? "," : "", p->resolved[k]);
+    if (list[0]) {
+      reply_kv(r, "resolved", list);
+      reply_kvi(r, "resolved_at", (long long)p->resolved_at);
+    }
+    if (p->resolve_err != HUB_RESOLVE_OK && p->resolve_err_at >= p->resolved_at) {
+      reply_kv(r, "resolve_err", hub_resolve_err_text(p->resolve_err));
+      reply_kvi(r, "resolve_err_at", (long long)p->resolve_err_at);
+    }
+  }
   reply_kvb(r, "up", c != NULL);
   if (c) reply_kvi(r, "since", (long long)c->connected_at);
   else if (p->link_down_at > 0) reply_kvi(r, "since", (long long)p->link_down_at);
@@ -6512,12 +6560,21 @@ static bool admin_peer_refs(hub_state_t *state, hub_client_t *client, const char
   return send_reply(state, client, &r);
 }
 
+static bool admin_hub_show(hub_state_t *state, hub_client_t *client);
+
+/* This hub named by its own uuid or name: `hub show <it>` is `hub show`. */
+static bool sel_is_self(const hub_state_t *state, const char *sel) {
+  return (state->hub_uuid[0] && strcmp(state->hub_uuid, sel) == 0) ||
+         (state->hub_friendly_name[0] && strcasecmp(state->hub_friendly_name, sel) == 0);
+}
+
 static bool admin_list_peers(hub_state_t *state, hub_client_t *client,
                              const char *sel) {
   reply_t r;
   reply_init(&r);
   if (sel && sel[0]) {
     int i = peer_find(state, sel);
+    if (i < 0 && sel_is_self(state, sel)) return admin_hub_show(state, client);
     if (i < 0) {
       char m[160];
       usnprintf(m, sizeof(m), "no hub #%.*s, and none with that uuid or name", uprec(sel, 40), sel);
@@ -7028,6 +7085,8 @@ static bool admin_list_acl(hub_state_t *state, hub_client_t *client) {
       reply_acl_size(&r, &l[i]);
       if (l[i].console) reply_kv(&r, "scope", "console");
       if (l[i].added > 0) reply_kvi(&r, "ts", (long long)l[i].added);
+      reply_kvi(&r, "hits", (long long)(l[i].hits > LLONG_MAX ? LLONG_MAX : l[i].hits));
+      if (l[i].hits) reply_kvi(&r, "last", (long long)l[i].last_hit);
     }
   }
   /* 2.5.5: the temporary blocks in force (rate limits and strikes; never
@@ -8008,8 +8067,15 @@ static bool admin_network(hub_state_t *state, hub_client_t *client, const char *
   int port = 0;
   if (!peer_payload_parse(bar + 1, ip, &port, uuid, name, key))
     return admin_err(state, client, "peer.usage", "network join needs a hub's address and port",
-                     "network join <netid> <ip> <port> <uuid> <name|-> <key>");
+                     "network join <netid> <ip|host> <port> <uuid> <name|-> <key>");
   const char *code = NULL, *hint = NULL;
+  if (!hub_peer_add_check(state, ip, port, uuid, name, key, &code, msg, sizeof(msg), &hint))
+    return admin_err(state, client, code, msg, hint);
+  {
+    /* 2.5.6: a host name is looked up first (the join runs again then) */
+    bool done = false;
+    if (!addr_lookup_gate(state, client, CMD_ADMIN_NETWORK, payload, ip, &done)) return done;
+  }
   if (!hub_peer_add(state, ip, port, uuid, name, key, &code, msg, sizeof(msg), &hint))
     return admin_err(state, client, code, msg, hint);
   /* the synced store goes: what the network holds replaces it on the first
@@ -8647,6 +8713,7 @@ static char admin_flag_needed(hub_state_t *state, const hub_user_record_t *me, i
     return mf_payload_mutates(cmd, payload) ? 'b' : 0;
   case CMD_ADMIN_ADD_PEER:        case CMD_ADMIN_DEL_PEER:
   case CMD_ADMIN_SET_PEER_PUBKEY: case CMD_ADMIN_SYNC_MESH:
+  case CMD_ADMIN_SET_PEER_ADDR:
   case CMD_ADMIN_SET_PUBKEY:      case CMD_ADMIN_REGEN_KEYS:
   case CMD_ADMIN_SET_HUB_NAME:    case CMD_ADMIN_SET_BIND_IP:
   case CMD_ADMIN_SET_BIND_PORT:   case CMD_ADMIN_SET_LOG_SIZE:
@@ -8952,6 +9019,123 @@ static bool admin_nick_chan(const char *payload, char nick[MAX_NICK], char chan[
   for (const char *p = nick; *p; p++)
     if ((unsigned char)*p <= 0x20 || *p == 0x7f) return false;
   return true;
+}
+
+/* 2.5.6: a hub add / network join naming a host name looks it up first.
+ * true = the caller goes on (an IP literal, or this is the re-run with the
+ * answer in state->addr_ok); false = *done holds what to return (queued: the
+ * console is answered when the lookup lands, or refused now). */
+static bool addr_lookup_gate(hub_state_t *state, hub_client_t *client, int cmd,
+                             const char *payload, const char *addr, bool *done) {
+  char canon[HUB_ADDR_MAX];
+  if (hub_addr_canon(addr, canon, sizeof(canon)) != HUB_ADDR_NAME) return true;
+  if (state->addr_ok && strcmp(state->addr_ok->name, canon) == 0) return true;
+  int slot = -1;
+  for (int i = 0; i < ADDR_WAIT_SLOTS && slot < 0; i++)
+    if (!state->addr_wait[i].active) slot = i;
+  uint64_t job = 0;
+  if (slot < 0 || strlen(payload) >= ADDR_WAIT_PAYLOAD || !(job = hub_resolve_start(canon))) {
+    *done = admin_err(state, client, "peer.lookup_busy",
+                      "too many host-name lookups at once", "try again in a moment");
+    return false;
+  }
+  state->addr_wait[slot].active = true;
+  state->addr_wait[slot].job = job;
+  state->addr_wait[slot].admin_fd = client->fd;
+  state->addr_wait[slot].admin_serial = client->conn_serial;
+  state->addr_wait[slot].cmd = cmd;
+  usnprintf(state->addr_wait[slot].payload, sizeof(state->addr_wait[slot].payload), "%s",
+            payload);
+  state->addr_wait[slot].deadline = time(NULL) + ADDR_WAIT_SECS;
+  *done = true;
+  return false;
+}
+
+static hub_client_t *addr_wait_admin(hub_state_t *state, int slot) {
+  for (int i = 0; state->addr_wait[slot].admin_fd >= 0 && i < state->client_count; i++) {
+    hub_client_t *c = state->clients[i];
+    if (c->internal && c->fd == state->addr_wait[slot].admin_fd &&
+        c->conn_serial == state->addr_wait[slot].admin_serial)
+      return c;
+  }
+  return NULL;
+}
+
+static void addr_wait_refuse(hub_state_t *state, int slot, const hub_resolve_result_t *res) {
+  hub_client_t *a = addr_wait_admin(state, slot);
+  state->addr_wait[slot].active = false;
+  if (!a) return;
+  char m[HUB_ADDR_MAX + 64];
+  usnprintf(m, sizeof(m), "%.*s: %s", uprec(res->name, HUB_ADDR_MAX - 1), res->name,
+            hub_resolve_err_text(res->err));
+  admin_err(state, a, "peer.lookup", m,
+            res->err == HUB_RESOLVE_NOHOST ? "check the name, or give the hub's IP address"
+                                           : "try again, or give the hub's IP address");
+}
+
+bool hub_addr_wait_answer(hub_state_t *state, const hub_resolve_result_t *res) {
+  int slot = -1;
+  for (int i = 0; i < ADDR_WAIT_SLOTS && slot < 0; i++)
+    if (state->addr_wait[i].active && state->addr_wait[i].job == res->id) slot = i;
+  if (slot < 0) return false;
+  if (res->err != HUB_RESOLVE_OK) {
+    hub_log_info("[PEER] %s: %s: %s\n",
+                 state->addr_wait[slot].cmd == CMD_ADMIN_SET_PEER_ADDR ? "hub set address"
+                                                                     : "hub add",
+                 res->name, hub_resolve_err_text(res->err));
+    addr_wait_refuse(state, slot, res);
+    return true;
+  }
+  hub_client_t *a = addr_wait_admin(state, slot);
+  state->addr_wait[slot].active = false;
+  if (!a) return true;
+  /* the command runs again, from the top (flags, freeze, every check) */
+  char payload[ADDR_WAIT_PAYLOAD];
+  usnprintf(payload, sizeof(payload), "%s", state->addr_wait[slot].payload);
+  state->addr_ok = res;
+  handle_admin_command(state, a, state->addr_wait[slot].cmd, payload, (int)strlen(payload));
+  state->addr_ok = NULL;
+  return true;
+}
+
+void hub_addr_wait_tick(hub_state_t *state, time_t now) {
+  for (int i = 0; i < ADDR_WAIT_SLOTS; i++) {
+    if (!state->addr_wait[i].active || now < state->addr_wait[i].deadline) continue;
+    /* The thread may still answer: that answer then matches no slot. */
+    hub_resolve_result_t res;
+    memset(&res, 0, sizeof(res));
+    res.err = HUB_RESOLVE_TIMEOUT;
+    char addr[256], uuid[64], name[64], key[128];
+    int port = 0;
+    const char *pl = state->addr_wait[i].payload;
+    if (state->addr_wait[i].cmd == CMD_ADMIN_SET_PEER_ADDR) {
+      /* <sel>|<addr>|<port>: the name is the second field */
+      const char *a = strchr(pl, '|'), *e = a ? strchr(a + 1, '|') : NULL;
+      if (e && (size_t)(e - a - 1) < sizeof(addr)) {
+        memcpy(addr, a + 1, (size_t)(e - a - 1));
+        addr[e - a - 1] = '\0';
+        hub_addr_canon(addr, res.name, sizeof(res.name));
+      }
+      addr_wait_refuse(state, i, &res);
+      continue;
+    }
+    if (state->addr_wait[i].cmd != CMD_ADMIN_ADD_PEER) {
+      const char *b = strchr(pl, '|');
+      b = b ? strchr(b + 1, '|') : NULL;
+      pl = b ? b + 1 : "";
+    }
+    if (peer_payload_parse(pl, addr, &port, uuid, name, key))
+      hub_addr_canon(addr, res.name, sizeof(res.name));
+    secure_wipe(key, sizeof(key));
+    addr_wait_refuse(state, i, &res);
+  }
+}
+
+void hub_addr_wait_forget(hub_state_t *state, const hub_client_t *c) {
+  for (int i = 0; i < ADDR_WAIT_SLOTS; i++)
+    if (state->addr_wait[i].active && state->addr_wait[i].admin_fd == c->fd &&
+        state->addr_wait[i].admin_serial == c->conn_serial)
+      state->addr_wait[i].active = false;
 }
 
 static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
@@ -9585,9 +9769,15 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
     int port = 0;
     if (!peer_payload_parse(payload, ip, &port, uuid, name, pubkey_b64))
       return admin_err(state, client, "peer.usage", "hub add needs an address and a port",
-                       "hub add <ip> <port> <uuid> <name|-> <key>");
+                       "hub add <ip|host> <port> <uuid> <name|-> <key>");
     {
       const char *code = NULL, *hint = NULL;
+      /* 2.5.6: a host name is checked, then looked up (answered later) */
+      bool done = false;
+      if (!hub_peer_add_check(state, ip, port, uuid, name, pubkey_b64, &code, msg, sizeof(msg),
+                              &hint))
+        return admin_err(state, client, code, msg, hint);
+      if (!addr_lookup_gate(state, client, cmd, payload, ip, &done)) return done;
       if (!hub_peer_add(state, ip, port, uuid, name, pubkey_b64, &code, msg, sizeof(msg),
                         &hint))
         return admin_err(state, client, code, msg, hint);
@@ -9712,6 +9902,109 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
     if (old_fp[0]) reply_kv(&r, "old", old_fp);
     reply_kv(&r, "value", fp);
     reply_kvb(&r, "relinked", relinked);
+    return send_reply(state, client, &r);
+  }
+
+  case CMD_ADMIN_SET_PEER_ADDR: {
+    /* "<#|uuid|name>|<ip|host>|<port|>" -- hub set <hub> address <ip|host>
+     * [<port>]: a linked hub that moved.  uuid, name and key stay; a host
+     * name must resolve first (the same gate as hub add); a link this hub
+     * dialled is dropped and the new address dialled at once. */
+    static const char usage[] = "hub set <#|uuid|name> address <ip|host> [<port>]";
+    char sel[64] = "", addr_in[HUB_ADDR_MAX + 3] = "", port_s[8] = "";
+    {
+      const char *a = payload ? strchr(payload, '|') : NULL;
+      const char *b = a ? strchr(a + 1, '|') : NULL;
+      size_t ls = a ? (size_t)(a - payload) : 0, la = b ? (size_t)(b - a - 1) : 0;
+      if (!b || strchr(b + 1, '|') || ls == 0 || ls >= sizeof(sel) || la == 0 ||
+          la >= sizeof(addr_in) || strlen(b + 1) >= sizeof(port_s))
+        return admin_err(state, client, "peer.usage", "say which hub and its new address", usage);
+      memcpy(sel, payload, ls);
+      memcpy(addr_in, a + 1, la);
+      usnprintf(port_s, sizeof(port_s), "%s", b + 1);
+    }
+    int pi = peer_find(state, sel);
+    if (pi < 0) {
+      usnprintf(msg, sizeof(msg), "no hub #%.*s, and none with that uuid or name", uprec(sel, 40), sel);
+      return admin_err(state, client, "peer.not_found", msg, "hub list");
+    }
+    size_t al = strlen(addr_in);
+    if (al > 2 && addr_in[0] == '[' && addr_in[al - 1] == ']') {   /* [v6] as typed */
+      memmove(addr_in, addr_in + 1, al - 2);
+      addr_in[al - 2] = '\0';
+    }
+    char addr[HUB_ADDR_MAX];
+    int kind = hub_addr_canon(addr_in, addr, sizeof(addr));
+    if (!kind) {
+      usnprintf(msg, sizeof(msg), "%.*s is not an IPv4 or IPv6 address or a host name",
+                uprec(addr_in, 64), addr_in);
+      return admin_err(state, client, "peer.bad_address", msg, usage);
+    }
+    unsigned long pv = (unsigned long)state->peers[pi].port;
+    if (port_s[0] && (!hub_parse_uint(port_s, 65535, &pv) || pv < 1))
+      return admin_err(state, client, "peer.bad_port", "port must be 1-65535", usage);
+    hub_peer_config_t *p = &state->peers[pi];
+    char old_hp[HUB_HOSTPORT_MAX], new_hp[HUB_HOSTPORT_MAX];
+    hub_hostport_format(old_hp, sizeof(old_hp), p->ip, p->port);
+    hub_hostport_format(new_hp, sizeof(new_hp), addr, (long long)pv);
+    bool unchanged = strcmp(p->ip, addr) == 0 && p->port == (int)pv;
+    if (!unchanged) {
+      bool done = false;
+      if (kind == HUB_ADDR_NAME &&
+          !addr_lookup_gate(state, client, cmd, payload, addr, &done))
+        return done;
+      usnprintf(p->ip, sizeof(p->ip), "%s", addr);
+      p->port = (int)pv;
+      memset(p->resolved, 0, sizeof(p->resolved));
+      p->resolved_n = 0;
+      p->resolved_at = 0;
+      p->resolve_job = 0;      /* a lookup in flight for the old name is ignored */
+      p->resolve_err = 0;
+      p->resolve_err_at = 0;
+      p->dial_next = 0;
+      const hub_resolve_result_t *ok = state->addr_ok;
+      if (ok && ok->err == HUB_RESOLVE_OK && strcmp(ok->name, addr) == 0) {
+        memcpy(p->resolved, ok->addr, sizeof(p->resolved));
+        p->resolved_n = ok->n;
+        p->resolved_at = time(NULL);
+      }
+      state->config_dirty = true;
+      hub_log_info("[HUB] %s address set to %s (was %s) by %s\n",
+                   p->uuid[0] ? hub_who(state, 'h', p->uuid) : new_hp, new_hp, old_hp,
+                   hub_who_client(state, client));
+    }
+    char uuid[64], name[64];
+    usnprintf(uuid, sizeof(uuid), "%s", p->uuid);
+    usnprintf(name, sizeof(name), "%s", p->friendly_name);
+    /* A link (or a dial in flight) this hub made went to the old address:
+     * drop it.  A link the other hub dialled in does not use the address. */
+    bool relinked = false;
+    for (int k = 0; !unchanged && uuid[0] && k < state->client_count; k++) {
+      hub_client_t *c = state->clients[k];
+      if (c->type != CLIENT_HUB || strcmp(c->dial_uuid, uuid) != 0) continue;
+      relinked |= c->authenticated && !c->dialing;
+      hub_disconnect_client(state, c);
+      k = -1;                  /* the client table changed: look again */
+    }
+    if (!unchanged && !uuid[0]) {
+      hub_client_t *c = peer_client(state, p);
+      if (c) {
+        hub_disconnect_client(state, c);
+        relinked = true;
+      }
+    }
+    if (!unchanged) state->peers[pi].dial_now = true;
+    reply_t r;
+    reply_init(&r);
+    reply_ok(&r, "peer.set");
+    reply_kvi(&r, "n", pi + 1);
+    if (uuid[0]) reply_kv(&r, "uuid", uuid);
+    if (name[0]) reply_kv(&r, "name", name);
+    reply_kv(&r, "setting", "address");
+    reply_kv(&r, "old", old_hp);
+    reply_kv(&r, "value", new_hp);
+    reply_kvb(&r, "relinked", relinked);
+    if (unchanged) reply_kvb(&r, "unchanged", true);
     return send_reply(state, client, &r);
   }
 
@@ -10271,6 +10564,10 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
     }
     stats_timer(&r, "bansweep", BAN_SWEEP_INTERVAL, hub_bans_sweep_last(), now);
     stats_timer_due(&r, "cron", CRON_CHECK_SECS, hub_update_cron_next(), now);
+    {
+      time_t tidy = hub_update_tidy_due(state->executable_path);
+      if (tidy) stats_timer_due(&r, "tidy", HUB_UPGRADE_TIDY_SECS, tidy, now);
+    }
     for (int op = 0; op < 256; op++) {
       if (!st->rx_frames[op] && !st->tx_frames[op]) continue;
       char code[8];
@@ -12580,6 +12877,7 @@ static bool console_admin_op(int cmd) {
   case CMD_ADMIN_ADD_PEER:        case CMD_ADMIN_DEL_PEER:
   case CMD_ADMIN_PEER_REFS:
   case CMD_ADMIN_SET_PEER_PUBKEY: case CMD_ADMIN_SYNC_MESH:
+  case CMD_ADMIN_SET_PEER_ADDR:
   case CMD_ADMIN_GET_PUBKEY:      case CMD_ADMIN_SET_PUBKEY:
   case CMD_ADMIN_REGEN_KEYS:      case CMD_ADMIN_SET_HUB_NAME:
   case CMD_ADMIN_SET_BIND_IP:     case CMD_ADMIN_SET_BIND_PORT:
@@ -12642,6 +12940,7 @@ static bool hub_admin_cmd_mutates_config(int cmd) {
   case CMD_ADMIN_ADD_USERMASK:
   case CMD_ADMIN_DEL_USERMASK:
   case CMD_ADMIN_SET_PEER_PUBKEY:
+  case CMD_ADMIN_SET_PEER_ADDR:
   case CMD_ADMIN_SET_USERKEY:
   case CMD_ADMIN_USER_ACCESS:
   case CMD_ADMIN_CHAN_MODE:   /* the changing forms only: mf_payload_mutates */
@@ -15863,6 +16162,9 @@ static void upgrade_plan_preview(hub_state_t *state, const char *payload,
 static void hub_cron_tick(hub_state_t *state) {
   hub_update_cron_set(hub_cron_wanted(state, 'h', state->hub_uuid));
   if (hub_update_cron_tick(state->executable_path)) state->tree_dirty = true;
+  /* leftovers of an upgrade: gone HUB_UPGRADE_TIDY_SECS after it, never mid-run */
+  hub_update_tidy_tick(state->executable_path,
+                       state->upgrade.active || state->plan.active || state->splan.active);
   for (int i = 0; i < state->client_count; i++) {
     hub_client_t *c = state->clients[i];
     if (c->type != CLIENT_BOT || !c->authenticated || c->retiring || !c->bot_version[0]) continue;
@@ -18605,7 +18907,7 @@ void hub_console_ssh_failed(hub_state_t *state, const char *ip) {
 /* The connection from `ip` just sniffed as SSH: the console scope of the ACL
  * (D27), then the SSH block and connect window.  False = close it. */
 bool hub_console_ssh_admit(hub_state_t *state, const char *ip) {
-  if (!hub_ip_acl_permits_console(state, ip)) {
+  if (hub_ip_acl_check(state, ip, true) != 0) {   /* counts the entry's hit */
     hub_log_warning("[ACCESS_CONTROL] SSH from %s refused (console scope of the "
                     "allow/deny lists)\n", ip);
     return false;

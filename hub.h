@@ -22,6 +22,7 @@
 
 #include "pool_rec.h"   /* N| / S| server pool records (shared with ircbot) */
 #include "hub_addr.h"   /* IP literals, [v6]:port text (2.5.5 H4) */
+#include "hub_resolve.h" /* peer host-name lookups (2.5.6) */
 
 /* A non-blocking call with nothing to do.  POSIX lets EAGAIN and EWOULDBLOCK
  * differ; where they are one value (Linux) testing both trips -Wlogical-op. */
@@ -81,6 +82,22 @@ static inline bool fd_isset(int fd, const fd_set *set) {
  * request-id channel requests; 2.5.6 to 2.5.5: every hub carries presence
  * detail (G1, caps d) and the network id, every bot sends IRC_LINK field 5. */
 #define MESH_MIN_VERSION "2.5.5"
+/* Config version line (docs/plans/2026-12-06_config_version_plan.md): every
+ * .irchub.cnf starts "cv|<product>|<writer>|<min_reader>" and config_load checks it
+ * before any line is parsed.  CFG_READ_FLOOR is the oldest writer this build
+ * reads: the newest MIN_FROM floor below HUB_VERSION, raised with every legacy
+ * removal.  CFG_MIN_READER goes into every config this build writes and never
+ * exceeds CFG_READ_FLOOR, so a build an upgrade fails back to reads it.
+ * CFG_VERSION_LINE_SINCE: the first version that writes the line; a config
+ * without one predates it and is refused once the floor reaches it. */
+#define CFG_READ_FLOOR "2.5.5"
+#define CFG_MIN_READER "2.5.5"
+#define CFG_VERSION_LINE_SINCE "2.5.6"
+#define CFG_VERSION_MAX 15  /* "NNNNN.NNNNN.NNN" */
+/* The line's first field: a config of the other program (renamed or copied)
+ * is refused before anything in it is read or written. */
+#define CFG_PRODUCT "irchub"
+#define CFG_PRODUCT_MAX 6
 #define KEY_FP_LEN 19              /* "ab12:cd34:ef56:7890" */
 #define HUB_PID_FILE ".irchub.pid"
 #define HUB_PASS_FILE ".irchub.pass"
@@ -232,6 +249,11 @@ static inline bool fd_isset(int fd, const fd_set *set) {
 /* Retained previous binary/config, kept (not deleted) after an upgrade so
  * CMD_UPGRADE_ABORT can put this hub back. */
 #define HUB_UPGRADE_PREV_SUFFIX ".prev"
+/* How long an upgrade's leftovers stay (<exe>.prev, .irchub.cnf.prev — what
+ * upgrade abort and the failback restore — and any .upgrade.stage.old.*): from
+ * the newest of them, then hub_update_tidy_tick removes them once no upgrade is
+ * running here.  Shown in hub stats as the "tidy" timer while any exists. */
+#define HUB_UPGRADE_TIDY_SECS (7 * 86400)
 /* The upgrade script's startup watchdog: how long the new build's daemon has
  * to be up and alive before the script keeps it (see write_upgrade_script). */
 #define UPGRADE_WATCH_SECS 20
@@ -671,6 +693,10 @@ static inline bool fd_isset(int fd, const fd_set *set) {
  * the presence 'b' item's 10th field): maxperhost counts bots of one source
  * as one host (server order plan §12). */
 #define CMD_BOT_IRC_SRC        0xA4
+/* CMD_ADMIN_SET_PEER_ADDR "<#|uuid|name>|<ip|host>|<port|>" (console -> its
+ * own hub, 2.5.6): a linked hub's address; an empty port keeps the current
+ * one.  Answered with peer.set setting=address. */
+#define CMD_ADMIN_SET_PEER_ADDR 0xA5
 #define NETID_HEX_LEN          32    /* 16 random bytes                          */
 #define NETID_SEAL_HOLD        300   /* s every peer agreed, nothing changed     */
 #define MAX_KNOWN_HUBS         64    /* the known-hub set (fp of each hub key)   */
@@ -678,6 +704,9 @@ static inline bool fd_isset(int fd, const fd_set *set) {
 #define KNOWN_HUB_RESTAMP      (6 * 3600)  /* each hub re-announces its set     */
 #define BOT_MOVE_WAIT          15    /* s the console waits for the home hub     */
 #define BOT_MOVE_SLOTS         8     /* remote moves in flight on one hub        */
+#define ADDR_WAIT_SLOTS        4     /* console hub adds waiting on a lookup     */
+#define ADDR_WAIT_PAYLOAD      768   /* their payload, "join|" + netid + hub add  */
+#define ADDR_WAIT_SECS         30    /* longest a console waits for one lookup   */
 #define BOT_MOVE_ANS_MAX       2048  /* reply text carried back                  */
 #define REBALANCE_WAVE_MAX     5     /* bots moved at once (and <= a quarter)   */
 #define REBALANCE_WAVE_WAIT    120   /* s a wave may take before the next      */
@@ -1288,6 +1317,7 @@ typedef struct { int rep; int live; } global_ban_slot_t;
     (size_t)REVOKE_RECORDS_MAX                     + \
     (size_t)MAX_BANS_TOTAL       * BU_LINE_MAX     + \
     (size_t)2 * MAX_IP_ACL_ENTRIES * IP_ACK_LINE_MAX + \
+    (size_t)2 * MAX_IP_ACL_ENTRIES * IP_ACL_HIT_LINE_MAX + \
     (size_t)MAX_PEERS            * 512 )
 #define HUB_CONFIG_PER_BOT_MAX ((size_t)MAX_BOT_ENTRIES * 1100)
 
@@ -1710,6 +1740,7 @@ typedef struct {
 #define IP_ACL_PATTERN_MAX 44          /* canonical: 39-char IPv6 + "/128" + NUL */
 #define IP_ACL_INPUT_MAX   50          /* typed / loaded: 45-char IPv6 text + "/128" + NUL */
 #define IP_ACK_LINE_MAX    72          /* xc|<pattern>|<20-char ts>\n + NUL */
+#define IP_ACL_HIT_LINE_MAX 96         /* ah|xc|<pattern>|<20-char ts>|<20-digit hits>\n + NUL */
 typedef struct {
   char     pattern[IP_ACL_PATTERN_MAX];
   uint8_t  net[16];          /* network bytes, host bits cleared */
@@ -1717,10 +1748,17 @@ typedef struct {
   int      prefix;           /* 0..32 (AF_INET) or 0..128 (AF_INET6) */
   time_t   added;
   bool     console;          /* D27: applies only once the first bytes say SSH */
+  /* 2.5.6: the last connection this entry decided and how many it decided
+   * (acl list LAST HIT / HITS).  Kept in memory; written (ah| lines) with
+   * the next config write, at the latest on a graceful shutdown. */
+  time_t   last_hit;
+  unsigned long long hits;
 } hub_ip_acl_t;
 
 typedef struct {
-  char ip[64];              // Configured/advertised IP
+  /* The address as configured: an IP literal (canonical text) or, since
+   * 2.5.6, a lowercase host name (hub_addr_canon), looked up per dial. */
+  char ip[HUB_ADDR_MAX];
   int port;
   char uuid[64];            // Remote peer's UUID
   char friendly_name[64];   // Remote peer's friendly name
@@ -1753,6 +1791,20 @@ typedef struct {
   char net_id[NETID_HEX_LEN + 1];
   char net_flag;            /* 'P' / 'S' / 0 */
   bool net_bad;
+  /* 2.5.6, a host-name address only (volatile): the lookup in flight for
+   * the next dial (0 = none), the last good answer (hub show's resolved
+   * row, ip_known) and the last failure.  dial_next rotates the dial
+   * through the answer's addresses, one per attempt. */
+  uint64_t resolve_job;
+  char     resolved[HUB_RESOLVE_MAX][HUB_IP_TEXT_MAX];
+  int      resolved_n;
+  time_t   resolved_at;
+  int      resolve_err;     /* HUB_RESOLVE_*, of the last lookup */
+  time_t   resolve_err_at;
+  unsigned dial_next;
+  /* hub set <hub> address (volatile): dial at the next hub_check_peers, not
+   * at the next PEER_RECONNECT_INTERVAL round. */
+  bool     dial_now;
 } hub_peer_config_t;
 
 /* One entry of the known-hub set: the fingerprint (hl| form) of a hub key
@@ -2514,6 +2566,19 @@ typedef struct {
     uint64_t admin_serial;
     time_t   deadline;
   } bot_move_wait[BOT_MOVE_SLOTS];
+  /* 2.5.6: a hub add / network join naming a host name, waiting on its
+   * lookup; the command runs again (addr_ok set) when the answer lands. */
+  struct {
+    bool     active;
+    uint64_t job;
+    int      admin_fd;
+    uint64_t admin_serial;
+    int      cmd;
+    char     payload[ADDR_WAIT_PAYLOAD];
+    time_t   deadline;
+  } addr_wait[ADDR_WAIT_SLOTS];
+  /* the finished lookup a re-run hub add / network join may use, else NULL */
+  const hub_resolve_result_t *addr_ok;
   hub_rollcall_t rollcalls[MAX_ROLLCALLS];
   /* The upgrade start waiting on its roll call (one at a time); the console
    * is answered when the roll call ends. */
@@ -2613,6 +2678,9 @@ typedef struct {
   hub_ip_acl_t ip_deny[MAX_IP_ACL_ENTRIES];
   int ip_deny_count;
   bool ip_acl_changed;
+  /* 2.5.6: an entry's hits changed since the config was last written; the
+   * graceful shutdown writes it then (never on the hit path). */
+  bool acl_hits_dirty;
 
   hub_conn_cfg_t conn_cfg;               /* hub set ssh / hub set conn      */
   ssh_ip_t       ssh_ips[MAX_SSH_IPS];   /* D26: SSH-only failure table     */
@@ -2742,6 +2810,10 @@ void hub_log_at(int level, const char *format, ...)
     do { if (hub_log_on(LOG_DEBUG)) hub_log_at(LOG_DEBUG, "[DEBUG] " __VA_ARGS__); } while(0)
 
 bool hub_config_load(hub_state_t *state, const char *password);
+/* The last version-line refusal, one line naming the file, the reason and the
+ * binary's and the config's product + version; "" if the load was not
+ * refused by it (-selftest / -id print it). */
+const char *hub_config_refusal(void);
 void hub_config_write(hub_state_t *state);
 unsigned long hub_config_saves(void);
 /* hub_config_write() is a no-op while this is set (-selftest). */
@@ -2899,6 +2971,11 @@ bool hub_ip_acl_parse(const char *in, hub_ip_acl_t *out);
 /* 0 = permitted, 1 = on the denylist, 2 = not on a non-empty allowlist, over
  * the entries of one scope (console or not) of the client's family. */
 int hub_ip_acl_verdict(const hub_state_t *state, const char *ip, bool console);
+/* hub_ip_acl_verdict for a connection being decided (2.5.6): the entry that
+ * decided it (the deny entry that matched, or the allow entry that let it
+ * in) takes a hit -- last_hit, hits, acl_hits_dirty.  Only the accept-time
+ * check and the console admission call it. */
+int hub_ip_acl_check(hub_state_t *state, const char *ip, bool console);
 /* Entries of one scope in a list. */
 int hub_ip_acl_scope_count(const hub_ip_acl_t *list, int count, bool console);
 /* Strict unsigned decimal for admin numeric fields (indices, days, ports):
@@ -2918,6 +2995,17 @@ bool hub_peer_key_decode(const char *b64, unsigned char key[COMBINED_KEY_LEN]);
 bool hub_peer_add(hub_state_t *state, const char *ip, int port, const char *uuid,
                   const char *name, const char *key_b64, const char **code, char *msg,
                   size_t cap, const char **hint);
+/* hub_peer_add's checks alone (nothing added): what a hub add naming a host
+ * name passes before its lookup is queued. */
+bool hub_peer_add_check(hub_state_t *state, const char *ip, int port, const char *uuid,
+                        const char *name, const char *key_b64, const char **code, char *msg,
+                        size_t cap, const char **hint);
+/* 2.5.6 hub add / network join by host name: res answers a waiting console
+ * command (true; it runs again with the answer, or is refused), else false.
+ * The tick refuses the ones past ADDR_WAIT_SECS; forget drops a console's. */
+bool hub_addr_wait_answer(hub_state_t *state, const hub_resolve_result_t *res);
+void hub_addr_wait_tick(hub_state_t *state, time_t now);
+void hub_addr_wait_forget(hub_state_t *state, const hub_client_t *c);
 /* "8-4-4-4-12" hex: the shape of every node and user uuid. */
 bool hub_uuid_shape(const char *u);
 /* Log labels (any log line naming a node or user by uuid names it too):
@@ -3419,6 +3507,8 @@ bool hub_update_rollback(hub_state_t *state, const char *reason);
 void hub_update_failback_confirm(void);
 const char *hub_update_cron_status(void);
 time_t hub_update_cron_next(void); /* hub stats: when it looks at its line next */
+time_t hub_update_tidy_due(const char *exe);  /* 0: nothing to tidy */
+bool hub_update_tidy_tick(const char *exe, bool busy);
 void hub_update_cron_set(bool on);
 bool hub_update_cron_tick(const char *exe);
 bool hub_update_install_in_progress(void);

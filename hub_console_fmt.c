@@ -630,7 +630,11 @@ typedef struct {
   int          badge;  /* column holding a status glyph, -1 = none */
   int          title;  /* column that names the object (cards) */
   int          l2_at;  /* stacked: line 2 starts under this column */
+  int          shrink; /* the UUID column: cut to fit one line, -1 = none */
 } tbl_t;
+
+/* A UUID cut to fit is never shorter than 5 + ellipsis + 5. */
+#define TBL_UUID_KEEP_MIN 10
 
 static void tbl_init(tbl_t *t, const col_t *cols, int nc, int badge, int title, int l2_at) {
   memset(t, 0, sizeof(*t));
@@ -640,6 +644,9 @@ static void tbl_init(tbl_t *t, const col_t *cols, int nc, int badge, int title, 
   t->badge = badge;
   t->title = title;
   t->l2_at = l2_at;
+  t->shrink = -1;
+  for (int c = 0; c < nc; c++)
+    if (!strcmp(cols[c].head, "UUID")) t->shrink = c;
 }
 
 /* Append a row; cells are copied (NULL or "" become the dash). */
@@ -742,6 +749,48 @@ static void tbl_render(const fmt_ctx_t *ctx, flines_t *out, const tbl_t *t) {
       if (cw > w[c]) w[c] = cw;
     }
   }
+  /* Too wide for one line: cut every UUID to the same head…tail shape, only
+   * as far as the line needs; if even the shortest cut does not fit, the
+   * table stacks with UUIDs whole.  show commands always print them whole. */
+  int ncell = t->nr * t->nc;
+  char **cv = calloc((size_t)(ncell ? ncell : 1), sizeof(char *));
+  char **cut = calloc((size_t)(t->nr ? t->nr : 1), sizeof(char *));
+  if (!cv || !cut) {
+    free(cv);
+    free(cut);
+    free(w);
+    free(heads);
+    return;
+  }
+  for (int i = 0; i < ncell; i++) cv[i] = t->cells[i];
+  int s = t->shrink;
+  int need = tbl_line_width(t, w, 0, t->indent) - W;
+  const char *ell = GL(G_ELL);
+  int ew = console_str_width(ell);
+  if (s >= 0 && need > 0 && W >= CONSOLE_WIDTH_MIN && w[s] - need >= TBL_UUID_KEEP_MIN + ew) {
+    int keep = w[s] - need - ew, hd = (keep + 1) / 2, tl = keep - hd;
+    int nw = console_str_width(t->cols[s].head);
+    for (int r = 0; r < t->nr; r++) {
+      const char *u = t->cells[r * t->nc + s];
+      size_t ul = strlen(u);
+      bool ascii = true;
+      for (size_t i = 0; i < ul; i++) ascii &= (unsigned char)u[i] < 0x80;
+      if (ascii && (int)ul > keep + ew) {
+        size_t el = strlen(ell);
+        cut[r] = malloc((size_t)hd + el + (size_t)tl + 1);
+        if (cut[r]) {
+          memcpy(cut[r], u, (size_t)hd);
+          memcpy(cut[r] + hd, ell, el);
+          memcpy(cut[r] + hd + el, u + ul - tl, (size_t)tl);
+          cut[r][(size_t)hd + el + (size_t)tl] = '\0';
+          cv[r * t->nc + s] = cut[r];
+        }
+      }
+      int cw = console_str_width(cv[r * t->nc + s]);
+      if (cw > nw) nw = cw;
+    }
+    w[s] = nw;
+  }
   sb_t b = {0};
   int wide = tbl_line_width(t, w, 0, t->indent);
   int l2x = tbl_x_of(t, w, t->l2_at);
@@ -752,7 +801,7 @@ static void tbl_render(const fmt_ctx_t *ctx, flines_t *out, const tbl_t *t) {
     tbl_put(t, &b, w, 0, t->indent, heads);
     sb_emit(&b, out, RL_HEAD);
     for (int r = 0; r < t->nr; r++) {
-      tbl_put(t, &b, w, 0, t->indent, (const char *const *)&t->cells[r * t->nc]);
+      tbl_put(t, &b, w, 0, t->indent, (const char *const *)&cv[r * t->nc]);
       sb_emit(&b, out, t->roles[r]);
     }
   } else if (W >= CONSOLE_WIDTH_MIN && st1 <= W && st2 <= W) {
@@ -761,9 +810,9 @@ static void tbl_render(const fmt_ctx_t *ctx, flines_t *out, const tbl_t *t) {
     tbl_put(t, &b, w, 2, l2x, heads);
     sb_emit(&b, out, RL_HEAD);
     for (int r = 0; r < t->nr; r++) {
-      tbl_put(t, &b, w, 1, t->indent, (const char *const *)&t->cells[r * t->nc]);
+      tbl_put(t, &b, w, 1, t->indent, (const char *const *)&cv[r * t->nc]);
       sb_emit(&b, out, t->roles[r]);
-      tbl_put(t, &b, w, 2, l2x, (const char *const *)&t->cells[r * t->nc]);
+      tbl_put(t, &b, w, 2, l2x, (const char *const *)&cv[r * t->nc]);
       sb_emit(&b, out, t->roles[r] == RL_NORMAL ? RL_NORMAL : t->roles[r]);
     }
   } else {
@@ -779,7 +828,7 @@ static void tbl_render(const fmt_ctx_t *ctx, flines_t *out, const tbl_t *t) {
         lw = console_str_width(low[c]);
     }
     for (int r = 0; r < t->nr; r++) {
-      char **cells = &t->cells[r * t->nc];
+      char **cells = &cv[r * t->nc];
       sb_reset(&b);
       if (t->badge >= 0) {
         sb_add(&b, cells[t->badge]);
@@ -795,6 +844,9 @@ static void tbl_render(const fmt_ctx_t *ctx, flines_t *out, const tbl_t *t) {
     }
   }
   sb_free(&b);
+  for (int r = 0; r < t->nr; r++) free(cut[r]);
+  free(cut);
+  free(cv);
   free(w);
   free(heads);
 }
@@ -919,10 +971,10 @@ static void render_bot_list(const fmt_ctx_t *ctx, const creply_t *rep, flines_t 
   static const col_t cols[] = {
     {"", 'L', 1}, {"NICK", 'L', 1}, {"UUID", 'L', 1}, {"VERSION", 'L', 1},
     {"CODE", 'L', 1}, {"UPTIME", 'L', 1}, {"CRON", 'L', 1}, {"SERVER", 'L', 2}, {"HUB", 'L', 2},
-    {"ADDRESS", 'L', 2}, {"SINCE", 'L', 2}, {"KEY", 'L', 2}, {"AUTH", 'L', 2},
+    {"ADDRESS", 'L', 2}, {"SINCE", 'L', 2},
     {"LAST SEEN", 'L', 1}};
   tbl_t t;
-  tbl_init(&t, cols, 14, 0, 1, 1);
+  tbl_init(&t, cols, 12, 0, 1, 1);
   int here = 0, via = 0;
   /* version and code-base breakdowns, in first-seen order then sorted */
   char vers[64][24];
@@ -936,10 +988,9 @@ static void render_bot_list(const fmt_ctx_t *ctx, const creply_t *rep, flines_t 
     bot_last_seen(ctx, r, seen, sizeof(seen));
     char cron[16];
     cron_word(r, cron, sizeof(cron));
-    const char *cells[14] = {
+    const char *cells[12] = {
       on ? GL(G_ON) : GL(G_OFF), rv(r, "nick"), rv(r, "uuid"), rv(r, "ver"), rv(r, "base"),
-      up, cron, rv(r, "server"), rv(r, "hub_name"), rv(r, "ip"), since,
-      rvs(r, "fp") ? rv(r, "fp") : "(no key)", rvb(r, "auth") ? "yes" : "no", seen};
+      up, cron, rv(r, "server"), rv(r, "hub_name"), rv(r, "ip"), since, seen};
     tbl_row(ctx, &t, on ? RL_NORMAL : RL_DIM, on ? "online" : "offline", cells);
     if (on) {
       const char *hub = rv(r, "hub");
@@ -1106,19 +1157,10 @@ static void render_bot_show(const fmt_ctx_t *ctx, const creply_t *rep, flines_t 
   } else {
     fmt_card_line(ctx, out, L, "hub", "not connected to any hub", RL_DIM);
   }
-  fmt_card_line(ctx, out, L, "key", rvs(r, "fp") ? rv(r, "fp") : "(no key)", RL_NORMAL);
+  fmt_card_line(ctx, out, L, "fingerprint", rvs(r, "fp") ? rv(r, "fp") : "(no key)", RL_NORMAL);
   if (rvs(r, "cron")) fmt_card_line(ctx, out, L, "cron", rv(r, "cron"), RL_NORMAL);
   bot_last_seen(ctx, r, v, sizeof(v));
   fmt_card_line(ctx, out, L, "last seen", v, RL_NORMAL);
-  if (rvb(r, "auth") && rvi(r, "auth_ts", 0) > 0) {
-    fmt_when(rvi(r, "auth_ts", 0), ctx->now, a, sizeof(a));
-    usnprintf(v, sizeof(v), "yes %s %s", GL(G_DOT), a);
-  } else if (rvb(r, "auth")) {
-    usnprintf(v, sizeof(v), "yes");
-  } else {
-    usnprintf(v, sizeof(v), "no");
-  }
-  fmt_card_line(ctx, out, L, "authorized", v, RL_NORMAL);
   if (u) {
     fmt_when(rvi(u, "started", 0), ctx->now, a, sizeof(a));
     usnprintf(v, sizeof(v), "run %s: %s %s %s %s (started %s)", rv(u, "id") ? rv(u, "id") : "?",
@@ -1128,7 +1170,7 @@ static void render_bot_show(const fmt_ctx_t *ctx, const creply_t *rep, flines_t 
   }
   static const char *const known[] = {"uuid", "nick", "online", "ver", "base", "started",
                                       "server", "hub", "hub_uuid", "hub_name", "ip", "since",
-                                      "fp", "seen", "auth", "auth_ts", "mask", "network",
+                                      "fp", "seen", "mask", "network",
                                       "link", "place", "of", "chans", "cron", NULL};
   unknown_keys(ctx, out, r, known, L);
   if (rvs(r, "hub_uuid")) fmt_card_line(ctx, out, L, "hub uuid", rv(r, "hub_uuid"), RL_DIM);
@@ -1250,11 +1292,11 @@ static void render_peer_refs(const fmt_ctx_t *ctx, const creply_t *rep, flines_t
   usnprintf(title, sizeof(title), "Hub %s", tn);
   usnprintf(v, sizeof(v), "%s link %s", GL(rvb(t, "up") ? G_ON : G_ERR), rvb(t, "up") ? "up" : "down");
   fmt_title(ctx, out, title, v);
-  const int L = 8;
+  const int L = 12;
   fmt_card_line(ctx, out, L, "uuid", rvs(t, "uuid") ? rv(t, "uuid") : GL(G_DASH), RL_NORMAL);
   addr_of(t, v, sizeof(v));
   fmt_card_line(ctx, out, L, "address", v, RL_NORMAL);
-  fmt_card_line(ctx, out, L, "key", rvs(t, "fp") ? rv(t, "fp") : "(no key)", RL_NORMAL);
+  fmt_card_line(ctx, out, L, "fingerprint", rvs(t, "fp") ? rv(t, "fp") : "(no key)", RL_NORMAL);
 
   int hrefs = 0, hunrep = 0, brefs = 0, bunrep = 0;
   for (int i = 0; i < rep->n; i++) {
@@ -1705,9 +1747,9 @@ static void render_peer_list(const fmt_ctx_t *ctx, const creply_t *rep, flines_t
   static const col_t cols[] = {
     {"#", 'R', 1}, {"NAME", 'L', 1}, {"ADDRESS", 'L', 1}, {"UUID", 'L', 2}, {"CODE", 'L', 2},
     {"VERSION", 'L', 2}, {"UPTIME", 'L', 2}, {"CRON", 'L', 1}, {"BOTS", 'R', 1}, {"LINK", 'L', 1},
-    {"KEY", 'L', 1}, {"FROM", 'L', 2}};
+    {"FROM", 'L', 2}};
   tbl_t t;
-  tbl_init(&t, cols, 12, -1, 1, 1);
+  tbl_init(&t, cols, 11, -1, 1, 1);
   int peers = 0;
   /* The hub this console is on: first, in the same columns, its LINK saying so. */
   for (int i = 0; i < rep->n; i++) {
@@ -1721,8 +1763,8 @@ static void render_peer_list(const fmt_ctx_t *ctx, const creply_t *rep, flines_t
     usnprintf(link, sizeof(link), "%s this hub", GL(G_DOT));
     span_since(ctx, rvi(r, "started", 0), upt, sizeof(upt));
     cron_word(r, cron, sizeof(cron));
-    const char *cells[12] = {"", peer_name(r), addr, rv(r, "uuid"), rv(r, "base"), rv(r, "ver"),
-                             upt, cron, bots, link, rv(r, "fp"), NULL};
+    const char *cells[11] = {"", peer_name(r), addr, rv(r, "uuid"), rv(r, "base"), rv(r, "ver"),
+                             upt, cron, bots, link, NULL};
     tbl_row(ctx, &t, RL_NORMAL, "self", cells);
     break;
   }
@@ -1730,7 +1772,7 @@ static void render_peer_list(const fmt_ctx_t *ctx, const creply_t *rep, flines_t
     const crec_t *r = &rep->r[i];
     if (strcmp(r->type, "peer")) continue;
     peers++;
-    char nn[16], addr[96], bots[16], link[96], upt[32];
+    char nn[16], addr[HUB_HOSTPORT_MAX], bots[16], link[96], upt[32];
     usnprintf(nn, sizeof(nn), "%lld", rvi(r, "n", 0));
     addr_of(r, addr, sizeof(addr));
     if (rv(r, "bots")) usnprintf(bots, sizeof(bots), "%lld", rvi(r, "bots", 0));
@@ -1741,15 +1783,15 @@ static void render_peer_list(const fmt_ctx_t *ctx, const creply_t *rep, flines_t
                            ? rv(r, "remote_ip") : NULL;
     char cron[16];
     cron_word(r, cron, sizeof(cron));
-    const char *cells[12] = {nn, rvs(r, "name"), addr, rv(r, "uuid"), rv(r, "base"),
-                             rv(r, "ver"), upt, cron, bots, link, rv(r, "fp"), from};
+    const char *cells[11] = {nn, rvs(r, "name"), addr, rv(r, "uuid"), rv(r, "base"),
+                             rv(r, "ver"), upt, cron, bots, link, from};
     tbl_row(ctx, &t, rvb(r, "up") ? RL_NORMAL : RL_WARN, rvb(r, "up") ? "up" : "down", cells);
   }
   if (t.nr) tbl_render(ctx, out, &t);
   tbl_free(&t);
   if (!peers)
     empty_note(out, "no other hubs linked: this hub runs alone",
-               "hub add <ip> <port> <uuid> <name|-> <key>");
+               "hub add <ip|host> <port> <uuid> <name|-> <key>");
   if (!conf) return;
   flines_add(out, RL_NORMAL, "");
   render_mesh(ctx, rep, out);
@@ -1820,6 +1862,27 @@ static void render_peer_show(const fmt_ctx_t *ctx, const creply_t *rep, flines_t
   else
     usnprintf(v, sizeof(v), "%s (configured)", a);
   fmt_card_line(ctx, out, L, "address", v, RL_NORMAL);
+  /* 2.5.6: a host name's last lookup (looked up again on every dial) */
+  if (rvb(r, "named")) {
+    char w[48];
+    const char *res = rvs(r, "resolved");
+    if (res) {
+      sb_t q = {0};
+      for (const char *p = res; *p; p++) sb_add(&q, *p == ',' ? ", " : (char[2]){*p, 0});
+      fmt_when(rvi(r, "resolved_at", 0), ctx->now, w, sizeof(w));
+      usnprintf(v, sizeof(v), "%s %s %s", q.p, GL(G_DOT), w);
+      sb_free(&q);
+      fmt_card_line(ctx, out, L, "resolved", v, RL_NORMAL);
+    }
+    if (rvs(r, "resolve_err")) {
+      fmt_when(rvi(r, "resolve_err_at", 0), ctx->now, w, sizeof(w));
+      usnprintf(v, sizeof(v), "%s %s %s", rv(r, "resolve_err"), GL(G_DOT), w);
+      fmt_card_line(ctx, out, L, res ? "" : "resolved", v, RL_WARN);
+    } else if (!res) {
+      fmt_card_line(ctx, out, L, "resolved", "not looked up yet (at the next connection attempt)",
+                    RL_DIM);
+    }
+  }
   sb_t s = {0};
   sb_add(&s, rvs(r, "ver") ? rv(r, "ver") : "unknown version");
   if (rvs(r, "base")) sb_addf(&s, " %s code %s", GL(G_DOT), rv(r, "base"));
@@ -1831,7 +1894,7 @@ static void render_peer_show(const fmt_ctx_t *ctx, const creply_t *rep, flines_t
   sb_reset(&s);
   /* the 88-character key on one unbroken line, as the self card (D10) */
   if (rvs(r, "key")) fmt_card_line(ctx, out, L, "public key", rv(r, "key"), RL_NORMAL);
-  fmt_card_line(ctx, out, L, "key", rvs(r, "fp") ? rv(r, "fp") : "(no key)", RL_NORMAL);
+  fmt_card_line(ctx, out, L, "fingerprint", rvs(r, "fp") ? rv(r, "fp") : "(no key)", RL_NORMAL);
   if (rvs(r, "net_id")) {
     bool sealed = rvs(r, "net_state") && strcmp(rv(r, "net_state"), "sealed") == 0;
     usnprintf(v, sizeof(v), "%s %s %s", rv(r, "net_id"), GL(G_DOT),
@@ -1882,7 +1945,8 @@ static void render_peer_show(const fmt_ctx_t *ctx, const creply_t *rep, flines_t
   static const char *const known[] = {"n", "uuid", "name", "ip", "port", "remote_ip", "up",
                                       "since", "base", "ver", "started", "bots", "fp",
                                       "bots_list", "gossip", "key", "net_id", "net_state",
-                                      NULL};
+                                      "named", "resolved", "resolved_at", "resolve_err",
+                                      "resolve_err_at", NULL};
   unknown_keys(ctx, out, r, known, L);
 }
 
@@ -1931,7 +1995,7 @@ static void render_hub_show(const fmt_ctx_t *ctx, const crec_t *h, flines_t *out
   }
   /* the 88-character key on one unbroken line (D10) */
   fmt_card_line(ctx, out, L, "public key", rvs(h, "key") ? rv(h, "key") : GL(G_DASH), RL_NORMAL);
-  fmt_card_line(ctx, out, L, "key", rvs(h, "fp") ? rv(h, "fp") : GL(G_DASH), RL_NORMAL);
+  fmt_card_line(ctx, out, L, "fingerprint", rvs(h, "fp") ? rv(h, "fp") : GL(G_DASH), RL_NORMAL);
   usnprintf(v, sizeof(v), "ssh-ed25519 %s", rvs(h, "ssh_fp") ? rv(h, "ssh_fp") : "?");
   fmt_card_line(ctx, out, L, "ssh host key", v, RL_NORMAL);
   if (rvs(h, "net_id")) { /* 2.5.5: sealed never changes; provisional waits on every hub */
@@ -2001,7 +2065,7 @@ static void render_hub_settings(const fmt_ctx_t *ctx, const crec_t *h, flines_t 
   tbl_render(ctx, out, &t);
   tbl_free(&t);
   line(out, RL_DIM, "  cron: each hub's keepalive crontab line (hub list CRON column); help hub set");
-  hint(out, "hub set ssh | hub set conn · hub set <#|uuid|name> key <key> · hub set cron <global|#|uuid|name> <on|off>");
+  hint(out, "hub set ssh | hub set conn · hub set <#|uuid|name> key <key> · hub set <#|uuid|name> address <ip|host> [<port>] · hub set cron <global|#|uuid|name> <on|off>");
 }
 
 /* hub set ssh / hub set conn: this hub's connection limits.  ok|hub.show with
@@ -2138,7 +2202,7 @@ static void render_hub_rekeyed(const fmt_ctx_t *ctx, const creply_t *rep, flines
   fmt_card_line(ctx, out, L, "new key", rvs(r, "key") ? rv(r, "key") : "?", RL_NORMAL);
   usnprintf(v, sizeof(v), "%s %s %s", rvs(r, "old_fp") ? rv(r, "old_fp") : GL(G_DASH), GL(G_ARROW),
            rvs(r, "fp") ? rv(r, "fp") : "?");
-  fmt_card_line(ctx, out, L, "key", v, RL_NORMAL);
+  fmt_card_line(ctx, out, L, "fingerprint", v, RL_NORMAL);
   usnprintf(v, sizeof(v), "now %s  (admins: ssh-keygen -R '[host]:%lld')",
            rvs(r, "ssh_fp") ? rv(r, "ssh_fp") : "?", rvi(r, "port", 0));
   fmt_card_line(ctx, out, L, "ssh host key", v, RL_NORMAL);
@@ -2227,7 +2291,7 @@ static const char *const OPNAME[256] = {
  [0x37] = "CMD_ADMIN_SET_BIND_IP", [0x38] = "CMD_ADMIN_LIST_ALLOWLIST",
  [0x39] = "CMD_ADMIN_ADD_ALLOWLIST", [0x3A] = "CMD_ADMIN_DEL_ALLOWLIST",
  [0x3B] = "CMD_ADMIN_LIST_DENYLIST", [0x3C] = "CMD_ADMIN_ADD_DENYLIST",
- [0x3D] = "CMD_ADMIN_DEL_DENYLIST", [0x9F] = "CMD_ADMIN_ACL_UNBLOCK", [0xA3] = "CMD_ADMIN_NETWORK", [0x3E] = "CMD_ADMIN_SET_HUB_NAME",
+ [0x3D] = "CMD_ADMIN_DEL_DENYLIST", [0x9F] = "CMD_ADMIN_ACL_UNBLOCK", [0xA3] = "CMD_ADMIN_NETWORK", [0xA5] = "CMD_ADMIN_SET_PEER_ADDR", [0x3E] = "CMD_ADMIN_SET_HUB_NAME",
  [0x3F] = "CMD_ADMIN_SET_BIND_PORT", [0x40] = "CMD_BOT_KEY_UPDATE",
  [0x41] = "CMD_ADMIN_SET_PURGE_DAYS", [0x42] = "CMD_PEER_REKEY_BOT",
  [0x43] = "CMD_ADMIN_SET_LOG_LEVEL", [0x44] = "CMD_ADMIN_SET_LOG_SIZE", [0x45] = "CMD_BOT_DELTA",
@@ -2311,7 +2375,7 @@ static void render_timers(const fmt_ctx_t *ctx, const creply_t *rep, const crec_
       {"peers", "hub reconnect"},     {"purge", "tombstone purge"},
       {"p2digest", "presence v2 digest"},
       {"p2record", "presence v2 record"}, {"bansweep", "ban expiry sweep"},
-      {"cron", "crontab line check"}};
+      {"cron", "crontab line check"}, {"tidy", "upgrade leftovers cleanup"}};
   static const col_t cols[] = {{"JOB", 'L', 1}, {"EVERY", 'R', 1}, {"NEXT RUN", 'R', 1}};
   tbl_t t;
   tbl_init(&t, cols, 3, -1, 1, 1);
@@ -2976,21 +3040,25 @@ static void render_acl_list(const fmt_ctx_t *ctx, const creply_t *rep, flines_t 
     const char *list = pass == 0 ? "allow" : "deny";
     fmt_title(ctx, out, pass == 0 ? "Allow" : "Deny",
               pass == 0 ? "only these addresses may connect" : "these addresses are refused");
-    static const col_t cols[] = {{"#", 'R', 1}, {"PATTERN", 'L', 1}, {"COVERS", 'L', 1},
-                                 {"SCOPE", 'L', 1}, {"ADDED", 'L', 1}, {"", 'L', 1}};
+    static const col_t cols[] = {{"#", 'R', 1},        {"PATTERN", 'L', 1}, {"COVERS", 'L', 1},
+                                 {"SCOPE", 'L', 1},    {"ADDED", 'L', 1},   {"LAST HIT", 'L', 1},
+                                 {"HITS", 'R', 1},     {"", 'L', 1}};
     tbl_t t;
-    tbl_init(&t, cols, 6, -1, 1, 1);
+    tbl_init(&t, cols, 8, -1, 1, 1);
     for (int i = 0; i < rep->n; i++) {
       const crec_t *x = &rep->r[i];
       if (strcmp(x->type, "acl") || !rv(x, "list") || strcmp(rv(x, "list"), list)) continue;
-      char nn[16], cov[48], added[64];
+      char nn[16], cov[48], added[64], last[64], hits[32];
       usnprintf(nn, sizeof(nn), "%lld", rvi(x, "n", 0));
       acl_covers_text(rv(x, "size"), cov, sizeof(cov));
       when_ago(ctx, rvi(x, "ts", 0), added, sizeof(added));
+      /* 2.5.6: the last connection this entry decided, and how many */
+      when_ago(ctx, rvi(x, "last", 0), last, sizeof(last));
+      fmt_count((unsigned long long)rvi(x, "hits", 0), hits, sizeof(hits));
       char you[16];
       usnprintf(you, sizeof(you), "%s you", ctx->ascii ? "<-" : "←");
-      const char *cells[6] = {nn, rv(x, "pattern"), cov,
-                              rv(x, "scope") ? rv(x, "scope") : "all", added,
+      const char *cells[8] = {nn, rv(x, "pattern"), cov,
+                              rv(x, "scope") ? rv(x, "scope") : "all", added, last, hits,
                               acl_covers(rv(x, "pattern"), rv(r, "self_ip")) ? you : " "};
       tbl_row(ctx, &t, RL_NORMAL, NULL, cells);
     }
@@ -3188,7 +3256,7 @@ static void render_user_list(const fmt_ctx_t *ctx, const creply_t *rep, flines_t
            GL(G_DOT), o, o == 1 ? "" : "s", GL(G_DOT), m, m == 1 ? "" : "s");
   fmt_title(ctx, out, title, right);
   static const col_t cols[] = {{"ROLE", 'L', 1}, {"NAME", 'L', 1}, {"ACCESS", 'L', 1},
-                               {"KEY", 'L', 1}, {"LAST SEEN", 'L', 1}, {"MASKS", 'R', 1},
+                               {"FINGERPRINT", 'L', 1}, {"LAST SEEN", 'L', 1}, {"MASKS", 'R', 1},
                                {"CONSOLES", 'R', 1}};
   tbl_t t;
   tbl_init(&t, cols, 7, -1, 1, 1);
@@ -3240,7 +3308,7 @@ static void render_user_show(const fmt_ctx_t *ctx, const creply_t *rep, flines_t
       else usnprintf(v, sizeof(v), "%s", rv(u, "chans"));
       fmt_card_line(ctx, out, L, "channels", v, rvs(u, "chans") ? RL_NORMAL : RL_WARN);
     }
-    fmt_card_line(ctx, out, L, "key", rvs(u, "fp") ? rv(u, "fp") : "(no key)", RL_NORMAL);
+    fmt_card_line(ctx, out, L, "fingerprint", rvs(u, "fp") ? rv(u, "fp") : "(no key)", RL_NORMAL);
     user_seen(ctx, u, true, v, sizeof(v));
     fmt_card_line(ctx, out, L, "last seen", v, RL_NORMAL);
     if (rv(u, "sessions")) {
@@ -3280,7 +3348,7 @@ static void render_user_change(const fmt_ctx_t *ctx, const creply_t *rep, flines
   if (!strcmp(code, "user.added")) {
     usnprintf(subj, sizeof(subj), "%s   %s", name, rv(r, "role") ? rv(r, "role") : "?");
     fmt_ok(ctx, "User added", subj, out);
-    res_kv(out, "key", rvs(r, "fp") ? rv(r, "fp") : "?");
+    res_kv(out, "fingerprint", rvs(r, "fp") ? rv(r, "fp") : "?");
     res_kv(out, "mask", rvs(r, "mask") ? rv(r, "mask") : "?");
     if (rv(r, "flags")) {
       char fw[160];
@@ -3311,7 +3379,7 @@ static void render_user_change(const fmt_ctx_t *ctx, const creply_t *rep, flines
     }
   } else if (!strcmp(code, "user.set")) {
     usnprintf(what, sizeof(what), "User %s", name);
-    usnprintf(subj, sizeof(subj), "key   %s %s %s", rvs(r, "old") ? rv(r, "old") : "(none)", GL(G_ARROW),
+    usnprintf(subj, sizeof(subj), "fingerprint   %s %s %s", rvs(r, "old") ? rv(r, "old") : "(none)", GL(G_ARROW),
              rvs(r, "value") ? rv(r, "value") : "?");
     fmt_ok(ctx, what, subj, out);
     effect(ctx, out, ph);
@@ -4102,7 +4170,7 @@ static void render_network_show(const fmt_ctx_t *ctx, const creply_t *rep, fline
   int nk = 0;
   for (int i = 0; i < rep->n; i++) nk += !strcmp(rep->r[i].type, "hub");
   if (nk) {
-    static const col_t cols[] = {{"HUB", 'L', 1}, {"KEY", 'L', 1}, {"UUID", 'L', 2},
+    static const col_t cols[] = {{"HUB", 'L', 1}, {"FINGERPRINT", 'L', 1}, {"UUID", 'L', 2},
                                  {"ANNOUNCED", 'L', 2}};
     tbl_t t;
     tbl_init(&t, cols, 4, -1, 1, 1);
@@ -5207,7 +5275,7 @@ static void render_bot_change(const fmt_ctx_t *ctx, const creply_t *rep, flines_
   if (!strcmp(code, "bot.added")) {
     usnprintf(subj, sizeof(subj), "%s  %s", rv(r, "nick") ? rv(r, "nick") : "?", uuid);
     fmt_ok(ctx, "Bot registered", subj, out);
-    res_kv(out, "key", rvs(r, "fp") ? rv(r, "fp") : "?");
+    res_kv(out, "fingerprint", rvs(r, "fp") ? rv(r, "fp") : "?");
     effect(ctx, out, "saved to this hub's config; other hubs learn it on the next sync");
     res_kv(out, "next", "start the bot; it shows up in bot list when it connects");
   } else if (!strcmp(code, "bot.deleted")) {
@@ -5278,7 +5346,7 @@ static void render_peer_change(const fmt_ctx_t *ctx, const creply_t *rep, flines
     usnprintf(subj, sizeof(subj), "%s  %s  (#%lld)", peer_name(r), addr, rvi(r, "n", 0));
     fmt_ok(ctx, "Hub added", subj, out);
     res_kv(out, "uuid", rvs(r, "uuid") ? rv(r, "uuid") : GL(G_DASH));
-    res_kv(out, "key", rvs(r, "fp") ? rv(r, "fp") : "?");
+    res_kv(out, "fingerprint", rvs(r, "fp") ? rv(r, "fp") : "?");
     usnprintf(subj, sizeof(subj), "the link comes up on the next dial (within 2 min) once %s has added this hub too",
              peer_name(r));
     effect(ctx, out, subj);
@@ -5294,8 +5362,20 @@ static void render_peer_change(const fmt_ctx_t *ctx, const creply_t *rep, flines
     usnprintf(subj, sizeof(subj), "%s   %s %s %s", rv(r, "setting") ? rv(r, "setting") : "?",
              rvs(r, "old") ? rv(r, "old") : "(none)", GL(G_ARROW), rvs(r, "value") ? rv(r, "value") : "?");
     fmt_ok(ctx, what, subj, out);
-    effect(ctx, out, rvb(r, "relinked") ? "the link was dropped and comes back with the new key"
-                                        : "the next connection uses the new key");
+    const char *st = rv(r, "setting");
+    if (st && !strcmp(st, "address")) {
+      if (rvb(r, "unchanged")) {
+        effect(ctx, out, "unchanged: it already had that address");
+      } else {
+        effect(ctx, out, rvb(r, "relinked")
+                             ? "the link this hub dialled was dropped; dialling the new address now"
+                             : "dialling the new address now (a link it dialled in stays up)");
+        effect(ctx, out, "on this hub only: every hub that dials it needs the same");
+      }
+    } else {
+      effect(ctx, out, rvb(r, "relinked") ? "the link was dropped and comes back with the new key"
+                                          : "the next connection uses the new key");
+    }
   } else {
     long long peers = rvi(r, "peers", 0);
     sb_t names = {0}, skipped = {0};

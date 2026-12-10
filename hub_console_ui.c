@@ -563,6 +563,7 @@ typedef struct {
 static const cmd_def_t CMDS[] = {
   {"help", NULL, 0, B_LOCAL, 0, 4, CF_NONE, 0, NULL, "help [group [command [topic ...]]]", "the command groups, one group's commands, one command in full, or one of its topics (? does the same)", NULL},
   {"quit", NULL, 0, B_LOCAL, 0, 0, CF_NONE, 0, NULL, "quit", "close this console", NULL},
+  {"exit", NULL, 0, B_LOCAL, 0, 0, CF_NONE, 0, NULL, "exit", "the same as quit: close this console", NULL},
   {"bot", "list", CMD_ADMIN_LIST_FULL, B_NONE, 0, 0, CF_NONE, 0, NULL, "bot list", "every registered bot: state, hub, version, last seen", NULL},
   {"bot", "show", CMD_ADMIN_LIST_FULL, B_ARG, 1, 0, CF_NONE, 0, NULL, "bot show <uuid|nick>", "one bot in detail", NULL},
   {"bot", "summary", CMD_ADMIN_LIST_SUMMARY, B_NONE, 0, 0, CF_NONE, 0, NULL, "bot summary", "every bot's nick and uuid", NULL},
@@ -574,11 +575,11 @@ static const cmd_def_t CMDS[] = {
   {"bot", "resync", CMD_ADMIN_BOT_RESYNC, B_ARG, 1, 0, CF_NONE, 0, NULL, "bot resync <uuid|nick|all>", "send a bot (or every bot) its whole config again, from whichever hub it is on", NULL},
   {"bot", "tree", CMD_CONSOLE, B_FIXED, 0, 0, CF_NONE, 0, "get|tree", "bot tree", "every hub and bot as a tree", NULL},
   {"bot", "set", CMD_ADMIN_NET_SET, B_NET_SET, 0, 3, CF_NONE, 0, NULL, "bot set [flood <cmd|msg|ctcp> <N:S|off|default> | ignoretime <min|default> | sendq <B:I|default> | cron <global|nick|uuid> <on|off>]", "show the bot settings, or change one (every bot gets it; cron: every bot, or one until the next global)", NULL},
-  {"hub", "show", CMD_ADMIN_GET_PUBKEY, B_HUB_SHOW, 0, 1, CF_NONE, 0, NULL, "hub show [#|uuid|name]", "this hub (identity, key, listener, counts), or one linked hub in detail", NULL},
+  {"hub", "show", CMD_ADMIN_GET_PUBKEY, B_HUB_SHOW, 0, 1, CF_NONE, 0, NULL, "hub show [#|uuid|name]", "this hub (identity, key, listener, counts), alone or by its own uuid / name, or one linked hub in detail", NULL},
   {"hub", "list", CMD_ADMIN_LIST_PEERS, B_NONE, 0, 0, CF_NONE, 0, NULL, "hub list", "the other hubs, the mesh links and their health", NULL},
-  {"hub", "add", CMD_ADMIN_ADD_PEER, B_PEER_ADD, 5, 0, CF_NONE, 0, NULL, "hub add <ip> <port> <uuid> <name|-> <key>", "link another hub", "uuid and key: hub show or ./irchub -id on that hub"},
+  {"hub", "add", CMD_ADMIN_ADD_PEER, B_PEER_ADD, 5, 0, CF_NONE, 0, NULL, "hub add <ip|host> <port> <uuid> <name|-> <key>", "link another hub", "uuid and key: hub show or ./irchub -id on that hub"},
   {"hub", "del", CMD_ADMIN_DEL_PEER, B_ARG, 1, 0, CF_YN, PRE_PEER_DEL, NULL, "hub del <uuid|name>", "unlink a hub from this hub only (shows which hubs and bots still list it; asks y/N)", NULL},
-  {"hub", "set", 0, B_HUB_SET, 0, 3, CF_NONE, 0, NULL, "hub set <setting> <value> | hub set ssh|conn [<name> <value|default>] | hub set <#|uuid|name> key <key> | hub set cron <global|#|uuid|name> <on|off>", "name, bindip, bindip6, port, pubkey or autopurge; ssh and conn: this hub's connection limits (alone: the table); <hub> key: replace a linked hub's key; cron: every hub, or one until the next global", NULL},
+  {"hub", "set", 0, B_HUB_SET, 0, 4, CF_NONE, 0, NULL, "hub set <setting> <value> | hub set ssh|conn [<name> <value|default>] | hub set <#|uuid|name> key <key> | hub set <#|uuid|name> address <ip|host> [<port>] | hub set cron <global|#|uuid|name> <on|off>", "name, bindip, bindip6, port, pubkey or autopurge; ssh and conn: this hub's connection limits (alone: the table); <hub> key: replace a linked hub's key; <hub> address: a linked hub that moved; cron: every hub, or one until the next global", NULL},
   {"hub", "sync", CMD_ADMIN_SYNC_MESH, B_NONE, 0, 0, CF_NONE, 0, NULL, "hub sync", "send a full sync to every linked hub", NULL},
   {"hub", "stats", CMD_ADMIN_STATS, B_NONE, 0, 0, CF_NONE, 0, NULL, "hub stats", "traffic, connections and maintenance timers", NULL},
   {"hub", "rekey", CMD_ADMIN_REGEN_KEYS, B_NONE, 0, 0, CF_TYPE, 0, NULL, "hub rekey", "new hub keypair; every other hub and bot must re-learn it", NULL},
@@ -621,7 +622,7 @@ static const cmd_def_t CMDS[] = {
   {"server", "rebalance", CMD_ADMIN_POOL, B_POOL, 0, 1, CF_NONE, 0, NULL, "server rebalance [force|stop]", "how many bots are off their assigned server; force moves them there in waves", NULL},
   {"server", "network", CMD_ADMIN_POOL, B_POOL, 0, 4, CF_NONE, 0, NULL, "server network [show | set name=<NETWORK> alias=<a,b,...|-> pace=<0-600> maxperhost=<0-100>]", "the IRC network the bots check for: show it, or set its name, other names, the pace gap, maxperhost", NULL},
   {"network", "show", CMD_ADMIN_NETWORK, B_FIXED, 0, 0, CF_NONE, 0, "show", "network show", "this hub's network id, whether it is sealed, the hubs the network knows, held bots", NULL},
-  {"network", "join", CMD_ADMIN_NETWORK, B_NET_JOIN, 6, 0, CF_YN, PRE_NET_JOIN, NULL, "network join <netid> <ip> <port> <uuid> <name|-> <key>", "join a network (only a hub with no hubs and no bots; asks y/N)", "netid: network show on a hub of it; the rest as hub add"},
+  {"network", "join", CMD_ADMIN_NETWORK, B_NET_JOIN, 6, 0, CF_YN, PRE_NET_JOIN, NULL, "network join <netid> <ip|host> <port> <uuid> <name|-> <key>", "join a network (only a hub with no hubs and no bots; asks y/N)", "netid: network show on a hub of it; the rest as hub add"},
   {"ban", "list", CMD_ADMIN_BAN, B_BAN, 0, 1, CF_NONE, 0, NULL, "ban list [#chan|*]", "the network's listed bans (one channel, or * = every channel)", NULL},
   {"ban", "add", CMD_ADMIN_BAN, B_BAN, 2, 0, CF_NONE, 0, NULL, "ban add <#chan|*> <mask> [<min>|perm] [sticky] [reason]", "list a ban; one opped bot sets it on the channel now (never on a bot or user)", NULL},
   {"ban", "del", CMD_ADMIN_BAN, B_BAN, 2, 0, CF_NONE, 0, NULL, "ban del <#chan|*> <mask>", "remove a listed ban", NULL},
@@ -753,6 +754,7 @@ static const struct {
    "?\ttyped in place of help it does the same; Tab completes every level",
    "help\nhelp bot\nhelp bot set\nhelp bot set cron\nhelp hub set ssh preauth\n? upgrade start"},
   {"quit", NULL, NULL, "quit"},
+  {"exit", NULL, "(alias)\tthe same command as quit", "exit"},
   {"bot", "list", NULL, "bot list"},
   {"bot", "show", "uuid|nick\tthe bot's uuid or its current nick (Tab completes both)",
    "bot show alpha\nbot show " EX_UUID},
@@ -799,12 +801,14 @@ static const struct {
    "cron can be set per bot",
    "bot set\nbot set flood cmd 10:30\nbot set flood msg off\nbot set ignoretime 20\nbot set sendq 5:250\nbot set sendq default\n"
    "bot set cron global on\nbot set cron alpha off"},
-  {"hub", "show", "#|uuid|name\talone: this hub; else a linked hub by the number hub list "
-   "shows, its uuid, or its name",
+  {"hub", "show", "#|uuid|name\talone or this hub's own uuid / name: this hub; else a linked "
+   "hub by the number hub list shows, its uuid, or its name",
    "hub show\nhub show 1\nhub show east"},
   {"hub", "list", NULL, "hub list"},
   {"hub", "add",
-   "ip\tthe other hub's address (no ':', so an IPv4 address or a host name)\n"
+   "ip|host\tthe other hub's address: an IPv4 or IPv6 address, or a host name.  A host name "
+   "is looked up before the hub is added (a name that does not resolve is refused) and again "
+   "for every connection attempt; hub show <hub> shows what it resolved to\n"
    "port\tits listening port, 1-65535\n"
    "uuid\tits uuid.  Where to get it: hub show in that hub's console, or ./irchub -id in "
    "that hub's directory on its host (it asks for the config password unless .irchub.pass "
@@ -813,7 +817,8 @@ static const struct {
    "key\tits 88-character public key, from the same hub show or ./irchub -id.  Its "
    "hub_public.b64 is only -setup's copy and goes stale after a hub rekey there",
    "hub add 203.0.113.7 6697 " EX_UUID " east " EX_KEY "\n"
-   "hub add 203.0.113.7 6697 " EX_UUID " - " EX_KEY},
+   "hub add 203.0.113.7 6697 " EX_UUID " - " EX_KEY "\n"
+   "hub add east.example.org 6697 " EX_UUID " east " EX_KEY},
   {"hub", "del", "uuid|name\tthe hub's uuid or name, as hub list shows it. It is unlinked on this "
    "hub only: first you see which other hubs link to it and which bots list it, with what "
    "to run on each (hub del there, -hub on the bot)",
@@ -987,7 +992,7 @@ static const struct {
   {"network", "show", NULL, "network show"},
   {"network", "join",
    "netid\tthe network's id: network show on a hub of it\n"
-   "ip port uuid name key\tone hub of that network, as hub add takes it",
+   "ip|host port uuid name key\tone hub of that network, as hub add takes it",
    "network join 3f9a0c...e1c1 203.0.113.5 7777 <uuid> hub1 <key>"},
   {"server", "add",
    "host[:port]\tthe server; no port = 6667; 6697 is TLS\n"
@@ -1147,6 +1152,16 @@ static const topic_t TOPICS[] = {
    "The hub by its number in hub list, its uuid or its name (Tab completes names and uuids), "
    "then its new 88-character public key: hub show or ./irchub -id on that hub.",
    "hub set east key " EX_KEY},
+  {"hub set address", "a linked hub's new address (it moved)",
+   "hub set <#|uuid|name> address <ip|host> [<port>]",
+   "The hub by its number in hub list, its uuid or its name (Tab completes names and uuids), "
+   "then its new address: an IPv4 or IPv6 address, or a host name, as hub add takes it; no "
+   "port keeps the one it has.  A host name is looked up first (a name that does not resolve "
+   "is refused) and again for every connection attempt.  A link this hub dialled is dropped "
+   "and the new address dialled at once; a link the other hub dialled in stays up.  Its uuid, "
+   "name and key stay.  On this hub only: every hub that dials it needs the same.",
+   "hub set east address east.example.org\nhub set east address 203.0.113.7 6697\n"
+   "hub set 2 address 2001:db8::7"},
   {"hub set cron", "the keepalive crontab line on each hub's host (default off)",
    "hub set cron <global|#|uuid|name> <on|off>",
    CRON_TOPIC_TEXT("hub", "hub list", "irchub", ".irchub.pass") "\n"
@@ -2647,7 +2662,8 @@ static void show_help(console_ui_t *ui, const char *topic, const cmd_def_t *one)
         flines_add(&f, RL_DIM, line);
       }
     }
-    usnprintf(line, sizeof(line), "   help [group [command [topic]]] %s ? does the same %s quit", dot, dot);
+    usnprintf(line, sizeof(line), "   help [group [command [topic]]] %s ? does the same %s quit (or exit)", dot,
+              dot);
     flines_add(&f, RL_NORMAL, line);
     if (!ui->line_mode) {
       flines_add(&f, RL_NORMAL, "");
@@ -2835,7 +2851,7 @@ static void local_command(console_ui_t *ui, const cmd_def_t *c, const words_t *w
     } else {
       show_help(ui, a1, one);
     }
-  } else if (!strcmp(c->cmd, "quit")) {
+  } else if (!strcmp(c->cmd, "quit") || !strcmp(c->cmd, "exit")) { /* exit = quit */
     if (!ui->raw) {
       char m[160], d[32];
       long long s = (ui->now_ms - ui->start_ms) / 1000;
@@ -3012,7 +3028,7 @@ static int peer_add_payload(const char *const *a, char *o, size_t cap, const cha
     il -= 2;
   }
   if (memchr(ip, '[', il) || memchr(ip, ']', il)) {
-    *why = "the address is an IPv4 or IPv6 address";
+    *why = "the address is an IPv4 or IPv6 address or a host name";
     return -1;
   }
   for (int i = 1; i < 5; i++)
@@ -3426,6 +3442,18 @@ static bool build_payload(console_ui_t *ui, const cmd_def_t *c, const words_t *w
       for (char *t = o; *t; t++) *t = (char)tolower((unsigned char)*t);
       break;
     }
+    if ((na == 3 || na == 4) &&
+        (!strcasecmp(a[1], "address") || !strcasecmp(a[1], "addr"))) {
+      /* hub set <#|uuid|name> address <ip|host> [<port>]: a linked hub that moved */
+      for (int i = 0; i < na; i++)
+        if (strchr(a[i], '|')) {
+          *why = "'|' is not allowed in an argument here";
+          return false;
+        }
+      *op = CMD_ADMIN_SET_PEER_ADDR;
+      w = usnprintf(o, cap, "%s|%s|%s", a[0], a[2], na == 4 ? a[3] : "");
+      break;
+    }
     if (na == 3 && !strcasecmp(a[1], "key")) {
       /* hub set <#|uuid|name> key <key>: a linked hub's key */
       if (strchr(a[0], ':') || strchr(a[2], ':')) {
@@ -3437,7 +3465,8 @@ static bool build_payload(console_ui_t *ui, const cmd_def_t *c, const words_t *w
       break;
     }
     if (na > 2) {
-      *why = "hub set takes a setting and one value";
+      *why = na == 4 ? "usage: hub set <#|uuid|name> address <ip|host> [<port>]"
+                     : "hub set takes a setting and one value";
       return false;
     }
     static const struct { const char *name; uint8_t op; } HS[] = {
@@ -3451,7 +3480,8 @@ static bool build_payload(console_ui_t *ui, const cmd_def_t *c, const words_t *w
       static char m[96];
       usnprintf(m, sizeof(m), "unknown hub setting \"%.*s\"", uprec(a[0], 40), a[0]);
       *why = m;
-      *hint = "name, bindip, bindip6, port, pubkey, autopurge, ssh, conn, or <hub> key <key>";
+      *hint = "name, bindip, bindip6, port, pubkey, autopurge, ssh, conn, <hub> key <key>, or "
+              "<hub> address <ip|host> [<port>]";
       return false;
     }
     if (na < 2) {
@@ -4311,7 +4341,7 @@ static const arg_comp_t ARG_COMP[] = {
   {"bot", "resync", 0, CK_BOT_NICK, "all"},
   {"bot", "set", 0, CK_WORDS, "flood ignoretime sendq cron"},
   {"bot", "set", -1, CK_NETSET, NULL},
-  {"hub", "show", 0, CK_HUB_NAME, NULL},
+  {"hub", "show", 0, CK_HUB_SELF, NULL},
   {"hub", "del", 0, CK_HUB_NAME, NULL},
   {"hub", "set", -1, CK_HUBSET, NULL},
   {"hub", "purge", 0, CK_WORDS, "now"},
@@ -4378,7 +4408,8 @@ static const char *netset_words(const char *p1, const char *p2) {
   return "";
 }
 
-/* hub set <setting> | ssh <name> <value> | conn <name> <value> | <hub> key <key> */
+/* hub set <setting> | ssh <name> <value> | conn <name> <value> | <hub> key <key> |
+ * <hub> address <ip|host> [<port>] */
 static const char *hubset_words(int pos, const char *p1, const char *p2) {
   if (pos == 0) return "name bindip bindip6 port pubkey autopurge ssh conn cron";
   if (pos == 1 && !strcasecmp(p1, "cron")) return "global"; /* and the hubs' names and uuids */
@@ -4389,7 +4420,7 @@ static const char *hubset_words(int pos, const char *p1, const char *p2) {
   static const char *const own[] = {"name", "bindip", "bindip6", "port", "pubkey", "autopurge"};
   bool is_own = false;
   for (size_t i = 0; i < sizeof(own) / sizeof(own[0]); i++) is_own |= !strcasecmp(p1, own[i]);
-  if (pos == 1 && !is_own) return "key";
+  if (pos == 1 && !is_own) return "key address";
   if (pos == 2 && (!strcasecmp(p2, "ssh") || !strcasecmp(p2, "conn"))) return "default";
   return "";
 }

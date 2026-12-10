@@ -277,6 +277,7 @@ void hub_disconnect_client(hub_state_t *state, hub_client_t *c) {
     if (c->internal) {
       hub_chan_elect_forget_admin(state, c);
       hub_bot_move_forget_admin(state, c);
+      hub_addr_wait_forget(state, c);
     }
 
     /* fd -1: a socket handed to the SSH console, not a disconnect */
@@ -715,76 +716,162 @@ static void hub_maintenance(hub_state_t *state) {
 
 static bool peer_dialing(const hub_state_t *state, const char *uuid);
 
+/* Start a non-blocking dial of peer i at ip (an IP literal: the address
+ * itself, or one its host name resolved to).  false = it could not start. */
+static bool peer_dial(hub_state_t *state, int i, const char *ip, time_t now) {
+    hub_peer_config_t *pc = &state->peers[i];
+    char hp[HUB_HOSTPORT_MAX];
+    hub_hostport_format(hp, sizeof(hp), pc->ip, pc->port);
+    struct sockaddr_storage peer_addr;
+    socklen_t peer_len = 0;
+    int fam = hub_sockaddr_from_ip(ip, pc->port, &peer_addr, &peer_len);
+    if (!fam) return false;
+
+    /* Review 16: non-blocking, finished by hub_finish_dials from the
+     * main loop; a blocking connect() froze the hub for up to
+     * CONNECT_TIMEOUT per unreachable peer. */
+    int sockfd = socket(fam, SOCK_STREAM, 0);
+    if (sockfd < 0) return false;
+    int fl = fcntl(sockfd, F_GETFL, 0);
+    if (fl < 0 || fcntl(sockfd, F_SETFL, fl | O_NONBLOCK) < 0) {
+        close(sockfd);
+        return false;
+    }
+    if (connect(sockfd, (struct sockaddr *)&peer_addr, peer_len) != 0 &&
+        errno != EINPROGRESS) {
+        if (strcmp(ip, pc->ip) != 0)
+            hub_log_warning("[PEER] Failed to connect to %s (%s): %s\n", hp, ip, strerror(errno));
+        else
+            hub_log_warning("[PEER] Failed to connect to %s\n", hp);
+        close(sockfd);
+        return false;
+    }
+    if (state->client_count >= MAX_CLIENTS) {
+        close(sockfd);
+        hub_log_warning("[PEER] Client limit reached.\n");
+        return false;
+    }
+    hub_client_t *c = calloc(1, sizeof(hub_client_t));
+    /* D2: outbound peers immediately exchange bulk anti-entropy sync, so
+     * allocate full-size buffers up front. */
+    if (!c || !hub_client_alloc_buffers(c, MAX_BUFFER)) {
+        free(c);
+        close(sockfd);
+        return false;
+    }
+    c->fd = sockfd;
+    c->conn_serial = hub_next_conn_serial();
+    /* the address dialed: rate limits, logs and ACLs see the IP */
+    usnprintf(c->ip, sizeof(c->ip), "%s", ip);
+    c->type = CLIENT_HUB;
+    /* Named as an inbound peer is once it authenticates, so what logs a
+     * link's id names this one too. */
+    usnprintf(c->id, sizeof(c->id), "%s",
+             pc->friendly_name[0] ? pc->friendly_name : "HUB-PEER");
+    c->last_seen = now;
+    c->connected_at = now;  /* D4 (exempt: CLIENT_HUB) */
+    c->dialing = true;
+    c->dial_started = now;
+    usnprintf(c->dial_uuid, sizeof(c->dial_uuid), "%s", pc->uuid);
+    state->clients[state->client_count++] = c;
+    return true;
+}
+
+/* Dial peer i at the addresses its host name resolved to: the next one in
+ * turn (dial_next), then the rest of the answer while a connect() fails at
+ * once (no route for that family). */
+static void peer_dial_resolved(hub_state_t *state, int i, time_t now) {
+    hub_peer_config_t *pc = &state->peers[i];
+    for (int k = 0; k < pc->resolved_n; k++) {
+        unsigned idx = pc->dial_next++ % (unsigned)pc->resolved_n;
+        char hp[HUB_HOSTPORT_MAX];
+        hub_hostport_format(hp, sizeof(hp), pc->ip, pc->port);
+        hub_log_debug("[PEER] Attempting to connect to %s (%s)...\n", hp, pc->resolved[idx]);
+        if (peer_dial(state, i, pc->resolved[idx], now)) return;
+    }
+}
+
+/* 2.5.6: answers of the resolver thread.  A dial lookup feeds its peer (the
+ * dial goes out at once); a console hub add's is hub_logic's. */
+static void hub_resolve_poll(hub_state_t *state) {
+    hub_resolve_result_t res;
+    time_t now = time(NULL);
+    while (hub_resolve_take(&res)) {
+        if (hub_addr_wait_answer(state, &res)) continue;
+        int i = -1;
+        for (int k = 0; k < state->peer_count && i < 0; k++)
+            if (state->peers[k].resolve_job == res.id) i = k;
+        if (i < 0) continue;              /* the peer was deleted meanwhile */
+        hub_peer_config_t *pc = &state->peers[i];
+        pc->resolve_job = 0;
+        if (strcmp(pc->ip, res.name) != 0) continue;   /* its address changed */
+        char hp[HUB_HOSTPORT_MAX];
+        hub_hostport_format(hp, sizeof(hp), pc->ip, pc->port);
+        if (res.err != HUB_RESOLVE_OK) {
+            pc->resolve_err = res.err;
+            pc->resolve_err_at = now;
+            hub_log_warning("[PEER] Cannot dial %s for %s: %s\n", hp,
+                            hub_who(state, 'h', pc->uuid), hub_resolve_err_text(res.err));
+            continue;
+        }
+        bool same = res.n == pc->resolved_n;
+        for (int k = 0; same && k < res.n; k++)
+            same = strcmp(res.addr[k], pc->resolved[k]) == 0;
+        if (!same) {
+            if (pc->resolved_n > 0)
+                hub_log_info("[PEER] %s now resolves to %s%s\n", pc->ip, res.addr[0],
+                             res.n > 1 ? " (and more)" : "");
+            memcpy(pc->resolved, res.addr, sizeof(pc->resolved));
+            pc->resolved_n = res.n;
+            pc->dial_next = 0;
+        }
+        pc->resolved_at = now;
+        pc->resolve_err = HUB_RESOLVE_OK;
+        if (pc->connected || peer_dialing(state, pc->uuid)) continue;
+        peer_dial_resolved(state, i, now);
+    }
+    hub_addr_wait_tick(state, now);
+}
+
 static void hub_check_peers(hub_state_t *state) {
     time_t now = time(NULL);
 
-    if (now - state->last_peer_check < PEER_RECONNECT_INTERVAL) return;
-    state->last_peer_check = now;
+    hub_resolve_poll(state);
+    /* hub set <hub> address marks its peer dial_now: that one goes out at
+     * once; the round over every peer keeps its interval. */
+    bool round = now - state->last_peer_check >= PEER_RECONNECT_INTERVAL;
+    bool any_now = false;
+    for (int i = 0; i < state->peer_count && !any_now; i++) any_now = state->peers[i].dial_now;
+    if (!round && !any_now) return;
+    if (round) state->last_peer_check = now;
 
     for (int i = 0; i < state->peer_count; i++) {
-        if (state->peers[i].connected || peer_dialing(state, state->peers[i].uuid))
-            continue;
+        hub_peer_config_t *pc = &state->peers[i];
+        if (!round && !pc->dial_now) continue;
+        pc->dial_now = false;
+        if (pc->connected || peer_dialing(state, pc->uuid)) continue;
         char hp[HUB_HOSTPORT_MAX];
-        hub_hostport_format(hp, sizeof(hp), state->peers[i].ip, state->peers[i].port);
+        hub_hostport_format(hp, sizeof(hp), pc->ip, pc->port);
+
+        /* 2.5.6: a host name is looked up again for every attempt, on the
+         * resolver thread (getaddrinfo blocks; this is the event loop); the
+         * dial goes out from hub_resolve_poll when the answer lands. */
+        if (hub_addr_is_name(pc->ip)) {
+            if (pc->resolve_job) continue;          /* still being looked up */
+            pc->resolve_job = hub_resolve_start(pc->ip);
+            if (!pc->resolve_job)
+                hub_log_warning("[PEER] Cannot look up %s for %s: resolver busy\n", hp,
+                                hub_who(state, 'h', pc->uuid));
+            continue;
+        }
         hub_log_debug("[PEER] Attempting to connect to %s...\n", hp);
-
-        /* 2.5.5 H4: the peer address is an IPv4 or IPv6 literal.  A DNS name
-         * is refused, never resolved: getaddrinfo blocks, and this runs on
-         * the event loop. */
-        struct sockaddr_storage peer_addr;
-        socklen_t peer_len = 0;
-        int fam = hub_sockaddr_from_ip(state->peers[i].ip, state->peers[i].port,
-                                       &peer_addr, &peer_len);
-        if (!fam) {
+        if (!hub_ip_parse(pc->ip, (uint8_t[16]){0})) {
             hub_log_warning("[PEER] Bad address %s for peer %s: not an IPv4 or IPv6 "
-                            "address (host names are not resolved)\n", state->peers[i].ip,
-                            hub_who(state, 'h', state->peers[i].uuid));
+                            "address or a host name\n", pc->ip,
+                            hub_who(state, 'h', pc->uuid));
             continue;
         }
-
-        /* Review 16: non-blocking, finished by hub_finish_dials from the
-         * main loop; a blocking connect() froze the hub for up to
-         * CONNECT_TIMEOUT per unreachable peer. */
-        int sockfd = socket(fam, SOCK_STREAM, 0);
-        if (sockfd < 0) continue;
-        int fl = fcntl(sockfd, F_GETFL, 0);
-        if (fl < 0 || fcntl(sockfd, F_SETFL, fl | O_NONBLOCK) < 0) {
-            close(sockfd);
-            continue;
-        }
-        if (connect(sockfd, (struct sockaddr *)&peer_addr, peer_len) != 0 &&
-            errno != EINPROGRESS) {
-            hub_log_warning("[PEER] Failed to connect to %s\n", hp);
-            close(sockfd);
-            continue;
-        }
-        if (state->client_count >= MAX_CLIENTS) {
-            close(sockfd);
-            hub_log_warning("[PEER] Client limit reached.\n");
-            continue;
-        }
-        hub_client_t *c = calloc(1, sizeof(hub_client_t));
-        /* D2: outbound peers immediately exchange bulk anti-entropy sync, so
-         * allocate full-size buffers up front. */
-        if (!c || !hub_client_alloc_buffers(c, MAX_BUFFER)) {
-            free(c);
-            close(sockfd);
-            continue;
-        }
-        c->fd = sockfd;
-        c->conn_serial = hub_next_conn_serial();
-        usnprintf(c->ip, sizeof(c->ip), "%s", state->peers[i].ip);
-        c->type = CLIENT_HUB;
-        /* Named as an inbound peer is once it authenticates, so what logs a
-         * link's id names this one too. */
-        usnprintf(c->id, sizeof(c->id), "%s",
-                 state->peers[i].friendly_name[0] ? state->peers[i].friendly_name : "HUB-PEER");
-        c->last_seen = now;
-        c->connected_at = now;  /* D4 (exempt: CLIENT_HUB) */
-        c->dialing = true;
-        c->dial_started = now;
-        usnprintf(c->dial_uuid, sizeof(c->dial_uuid), "%s", state->peers[i].uuid);
-        state->clients[state->client_count++] = c;
+        peer_dial(state, i, pc->ip, now);
     }
 }
 
@@ -825,8 +912,12 @@ static void hub_finish_dials(hub_state_t *state, fd_set *write_fds) {
         if (!ready || err != 0) {
             char hp[HUB_HOSTPORT_MAX];
             hub_hostport_format(hp, sizeof(hp), state->peers[p].ip, state->peers[p].port);
-            hub_log_warning("[PEER] Failed to connect to %s%s%s\n", hp,
-                            ready ? ": " : " (timed out)", ready ? strerror(err) : "");
+            if (strcmp(c->ip, state->peers[p].ip) != 0)
+                hub_log_warning("[PEER] Failed to connect to %s (%s)%s%s\n", hp, c->ip,
+                                ready ? ": " : " (timed out)", ready ? strerror(err) : "");
+            else
+                hub_log_warning("[PEER] Failed to connect to %s%s%s\n", hp,
+                                ready ? ": " : " (timed out)", ready ? strerror(err) : "");
             hub_disconnect_client(state, c);
             i--;
             continue;
@@ -1216,12 +1307,30 @@ static bool setup_join_network(hub_state_t *state) {
         cli_err("32 hex digits (the \"network id\" line of -id or hub show)");
     }
     cli_note("A hub of that network to link to:");
-    char addr[256] = "", canon[HUB_IP_TEXT_MAX];
+    char addr[256] = "", canon[HUB_ADDR_MAX];
+    static hub_resolve_result_t looked;   /* the answer hub_peer_add keeps */
     for (;;) {
         cli_ask("address", addr, sizeof(addr));
         if (feof(stdin)) return false;
-        if (hub_ip_canon(addr, canon, sizeof(canon))) break;
-        cli_err("an IPv4 or IPv6 address (no host names: the hub never resolves them)");
+        int kind = hub_addr_canon(addr, canon, sizeof(canon));
+        if (kind && kind != HUB_ADDR_NAME) break;
+        if (!kind) {
+            cli_err("an IPv4 or IPv6 address, or a host name");
+            continue;
+        }
+        /* 2.5.6: a host name is looked up now (blocking: the hub is not
+         * running yet); one that does not resolve is asked again */
+        if (hub_resolve_now(canon, &looked) == HUB_RESOLVE_OK) {
+            char list[HUB_RESOLVE_MAX * (HUB_IP_TEXT_MAX + 2)] = "";
+            size_t o = 0;
+            for (int k = 0; k < looked.n; k++)
+                o += (size_t)usnprintf(list + o, sizeof(list) - o, "%s%s", k ? ", " : "",
+                                       looked.addr[k]);
+            cli_note("%s resolves to %s", canon, list);
+            state->addr_ok = &looked;
+            break;
+        }
+        cli_err("%s: %s", canon, hub_resolve_err_text(looked.err));
     }
     int port = 0;
     for (;;) {
@@ -1268,7 +1377,10 @@ static bool setup_join_network(hub_state_t *state) {
     }
     const char *code = NULL, *hint = NULL;
     char msg[256];
-    if (!hub_peer_add(state, canon, port, uuid, name, key, &code, msg, sizeof(msg), &hint)) {
+    bool added = hub_peer_add(state, canon, port, uuid, name, key, &code, msg, sizeof(msg),
+                              &hint);
+    state->addr_ok = NULL;
+    if (!added) {
         cli_err("%s", msg);
         return false;
     }
@@ -1300,7 +1412,10 @@ static int run_identity(hub_state_t *state, char *password) {
     OPENSSL_cleanse(state->hub_ed25519_priv, sizeof(state->hub_ed25519_priv));
     OPENSSL_cleanse(state->hub_x25519_priv, sizeof(state->hub_x25519_priv));
     if (!ok) {
-        fprintf(stderr, "Cannot load %s (wrong password?).\n", HUB_CONFIG_FILE);
+        if (hub_config_refusal()[0])
+            fprintf(stderr, "Cannot load %s\n", hub_config_refusal());
+        else
+            fprintf(stderr, "Cannot load %s (wrong password?).\n", HUB_CONFIG_FILE);
         return 1;
     }
     if (!derived || !state->hub_uuid[0]) {
@@ -1479,7 +1594,10 @@ int main(int argc, char *argv[]) {
         OPENSSL_cleanse(state.hub_ed25519_priv, sizeof(state.hub_ed25519_priv));
         OPENSSL_cleanse(state.hub_x25519_priv, sizeof(state.hub_x25519_priv));
         if (!ok) {
-            printf("selftest: FAIL cannot load %s\n", HUB_CONFIG_FILE);
+            if (hub_config_refusal()[0])
+                printf("selftest: FAIL %s\n", hub_config_refusal());
+            else
+                printf("selftest: FAIL cannot load %s\n", HUB_CONFIG_FILE);
             return 1;
         }
         printf("selftest: OK irchub %s %s\n", HUB_VERSION,
@@ -1488,6 +1606,12 @@ int main(int argc, char *argv[]) {
     }
 
     if (setup_mode) {
+        /* as ircbot -setup: never write over a config, this hub's or a file
+         * copied or renamed into its place, without reading it first */
+        if (access(HUB_CONFIG_FILE, F_OK) == 0) {
+            fprintf(stderr, "Error: Config file '%s' already exists.\n", HUB_CONFIG_FILE);
+            return 1;
+        }
         cli_header("irchub", HUB_VERSION, "setup");
         cli_note("No %s here yet: these steps write one, encrypted with a config password.",
                  HUB_CONFIG_FILE);
@@ -1926,6 +2050,10 @@ int main(int argc, char *argv[]) {
         return pass_exit(_hub_plain_pass, 1);
     }
     if (flock(pid_fd, LOCK_EX | LOCK_NB) == -1) {
+        /* Started by the production cron line: stamp the running hub's pid
+         * file, its proof that cron fires (hub_update_cron_tick). */
+        const char *cron_env = getenv("IRC_CRON");
+        if (cron_env && strcmp(cron_env, "1") == 0) (void)futimens(pid_fd, NULL);
         hub_log_error("Hub already running (PID file locked)\n");
         close(pid_fd);
         return pass_exit(_hub_plain_pass, 1);
@@ -2362,6 +2490,9 @@ int main(int argc, char *argv[]) {
     while (state.client_count > 0)
         hub_disconnect_client(&state, state.clients[state.client_count - 1]);
     hub_console_stop(&state);
+    /* 2.5.6: the ACL hits are only ever written here or with a config write
+     * made for something else: a hit never writes the file by itself. */
+    if (state.acl_hits_dirty) state.config_dirty = true;
     if (state.config_dirty) {
         hub_config_write(&state);
         state.config_dirty = false;

@@ -3,8 +3,9 @@
  *
  * Everything here reads hostile text (console payloads, config lines, peer
  * gossip) or socket addresses: each input is length-bounded with strnlen
- * before it is copied, and only inet_pton reads an IP literal (never a
- * resolver, so nothing here can block the event loop).  The canonical text
+ * before it is copied, and only inet_pton reads an IP literal.  A peer
+ * address may also be a host name: here it is only checked and lowered;
+ * hub_resolve.c looks it up, off the event loop.  The canonical text
  * is written by hub_ip_format, not inet_ntop: glibc prints "::1.2.3.4" for
  * ::/96 addresses where musl and Rust print "::102:304", and the C hub
  * (glibc and static musl builds) and the Rust hub must show and store the
@@ -13,8 +14,11 @@
 #include "utf8_cut.h"
 #include "hub_addr.h"
 
+#include <limits.h>
+#include <time.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <strings.h>
 
 int hub_ip_parse(const char *s, uint8_t a[16]) {
   if (!s || !a) return 0;
@@ -93,6 +97,49 @@ int hub_ip_canon(const char *s, char *out, size_t cap) {
   }
   if (!fam || hub_ip_format(fam, a, out, cap) < 0) return 0;
   return fam;
+}
+
+bool hub_hostname_valid(const char *s) {
+  if (!s) return false;
+  size_t n = strnlen(s, HUB_ADDR_MAX);
+  if (n == 0 || n >= HUB_ADDR_MAX) return false;
+  size_t label = 0, dots = 0;
+  bool digits = true;
+  for (size_t i = 0; i <= n; i++) {
+    char c = i < n ? s[i] : '.';
+    if (c == '.') {
+      if (label == 0 || label > 63 || s[i - 1] == '-') return false;
+      if (i < n) dots++;
+      label = 0;
+      continue;
+    }
+    bool alpha = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+    bool digit = c >= '0' && c <= '9';
+    if (!alpha && !digit && c != '-') return false;
+    if (c == '-' && label == 0) return false;
+    if (label == 0) digits = true;
+    if (!digit) digits = false;
+    label++;
+  }
+  if (digits) return false;
+  return dots > 0 || strcasecmp(s, "localhost") == 0;
+}
+
+int hub_addr_canon(const char *s, char *out, size_t cap) {
+  if (!s || !out || cap == 0) return 0;
+  int fam = hub_ip_canon(s, out, cap);
+  if (fam) return fam;
+  size_t n = strnlen(s, HUB_ADDR_MAX);
+  if (!hub_hostname_valid(s) || n >= cap) return 0;
+  for (size_t i = 0; i < n; i++)
+    out[i] = (char)(s[i] >= 'A' && s[i] <= 'Z' ? s[i] - 'A' + 'a' : s[i]);
+  out[n] = '\0';
+  return HUB_ADDR_NAME;
+}
+
+bool hub_addr_is_name(const char *addr) {
+  uint8_t a[16];
+  return addr && addr[0] && !hub_ip_parse(addr, a) && hub_hostname_valid(addr);
 }
 
 int hub_sockaddr_ip(const struct sockaddr_storage *ss, char *out, size_t cap) {
@@ -293,13 +340,19 @@ static bool prefix_eq(const uint8_t a[16], const uint8_t b[16], int prefix) {
  * or not (every inbound connection).  The two scopes never mix: an allowlist
  * with only console entries leaves bots and peers unrestricted.  Only entries
  * of the client's family are compared. */
-static bool ip_acl_match(const hub_ip_acl_t *list, int count, int fam, const uint8_t a[16],
-                         bool console) {
+/* The first entry of that scope matching the address, -1 for none. */
+static int ip_acl_first_match(const hub_ip_acl_t *list, int count, int fam,
+                              const uint8_t a[16], bool console) {
   for (int i = 0; i < count; i++)
     if (list[i].console == console && list[i].family == fam &&
         prefix_eq(a, list[i].net, list[i].prefix))
-      return true;
-  return false;
+      return i;
+  return -1;
+}
+
+static bool ip_acl_match(const hub_ip_acl_t *list, int count, int fam, const uint8_t a[16],
+                         bool console) {
+  return ip_acl_first_match(list, count, fam, a, console) >= 0;
 }
 
 int hub_ip_acl_scope_count(const hub_ip_acl_t *list, int count, bool console) {
@@ -325,6 +378,26 @@ int hub_ip_acl_verdict(const hub_state_t *state, const char *ip, bool console) {
       (!parsed || !ip_acl_match(state->ip_allow, state->ip_allow_count, fam, a, console)))
     return 2;
   return 0;
+}
+
+int hub_ip_acl_check(hub_state_t *state, const char *ip, bool console) {
+  int v = hub_ip_acl_verdict(state, ip, console);
+  if (v == 2) return v;                  /* not in the allow list: no entry */
+  uint8_t a[16] = {0};
+  int fam = hub_ip_parse(ip, a);
+  if (fam == AF_INET6 && hub_ip6_mapped(a)) {
+    memmove(a, a + 12, 4);
+    fam = AF_INET;
+  }
+  if (!fam) return v;
+  hub_ip_acl_t *l = v == 1 ? state->ip_deny : state->ip_allow;
+  int i = ip_acl_first_match(l, v == 1 ? state->ip_deny_count : state->ip_allow_count, fam,
+                             a, console);
+  if (i < 0) return v;                   /* passed with no allow list in scope */
+  l[i].last_hit = time(NULL);
+  if (l[i].hits < ULLONG_MAX) l[i].hits++;
+  state->acl_hits_dirty = true;
+  return v;
 }
 
 bool hub_ip_acl_permits(const hub_state_t *state, const char *ip) {

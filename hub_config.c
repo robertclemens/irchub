@@ -1,3 +1,4 @@
+#include <stdarg.h>
 #include "hub_uhist.h"
 #include "utf8_cut.h"
 #include <fcntl.h>
@@ -273,6 +274,8 @@ void hub_config_write(hub_state_t *state) {
     }                                                                          \
   } while (0)
 
+  /* first, always: config_version_check reads line one */
+  SAFE_WRITE("cv|%s|%s|%s\n", CFG_PRODUCT, HUB_VERSION, CFG_MIN_READER);
   SAFE_WRITE("port|%d\n", state->port);
   SAFE_WRITE("bind_ip|%s\n", state->bind_ip[0] ? state->bind_ip : "127.0.0.1");
   if (state->bind_ip6[0]) SAFE_WRITE("bind_ip6|%s\n", state->bind_ip6);
@@ -447,6 +450,17 @@ void hub_config_write(hub_state_t *state) {
   for (int i = 0; i < state->ip_deny_count; i++)
     SAFE_WRITE("%s|%s|%ld\n", state->ip_deny[i].console ? "xc" : "x",
                state->ip_deny[i].pattern, (long)state->ip_deny[i].added);
+  /* 2.5.6: ah|<list>|<pattern>|<last_hit>|<hits> after the lists it names
+   * (a key of its own: an older hub reads a third w|/x| field as an op and
+   * would drop the entry; it skips an unknown key). */
+  for (int pass = 0; pass < 2; pass++) {
+    const hub_ip_acl_t *l = pass == 0 ? state->ip_allow : state->ip_deny;
+    int n = pass == 0 ? state->ip_allow_count : state->ip_deny_count;
+    for (int i = 0; i < n; i++)
+      if (l[i].hits)
+        SAFE_WRITE("ah|%s%s|%s|%lld|%llu\n", pass == 0 ? "w" : "x", l[i].console ? "c" : "",
+                   l[i].pattern, (long long)l[i].last_hit, l[i].hits);
+  }
 
   // Write named admin/oper records (a| and o| lines) — every record: a name
   // added, deleted and added again has one record per incarnation (each its
@@ -619,6 +633,7 @@ void hub_config_write(hub_state_t *state) {
     } else {
       (void)fsync_parent(HUB_CONFIG_FILE);
       g_config_saves++;
+      state->acl_hits_dirty = false;   /* the ah| lines are on disk */
     }
   }
   if (!saved)
@@ -668,6 +683,44 @@ static bool load_ip_acl_line(hub_state_t *state, char list, char *v, bool consol
   return r == IP_ACL_ADDED && !op && strcmp(v, e.pattern) == 0;
 }
 
+/* Body of an ah| line, "<w|x|wc|xc>|<pattern>|<last_hit>|<hits>" (2.5.6): the
+ * hits of the loaded entry it names (list, scope and canonical pattern).  A
+ * line that does not parse, or names no entry, is dropped silently: the
+ * next write leaves it out. */
+static void load_ip_acl_hits(hub_state_t *state, const char *v) {
+  const char *f[4];
+  size_t fl[4];
+  if (split_fields(v, f, fl, 4) != 4) return;
+  if (fl[0] < 1 || fl[0] > 2 || (f[0][0] != 'w' && f[0][0] != 'x') ||
+      (fl[0] == 2 && f[0][1] != 'c'))
+    return;
+  bool console = fl[0] == 2;
+  hub_ip_acl_t *l = f[0][0] == 'w' ? state->ip_allow : state->ip_deny;
+  int n = f[0][0] == 'w' ? state->ip_allow_count : state->ip_deny_count;
+  char num[24];
+  unsigned long long hits = 0;
+  long long last = 0;
+  if (fl[2] == 0 || fl[2] >= sizeof(num)) return;
+  memcpy(num, f[2], fl[2]);
+  num[fl[2]] = '\0';
+  for (const char *p = num; *p; p++) if (*p < '0' || *p > '9') return;
+  last = atoll(num);
+  if (fl[3] == 0 || fl[3] >= 21) return;
+  memcpy(num, f[3], fl[3]);
+  num[fl[3]] = '\0';
+  for (const char *p = num; *p; p++) if (*p < '0' || *p > '9') return;
+  errno = 0;
+  hits = strtoull(num, NULL, 10);
+  if (errno) return;
+  for (int i = 0; i < n; i++)
+    if (l[i].console == console && strlen(l[i].pattern) == fl[1] &&
+        memcmp(l[i].pattern, f[1], fl[1]) == 0) {
+      l[i].last_hit = (time_t)last;
+      l[i].hits = hits;
+      return;
+    }
+}
+
 // FIXED: Use PBKDF2 and improved error handling
 static bool config_load(hub_state_t *state, const char *password);
 
@@ -678,7 +731,165 @@ bool hub_config_load(hub_state_t *state, const char *password) {
   return ok;
 }
 
+/* The products a version line may name: this one and the other program's,
+ * whose config a renamed or copied file would be. */
+static bool cfg_product_known(const char *p) {
+  return strcmp(p, "ircbot") == 0 || strcmp(p, "irchub") == 0;
+}
+
+/* "N.N.N", digits only, at most CFG_VERSION_MAX bytes. */
+static bool cfg_version_valid(const char *v) {
+  size_t n = strlen(v);
+  int dots = 0;
+  bool digit = false;
+  if (n == 0 || n > CFG_VERSION_MAX) return false;
+  for (size_t i = 0; i < n; i++) {
+    if (v[i] >= '0' && v[i] <= '9') {
+      digit = true;
+    } else if (v[i] == '.' && digit) {
+      dots++;
+      digit = false;
+    } else {
+      return false;
+    }
+  }
+  return dots == 2 && digit;
+}
+
+/* The last refusal of config_version_check, one line: the file, the reason
+ * and both sides (binary and config, product + version).  -selftest's FAIL
+ * line and -id print it; empty after a load it did not refuse. */
+static char g_cfg_refusal[256];
+
+const char *hub_config_refusal(void) { return g_cfg_refusal; }
+
+static void cfg_refusal_set(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void cfg_refusal_set(const char *fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(g_cfg_refusal, sizeof(g_cfg_refusal), fmt, ap);
+  va_end(ap);
+}
+
+/* The version line as the summary shows it: printable ASCII only, else
+ * "(unprintable)" (it is decrypted config text). */
+static void cfg_line_show(const char *p, size_t n, char *out, size_t cap) {
+  bool ok = n < cap;
+  for (size_t i = 0; ok && i < n; i++)
+    ok = (unsigned char)p[i] >= 0x20 && (unsigned char)p[i] < 0x7f;
+  if (ok) {
+    memcpy(out, p, n);
+    out[n] = '\0';
+  } else {
+    usnprintf(out, cap, "(unprintable)");
+  }
+}
+
+/* A refusal goes to the log, and on a start to stderr: the person who copied a
+ * binary in front of a config reads the terminal, not the log.  -selftest and
+ * -id (read-only) print the g_cfg_refusal line instead, first, so the
+ * updater's capture of the selftest output holds it. */
+static void cfg_version_refuse(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void cfg_version_refuse(const char *fmt, ...) {
+  char msg[512];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(msg, sizeof(msg), fmt, ap);
+  va_end(ap);
+  hub_log_error("[CONFIG] %s\n", msg);
+  if (!g_hub_config_readonly) fprintf(stderr, "[CONFIG] %s\n", msg);
+}
+
+/* The config version gate (plan §3): run on the decrypted plaintext before
+ * any line is parsed or migrated.  false = refuse; the caller wipes the
+ * plaintext and leaves the file alone. */
+static bool config_version_check(const char *plain) {
+  const char *filename = HUB_CONFIG_FILE;
+  g_cfg_refusal[0] = '\0';
+  size_t n = strcspn(plain, "\n");
+  if (n > 0 && plain[n - 1] == '\r') n--;
+  if (n < 3 || strncmp(plain, "cv|", 3) != 0) {
+    if (strstr(plain, "\ncv|")) {
+      cfg_version_refuse("%s: its version line is not the first line; "
+                         "refusing to load it", filename);
+      cfg_refusal_set("%s: version line is not the first line: binary %s %s",
+                      filename, CFG_PRODUCT, HUB_VERSION);
+      return false;
+    }
+    if (hub_update_version_cmp(CFG_READ_FLOOR, CFG_VERSION_LINE_SINCE) >= 0) {
+      cfg_version_refuse("%s was written before %s; this build (irchub %s) "
+                         "reads configs from %s on: run %s first, then this build",
+                         filename, CFG_VERSION_LINE_SINCE, HUB_VERSION,
+                         CFG_READ_FLOOR, CFG_READ_FLOOR);
+      cfg_refusal_set("%s: no version line (written before %s): binary %s %s "
+                      "reads configs from %s", filename, CFG_VERSION_LINE_SINCE,
+                      CFG_PRODUCT, HUB_VERSION, CFG_READ_FLOOR);
+      return false;
+    }
+    hub_log_info("[CONFIG] %s has no version line (written before %s): read "
+                 "as before; the next write adds it.\n", filename,
+                 CFG_VERSION_LINE_SINCE);
+    return true;
+  }
+  char line[3 + CFG_PRODUCT_MAX + 1 + 2 * CFG_VERSION_MAX + 2];
+  char shown[sizeof(line)];
+  cfg_line_show(plain, n, shown, sizeof(shown));
+  if (n >= sizeof(line)) {
+    cfg_version_refuse("%s: malformed version line; refusing to load it", filename);
+    cfg_refusal_set("%s: malformed version line: binary %s %s, config %s", filename,
+                    CFG_PRODUCT, HUB_VERSION, shown);
+    return false;
+  }
+  memcpy(line, plain, n);
+  line[n] = '\0';
+  /* cv|<product>|<writer>|<min_reader>: the product first, so a config of
+   * the other program is refused before its versions mean anything here */
+  char *product = line + 3;
+  char *writer = strchr(product, '|');
+  if (writer) *writer++ = '\0';
+  char *reader = writer ? strchr(writer, '|') : NULL;
+  if (reader) *reader++ = '\0';
+  if (!reader || !cfg_product_known(product) || !cfg_version_valid(writer) ||
+      !cfg_version_valid(reader)) {
+    cfg_version_refuse("%s: malformed version line; refusing to load it", filename);
+    cfg_refusal_set("%s: malformed version line: binary %s %s, config %s", filename,
+                    CFG_PRODUCT, HUB_VERSION, shown);
+    return false;
+  }
+  if (strcmp(product, CFG_PRODUCT) != 0) {
+    cfg_version_refuse("%s is an %s config, not an %s one (a renamed or "
+                       "copied file?); refusing to load it", filename, product,
+                       CFG_PRODUCT);
+    cfg_refusal_set("%s: product mismatch: binary %s %s, config %s %s (min reader "
+                    "%s)", filename, CFG_PRODUCT, HUB_VERSION, product, writer, reader);
+    return false;
+  }
+  if (hub_update_version_cmp(writer, CFG_READ_FLOOR) < 0) {
+    cfg_version_refuse("%s was written by irchub %s; this build (%s) reads "
+                       "configs written by %s or newer: run %s first (upgrade "
+                       "start takes the steps), then this build",
+                       filename, writer, HUB_VERSION, CFG_READ_FLOOR, CFG_READ_FLOOR);
+    cfg_refusal_set("%s: config too old: binary %s %s reads configs from %s, "
+                    "config %s %s (min reader %s)", filename, CFG_PRODUCT, HUB_VERSION,
+                    CFG_READ_FLOOR, product, writer, reader);
+    return false;
+  }
+  if (hub_update_version_cmp(reader, HUB_VERSION) > 0) {
+    cfg_version_refuse("%s was written by irchub %s and needs irchub %s or "
+                       "newer; this build is %s", filename, writer, reader,
+                       HUB_VERSION);
+    cfg_refusal_set("%s: binary too old: binary %s %s, config %s %s needs %s or "
+                    "newer", filename, CFG_PRODUCT, HUB_VERSION, product, writer, reader);
+    return false;
+  }
+  if (hub_update_version_cmp(writer, HUB_VERSION) > 0)
+    hub_log_info("[CONFIG] %s was written by the newer irchub %s: lines this "
+                 "build does not know go at its next write.\n", filename, writer);
+  return true;
+}
+
 static bool config_load(hub_state_t *state, const char *password) {
+  g_cfg_refusal[0] = '\0';
   int cfg_bad_users = 0;     /* a|/o| lines that did not parse */
   int cfg_acl_fixed = 0;     /* w|/x| lines dropped, merged or canonicalised */
   struct stat cfg_st;
@@ -775,6 +986,12 @@ static bool config_load(hub_state_t *state, const char *password) {
     return false;
   }
   plaintext[plain_len] = 0;
+  if (!config_version_check((const char *)plaintext)) {
+    secure_wipe(plaintext, (size_t)plain_len);
+    free(plaintext);
+    hub_config_key_forget(state);
+    return false;
+  }
 
   // Parse configuration
   state->bot_count = 0;
@@ -1182,6 +1399,8 @@ static bool config_load(hub_state_t *state, const char *password) {
                  strcmp(k, "wc") == 0 || strcmp(k, "xc") == 0) {
         if (!load_ip_acl_line(state, k[0], v, k[1] == 'c'))
           cfg_acl_fixed++;
+      } else if (strcmp(k, "ah") == 0) {
+        load_ip_acl_hits(state, v);
       } else if (strcmp(k, "ssh") == 0 || strcmp(k, "conn") == 0) {
         /* an invalid line leaves the built-in: a damaged file never loosens
          * a limit below its floor */
