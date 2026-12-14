@@ -590,8 +590,8 @@ static const cmd_def_t CMDS[] = {
   {"log", "off", 0, B_LOCAL, 0, 0, CF_NONE, 0, NULL, "log off", "line mode: stop the log lines", NULL},
   {"log", "filter", 0, B_LOCAL, 1, 64, CF_NONE, 0, NULL, "log filter <text|clear>", "full screen: log view lines containing <text>", NULL},
   {"acl", "list", CMD_ADMIN_LIST_ALLOWLIST, B_NONE, 0, 0, CF_NONE, 0, NULL, "acl list", "the allow and deny lists, and the temporary blocks in force", NULL},
-  {"acl", "add", 0, B_ACL, 2, 1, CF_NONE, 0, NULL, "acl add allow|deny <ip[/n]> [console]", "add an address or network (console: applies only to SSH logins)", NULL},
-  {"acl", "del", 0, B_ACL, 2, 1, CF_YN, 0, NULL, "acl del allow|deny <ip[/n]> [console]", "remove an address or network (asks y/N)", NULL},
+  {"acl", "add", 0, B_ACL, 2, 1, CF_NONE, 0, NULL, "acl add allow|deny <ip[/n]> [console] [global] [reason]", "add an address or network (console: applies only to SSH logins; global: deny on every hub), with an optional reason", NULL},
+  {"acl", "del", 0, B_ACL, 2, 2, CF_YN, 0, NULL, "acl del allow|deny <ip[/n]> [console] [global]", "remove an address or network (asks y/N; global: from every hub)", NULL},
   {"acl", "unblock", CMD_ADMIN_ACL_UNBLOCK, B_ARG, 1, 0, CF_NONE, 0, NULL, "acl unblock <ip>", "lift a temporary block now and forget its repeats", "acl list shows the blocks"},
   {"option", "list", CMD_ADMIN_GET_OPT_FLAGS, B_NONE, 0, 0, CF_NONE, 0, NULL, "option list", "the network option flags", NULL},
   {"option", "set", CMD_ADMIN_SET_OPT_FLAGS, B_OPT_SET, 1, 0, CF_YN, PRE_OPT, NULL, "option set <flags|->", "set the network option flags (- clears)", NULL},
@@ -870,13 +870,18 @@ static const struct {
    "allow|deny\twhich list\n"
    "ip[/n]\tan IPv4 or IPv6 address, or a network as address/prefix\n"
    "console\toptional scope word: the entry applies only once the connection says SSH "
-   "(bots and other hubs are not affected); without it the entry applies to everything",
-   "acl add allow 203.0.113.0/24\nacl add deny 198.51.100.9\nacl add allow 203.0.113.7 console"},
+   "(bots and other hubs are not affected); without it the entry applies to everything\n"
+   "global\toptional, deny only: the entry goes to every hub of the network and wins over "
+   "their allow lists; never your own address, a hub's or a bot's\n"
+   "reason\toptional, the rest of the line (120 bytes, no |); quote it if it starts with "
+   "console or global.  acl list shows it, and who added the entry",
+   "acl add allow 203.0.113.0/24\nacl add deny 198.51.100.9 port scanner\nacl add allow 203.0.113.7 console\nacl add deny 192.0.2.0/24 global scanners"},
   {"acl", "del",
    "allow|deny\twhich list\n"
    "ip[/n]\tthe entry exactly as acl list shows it\n"
-   "console\tgive it for an entry that was added with it (asks y/N)",
-   "acl del deny 198.51.100.9\nacl del allow 203.0.113.7 console"},
+   "console\tgive it for an entry that was added with it (asks y/N)\n"
+   "global\ta global entry: removed from every hub",
+   "acl del deny 198.51.100.9\nacl del allow 203.0.113.7 console\nacl del deny 192.0.2.0/24 global"},
   {"acl", "unblock",
    "ip\tthe address as acl list shows it under Blocked (IPv6: any address of the /64, or "
    "the /64 itself); lifts its block on everything and on the console, and its next block "
@@ -1181,21 +1186,29 @@ static const topic_t TOPICS[] = {
   {"log filter clear", "drop the log view filter", "log filter clear",
    "The log view shows every line again.", "log filter clear"},
   /* acl */
-  {"acl add allow", "the allow list", "acl add allow <ip[/n]> [console]",
+  {"acl add allow", "the allow list", "acl add allow <ip[/n]> [console] [reason]",
    "Once the allow list has an entry, only the addresses on it may connect (console entries: only SSH logins).",
    "acl add allow 203.0.113.0/24"},
-  {"acl add deny", "the deny list", "acl add deny <ip[/n]> [console]",
+  {"acl add deny", "the deny list", "acl add deny <ip[/n]> [console] [global] [reason]",
    "A listed address is refused, and an open inbound connection from it is closed.",
    "acl add deny 198.51.100.9"},
   {"acl add console", "the entry applies to SSH logins only", "acl add allow|deny <ip[/n]> console",
    "Bots and other hubs are not affected; without it the entry applies to everything.",
    "acl add allow 203.0.113.7 console"},
+  {"acl add global", "deny on every hub of the network", "acl add deny <ip[/n]> [console] global [reason]",
+   "Deny only. Every hub gets the entry and it wins over their own allow lists; a hub never refuses its own peers by it. Refused when it covers your address, a hub's or a bot's.",
+   "acl add deny 192.0.2.0/24 global scanners"},
+  {"acl add reason", "why the entry is there", "acl add allow|deny <ip[/n]> [console] [global] <reason>",
+   "The rest of the line, at most 120 bytes and no |; quote it if it starts with console or global. acl list shows it with the admin who added the entry.",
+   "acl add deny 198.51.100.9 port scanner"},
   {"acl del allow", "remove an allow list entry", "acl del allow <ip[/n]> [console]",
    "The entry exactly as acl list shows it (asks y/N).", "acl del allow 203.0.113.0/24"},
-  {"acl del deny", "remove a deny list entry", "acl del deny <ip[/n]> [console]",
+  {"acl del deny", "remove a deny list entry", "acl del deny <ip[/n]> [console] [global]",
    "The entry exactly as acl list shows it (asks y/N).", "acl del deny 198.51.100.9"},
   {"acl del console", "an entry that was added with console", "acl del allow|deny <ip[/n]> console",
    "Give it for an entry that was added with it.", "acl del allow 203.0.113.7 console"},
+  {"acl del global", "a global entry, from every hub", "acl del deny <ip[/n]> [console] global",
+   "Removes it on every hub of the network (asks y/N).", "acl del deny 192.0.2.0/24 global"},
   /* user */
   {"user list admin", "admins only", "user list admin", "Every admin with key, last seen and masks.",
    "user list admin"},
@@ -3501,12 +3514,44 @@ static bool build_payload(console_ui_t *ui, const cmd_def_t *c, const words_t *w
       *why = "say which list";
       return false;
     }
-    if (na > 3 || (na == 3 && strcasecmp(a[2], "console"))) {
-      *why = "the only scope word is console";
-      *hint = "acl add allow|deny <ip[/n]> [console]";
-      return false;
+    /* <ip[/n]> [console] [global] [reason...] (2.5.7): global = the
+     * mesh-wide deny list; the reason is the rest of the line as typed, add
+     * only; quoted, it may start with a scope word */
+    int i = 2;
+    bool cscope = false, global = false;
+    if (i < na && !strcasecmp(a[i], "console")) {
+      cscope = true;
+      i++;
     }
-    w = na == 3 ? usnprintf(o, cap, "%s|console", a[1]) : usnprintf(o, cap, "%s", a[1]);
+    if (i < na && !strcasecmp(a[i], "global")) {
+      global = true;
+      i++;
+    }
+    char reason[ACL_REASON_MAX + 8] = "";
+    if (i < na) {
+      if (!add || !ws->line) {
+        *why = "the scope words are console and global";
+        *hint = "acl del allow|deny <ip[/n]> [console] [global]";
+        return false;
+      }
+      const char *rest = ws->line + ws->off[argi + i];
+      size_t rl = strlen(rest);
+      while (rl > 0 && rest[rl - 1] == ' ') rl--;
+      if (rl >= 2 && rest[0] == '"' && rest[rl - 1] == '"') {
+        rest++;
+        rl -= 2;
+      }
+      if (rl > ACL_REASON_MAX || memchr(rest, '|', rl)) {
+        *why = "an acl reason is at most 120 bytes and has no '|'";
+        return false;
+      }
+      memcpy(reason, rest, rl);
+      reason[rl] = '\0';
+    }
+    w = reason[0] || global
+            ? usnprintf(o, cap, "%s|%s|%s|%s", a[1], cscope ? "console" : "",
+                        global ? "global" : "", reason)
+            : usnprintf(o, cap, "%s%s", a[1], cscope ? "|console" : "");
     break;
   }
   case B_USER_LIST:
@@ -4064,7 +4109,7 @@ static void run_line(console_ui_t *ui, const char *line) {
   int na = ws.n - argi;
   bool rest_arg = (c->build == B_LOCAL && c->sub && !strcmp(c->sub, "filter")) ||
                   (c->build == B_BAN && strcmp(c->sub, "list") && strcmp(c->sub, "del")) ||
-                  c->build == B_CHAN_KICK;
+                  c->build == B_CHAN_KICK || (c->build == B_ACL && !strcmp(c->sub, "add"));
   if (na < c->nargs || (!rest_arg && na > c->nargs + c->optargs)) {
     char m[160];
     usnprintf(m, sizeof(m), "usage: %s", c->usage);
@@ -4208,8 +4253,14 @@ static void run_line(console_ui_t *ui, const char *line) {
     if (!strcasecmp(a1, "now")) usnprintf(q, sizeof(q), "Purge every tombstone now, here and on all other hubs? (y/N)");
     else usnprintf(q, sizeof(q), "Purge tombstones older than %s days, here and on all other hubs? (y/N)", a1);
   } else if (op == CMD_ADMIN_DEL_ALLOWLIST || op == CMD_ADMIN_DEL_DENYLIST) {
-    usnprintf(q, sizeof(q), "Remove %s from the %s list? (y/N)", a2,
-              op == CMD_ADMIN_DEL_ALLOWLIST ? "allow" : "deny");
+    char pl[sizeof(payload) + 1];   /* 2.5.7: a global entry says so */
+    memcpy(pl, payload, plen);
+    pl[plen] = '\0';
+    if (strstr(pl, "|global"))
+      usnprintf(q, sizeof(q), "Remove %s from the global deny list, on every hub? (y/N)", a2);
+    else
+      usnprintf(q, sizeof(q), "Remove %s from the %s list? (y/N)", a2,
+                op == CMD_ADMIN_DEL_ALLOWLIST ? "allow" : "deny");
   } else if (op == CMD_ADMIN_SET_LOG_LEVEL) {
     int lvl = level_arg(a2);
     usnprintf(q, sizeof(q), "Set the %s log level to %s? (y/N)", payload[0] ? "console" : "file",
@@ -4351,8 +4402,10 @@ static const arg_comp_t ARG_COMP[] = {
   {"log", "filter", 0, CK_WORDS, "clear"},
   {"acl", "add", 0, CK_WORDS, "allow deny"},
   {"acl", "del", 0, CK_WORDS, "allow deny"},
-  {"acl", "add", 2, CK_WORDS, "console"},
-  {"acl", "del", 2, CK_WORDS, "console"},
+  {"acl", "add", 2, CK_WORDS, "console global"},
+  {"acl", "del", 2, CK_WORDS, "console global"},
+  {"acl", "add", 3, CK_WORDS, "global"},
+  {"acl", "del", 3, CK_WORDS, "global"},
   {"user", "list", 0, CK_WORDS, "admin oper"},
   {"user", "add", 0, CK_WORDS, "admin oper"},
   {"user", "set", 1, CK_WORDS, "key flags"},

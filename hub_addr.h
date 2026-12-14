@@ -69,6 +69,8 @@ int hub_sockaddr_from_ip(const char *ip, int port, struct sockaddr_storage *ss,
 const char *hub_limit_key(const char *ip, char *out, size_t cap);
 /* "", "0.0.0.0" or an all-zero IPv6 literal ("::"): every address. */
 bool hub_ip_is_wild(const char *ip);
+/* 127.0.0.0/8 or ::1. */
+bool hub_ip_is_loopback(const char *ip);
 /* "[v6]:port", "host:port", or with defport > 0 a bare "host" / "[v6]".
  * host gets the address without brackets.  An unbracketed text with two or
  * more ':' ("::1:80") is refused as ambiguous: IPv6 with a port needs [ ].

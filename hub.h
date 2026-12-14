@@ -1190,9 +1190,16 @@ typedef struct {
 #define HL_ENTRIES_MAX    10     /* ircbot MAX_HUBS */
 #define HL_VALUE_MAX      (HL_ENTRIES_MAX * (HL_ADDR_MAX + 1 + HL_FP_LEN + 1))
 #define HK_LINE_MAX       (HL_VALUE_MAX + 64)  /* b|<uuid>|hl|<value>|<ts> */
+/* 2.5.7 global deny list (hub_gacl_t, below): live entries, live +
+ * tombstones, fields of a gx| line, and one gx| line at its caps. */
+#define MAX_GLOBAL_ACL_LIVE 64
+#define MAX_GLOBAL_ACL      128
+#define GACL_FIELDS         9
+#define GACL_LINE_MAX       640
 /* What rv| and hs| add to a bulk payload at their caps. */
 #define REVOKE_RECORDS_MAX \
-  ( MAX_REVOKED * RV_LINE_MAX + (HUB_GSETTINGS_MAX + MAX_CRON_RECS) * HS_LINE_MAX )
+  ( MAX_REVOKED * RV_LINE_MAX + (HUB_GSETTINGS_MAX + MAX_CRON_RECS) * HS_LINE_MAX + \
+    MAX_GLOBAL_ACL * GACL_LINE_MAX )   /* + gx| (2.5.7), which rides with them */
 /* What uf| and uc| add to a bulk payload at their caps. */
 #define USER_ACCESS_RECORDS_MAX \
   ( MAX_HUB_USER_FLAGS * UF_LINE_MAX + MAX_HUB_CHAN_BINDS * UC_LINE_MAX )
@@ -1318,6 +1325,8 @@ typedef struct { int rep; int live; } global_ban_slot_t;
     (size_t)MAX_BANS_TOTAL       * BU_LINE_MAX     + \
     (size_t)2 * MAX_IP_ACL_ENTRIES * IP_ACK_LINE_MAX + \
     (size_t)2 * MAX_IP_ACL_ENTRIES * IP_ACL_HIT_LINE_MAX + \
+    (size_t)2 * MAX_IP_ACL_ENTRIES * ACL_META_LINE_MAX + \
+    (size_t)MAX_GLOBAL_ACL * IP_ACL_HIT_LINE_MAX + \
     (size_t)MAX_PEERS            * 512 )
 #define HUB_CONFIG_PER_BOT_MAX ((size_t)MAX_BOT_ENTRIES * 1100)
 
@@ -1741,6 +1750,15 @@ typedef struct {
 #define IP_ACL_INPUT_MAX   50          /* typed / loaded: 45-char IPv6 text + "/128" + NUL */
 #define IP_ACK_LINE_MAX    72          /* xc|<pattern>|<20-char ts>\n + NUL */
 #define IP_ACL_HIT_LINE_MAX 96         /* ah|xc|<pattern>|<20-char ts>|<20-digit hits>\n + NUL */
+/* 2.5.7: who set an entry and why (am| lines, acl list BY / REASON).  The
+ * reason is typed text: at most ACL_REASON_MAX bytes of UTF-8, no control
+ * characters and no '|' (as a ban reason); the name rides field_codec, so
+ * its stored form is up to 3x. */
+#define ACL_REASON_MAX     120
+#define ACL_BY_NAME_MAX    63          /* hub_user_record_t.name - 1 */
+#define ACL_META_LINE_MAX  512         /* am|xc|<pattern>|<uuid>|<name esc>|<reason>\n + NUL */
+_Static_assert(6 + IP_ACL_PATTERN_MAX + 37 + 3 * ACL_BY_NAME_MAX + ACL_REASON_MAX + 4 <=
+               ACL_META_LINE_MAX, "ACL_META_LINE_MAX fits a whole am| line");
 typedef struct {
   char     pattern[IP_ACL_PATTERN_MAX];
   uint8_t  net[16];          /* network bytes, host bits cleared */
@@ -1753,7 +1771,30 @@ typedef struct {
    * the next config write, at the latest on a graceful shutdown. */
   time_t   last_hit;
   unsigned long long hits;
+  /* 2.5.7: the admin who added it (uuid, and the name it had then) and the
+   * reason typed; all "" for an entry from an older config. */
+  char     by_uuid[37];
+  char     by_name[ACL_BY_NAME_MAX + 1];
+  char     reason[ACL_REASON_MAX + 1];
 } hub_ip_acl_t;
+
+/* 2.5.7: a mesh-wide deny entry (hub_gacl.c), synced as
+ *   gx|<pattern>|<a|c>|<add_ts>|<del_ts>|<by_uuid>|<by_name>|<by_hub>|<reason>|<del_by>
+ * e carries pattern/net/scope, who added it and why, and this hub's own hits
+ * (never synced; saved as ah|g / ah|gc).  Live when add_ts > del_ts.
+ * MAX_GLOBAL_ACL counts live entries AND tombstones; an add past
+ * MAX_GLOBAL_ACL_LIVE live entries is refused. */
+/* MAX_GLOBAL_ACL_LIVE / MAX_GLOBAL_ACL / GACL_LINE_MAX: above, with
+ * REVOKE_RECORDS_MAX (the bulk ceilings use them). */
+_Static_assert(3 + IP_ACL_PATTERN_MAX + 3 + 2 * 20 + 3 * 37 + 3 * ACL_BY_NAME_MAX +
+               ACL_REASON_MAX + 12 <= GACL_LINE_MAX, "GACL_LINE_MAX fits a whole gx| line");
+typedef struct {
+  hub_ip_acl_t e;
+  time_t       add_ts, del_ts;
+  char         by_hub[37];   /* the hub the add was typed on */
+  char         del_by[37];   /* the admin who removed it (uuid) */
+} hub_gacl_t;
+enum { GACL_SAME, GACL_STORED, GACL_ADDED, GACL_REMOVED };
 
 typedef struct {
   /* The address as configured: an IP literal (canonical text) or, since
@@ -1877,6 +1918,7 @@ typedef struct {
   bool superseded;              /* a newer session of this bot replaced it */
   bool p2_seen;                 /* peer: it sent a CMD_PRESENCE2 record     */
   bool p2_d;                    /* peer: its own S said caps d (G1 detail)   */
+  bool p2_g;                    /* peer: its own S said caps g (2.5.7 gx|)   */
   bool p2_dsent;                /* ... and our detail snapshot went to it    */
   bool peer_heard;              /* peer: a frame from it opened (a dialled  */
                                 /* link is not up until the far end speaks) */
@@ -2303,7 +2345,7 @@ typedef struct {
  *   K|count|fnv64|ownfnv                    replaces H on a d-link
  *   V|o:e:i,... / U|...                     detail digest (V asks for U back)
  *   Y|origin                                pull: answered with that origin's N at ttl 0 */
-#define P2_CAPS_SELF       "d"
+#define P2_CAPS_SELF       "d,g"   /* d: detail (G1); g: global ACL (2.5.7) */
 #define P2_BODY_FIELDS_MAX 12                    /* b has 9; room for later fields */
 #define P2_BODY_MAX        (CHAN_STATE_MAX + 64) /* the longest: a j body          */
 #define P2_MAX_ITEMS       (1 + MAX_PEERS + 3 * P2_MAX_BOTS)
@@ -2677,6 +2719,9 @@ typedef struct {
   int ip_allow_count;
   hub_ip_acl_t ip_deny[MAX_IP_ACL_ENTRIES];
   int ip_deny_count;
+  /* 2.5.7: the mesh-wide deny list (hub_gacl.c), live + tombstones */
+  hub_gacl_t gacl[MAX_GLOBAL_ACL];
+  int gacl_count;
   bool ip_acl_changed;
   /* 2.5.6: an entry's hits changed since the config was last written; the
    * graceful shutdown writes it then (never on the hit path). */
@@ -2968,8 +3013,11 @@ bool hub_ip_acl_permits(const hub_state_t *state, const char *ip);
  * digits and <= 32 for IPv4, 3 digits and <= 128 for IPv6, into a canonical
  * entry with the host bits cleared (added = 0).  False on anything else. */
 bool hub_ip_acl_parse(const char *in, hub_ip_acl_t *out);
+/* 2.5.7: entry e covers address ip (any scope). */
+bool hub_ip_acl_covers(const hub_ip_acl_t *e, const char *ip);
 /* 0 = permitted, 1 = on the denylist, 2 = not on a non-empty allowlist, over
  * the entries of one scope (console or not) of the client's family. */
+/* 0 permit, 1 local deny, 2 not in the allow list, 3 global deny (2.5.7). */
 int hub_ip_acl_verdict(const hub_state_t *state, const char *ip, bool console);
 /* hub_ip_acl_verdict for a connection being decided (2.5.6): the entry that
  * decided it (the deny entry that matched, or the allow entry that let it
@@ -3019,6 +3067,11 @@ bool hub_uuid_shape(const char *u);
 #define HUB_WHO_MAX   160
 const char *hub_who(const hub_state_t *state, char kind, const char *uuid);
 const char *hub_who_client(const hub_state_t *state, const hub_client_t *c);
+/* A bot's address as the network sees it (2.5.7): its link's address, but
+ * this hub's public address when the bot came in over loopback (same host)
+ * and that address is known.  Shown in bot list, sent in its presence item,
+ * and what maxperhost groups by.  ACLs, limits and logs keep c->ip. */
+const char *hub_bot_addr(const hub_state_t *state, const hub_client_t *c);
 /* list: 'w' (allow) or 'x' (deny).  Add refuses a duplicate (same network
  * and prefix) or a full list; remove matches the same way. */
 typedef enum { IP_ACL_ADDED, IP_ACL_DUPLICATE, IP_ACL_FULL, IP_ACL_BAD_LIST } ip_acl_add_t;
@@ -3385,6 +3438,24 @@ bool hub_revoke_merge(hub_state_t *state, const hub_revoked_t *in);
 bool hub_revoke_parse(const char *rest, hub_revoked_t *out);
 int  hub_revoke_format(const hub_revoked_t *r, char *buf, size_t cap);
 bool hub_revoke_append(hub_state_t *state, char *buf, int max_len, int *off);
+/* hub_gacl.c — the mesh-wide deny list (2.5.7). */
+bool hub_gacl_live(const hub_gacl_t *g);
+int hub_gacl_live_count(const hub_state_t *state);
+hub_gacl_t *hub_gacl_find(hub_state_t *state, const hub_ip_acl_t *e);
+/* rest = the line after "gx|".  False on any field out of bounds. */
+bool hub_gacl_parse(const char *rest, hub_gacl_t *out);
+/* The whole "gx|...\n" line; -1 when it does not fit. */
+int hub_gacl_format(const hub_gacl_t *g, char *buf, size_t cap);
+/* Merge one record; *change = GACL_SAME / STORED (merged, same liveness) /
+ * ADDED / REMOVED.  The stored record, NULL when dropped. */
+hub_gacl_t *hub_gacl_merge(hub_state_t *state, const hub_gacl_t *in, int *change);
+bool hub_gacl_append(hub_state_t *state, char *buf, int max_len, int *off);
+int hub_gacl_purge(hub_state_t *state, time_t cutoff);
+int hub_p2_hubs_without(hub_state_t *state, char cap, char *out, size_t outcap);
+/* A configured peer of this hub, or 127.0.0.1 / ::1: never refused by a
+ * global entry. */
+bool hub_gacl_exempt(const hub_state_t *state, const char *ip);
+bool hub_gacl_trusted_lo(const char *ip);
 bool hub_revoke_from_bot(hub_state_t *state, const bot_config_t *b);
 int  hub_retire_revoked_bots(hub_state_t *state);
 /* A bot's hl| hub list is well formed (hub_storage.c). */

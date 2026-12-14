@@ -1409,7 +1409,7 @@ bool check_ip_access_lists(hub_state_t *state, const char *ip) {
     int verdict = hub_ip_acl_check(state, ip, false);   /* counts the entry's hit */
     if (verdict == 0) return true;
     hub_log_warning("[ACCESS_CONTROL] IP %s denied (%s)\n", ip,
-            verdict == 1 ? "denylist" : "not in allowlist");
+            verdict == 1 ? "denylist" : verdict == 3 ? "global denylist" : "not in allowlist");
     return false;
 }
 
@@ -2501,7 +2501,7 @@ bool hub_roster_p2_own(hub_state_t *state, p2_items_t *out) {
     p2_body_num(body, cap, &o, (long long)c->bot_started);
     p2_body_add(body, cap, &o, c->bot_variant);
     p2_body_num(body, cap, &o, (long long)c->connected_at);
-    p2_body_add(body, cap, &o, c->ip);
+    p2_body_add(body, cap, &o, hub_bot_addr(state, c));
     p2_body_add(body, cap, &o, c->bot_cron);
     char ord[24];
     usnprintf(ord, sizeof(ord), "%llu", (unsigned long long)c->bot_link_ord);
@@ -3732,6 +3732,32 @@ static void sd_push(hub_state_t *state, hub_client_t *c, const char *packet,
   free(sel);
 }
 
+/* 2.5.7: the sync text a peer compares against.  A peer whose presence S
+ * lacks caps g (a hub before 2.5.7) never stores gx| lines, so they are left
+ * out of what it is digested and pushed against: else the gx kind would
+ * differ every round.  Returns full itself, or a heap copy without gx| lines
+ * (*owned set, the caller frees it). */
+static const char *sync_view_for(const hub_client_t *c, const char *full, char **owned) {
+  *owned = NULL;
+  if (c->p2_g || !strstr(full, "gx|")) return full;
+  size_t n = strlen(full);
+  char *o = malloc(n + 1);
+  if (!o) return full;
+  size_t w = 0;
+  for (const char *p = full; *p;) {
+    const char *nl = strchr(p, '\n');
+    size_t len = nl ? (size_t)(nl - p) + 1 : strlen(p);
+    if (strncmp(p, "gx|", 3) != 0) {
+      memcpy(o + w, p, len);
+      w += len;
+    }
+    p += len;
+  }
+  o[w] = '\0';
+  *owned = o;
+  return o;
+}
+
 /* One periodic anti-entropy round: to each peer the digest of `full` (our
  * hub_generate_sync_packet text), or the full state to a peer whose version
  * is not known yet, on every SYNC_DIGEST_FULL_EVERY-th round (S2, the
@@ -3739,20 +3765,39 @@ static void sd_push(hub_state_t *state, hub_client_t *c, const char *packet,
 void hub_anti_entropy_round(hub_state_t *state, const char *full) {
   char *dg = malloc(SYNC_DIGEST_MAX);
   long dl = dg ? sdg_digest(full, strlen(full), dg, SYNC_DIGEST_MAX) : -1;
+  /* the digest without gx| for peers before 2.5.7, built on first need */
+  char *dg_old = NULL, *old_text = NULL;
+  long dl_old = -2;
   lane_t lane = strlen(full) > 1024 ? LANE_BULK : LANE_DELTA;
   for (int i = 0; i < state->client_count; i++) {
     hub_client_t *c = state->clients[i];
     if (c->type != CLIENT_HUB || !c->authenticated) continue;
     bool digest = dl > 0 && peer_version_level(state, c) == 2 &&
                   ++c->sd_rounds % SYNC_DIGEST_FULL_EVERY != 0;
+    const char *d = dg;
+    if (digest && !c->p2_g) {
+      if (dl_old == -2) {
+        char *owned;
+        const char *v = sync_view_for(c, full, &owned);
+        dl_old = -1;
+        if (owned && (dg_old = malloc(SYNC_DIGEST_MAX)))
+          dl_old = sdg_digest(v, strlen(v), dg_old, SYNC_DIGEST_MAX);
+        old_text = owned;
+      }
+      if (old_text) d = dl_old > 0 ? dg_old : NULL;
+      if (!d) digest = false;
+    }
     if (digest) {
-      sd_send(c, dg);
+      sd_send(c, d);
       g_hub_stats.sd_tx++;
     } else {
       hub_peer_enqueue_sync(state, c, CMD_PEER_BCAST, lane, full, NULL, 0);
     }
   }
   free(dg);
+  free(dg_old);
+  if (old_text) secure_wipe(old_text, strlen(old_text));
+  free(old_text);
 }
 
 /* G3: the kinds that differed this round on peer c's link, counted across
@@ -3797,6 +3842,16 @@ static void process_sync_digest(hub_state_t *state, hub_client_t *peer, const ch
   char *full = malloc(MAX_SYNC_PAYLOAD);
   if (!full) return;
   hub_generate_sync_packet(state, full, MAX_SYNC_PAYLOAD);
+  {
+    char *owned;
+    sync_view_for(peer, full, &owned);   /* 2.5.7: no gx| for a peer before it */
+    if (owned) {
+      secure_wipe(full, strlen(full));   /* the old tail past the new end too */
+      usnprintf(full, MAX_SYNC_PAYLOAD, "%s", owned);
+      secure_wipe(owned, strlen(owned));
+      free(owned);
+    }
+  }
   char (*kinds)[SDG_KIND_MAX + 1] = calloc(SDG_KINDS_MAX, sizeof(*kinds));
   if (!kinds) {
     free(full);
@@ -4569,6 +4624,9 @@ void hub_generate_sync_packet(hub_state_t *state, char *buffer, int max_len) {
   /* Mesh-wide settings and the revoke list. */
   hub_gsetting_append(state, buffer, max_len, &offset);
   hub_revoke_append(state, buffer, max_len, &offset);
+  /* 2.5.7: the global deny list (stripped for a peer without caps g, see
+   * sync_view_for) */
+  hub_gacl_append(state, buffer, max_len, &offset);
 
   // 2. Include bot entries
   for (int i = 0; i < state->bot_count; i++) {
@@ -4742,6 +4800,24 @@ static int global_channel_modes(hub_state_t *state, const char *chan) {
   return l ? l->modes : 0;
 }
 
+/* One [ACCESS_CONTROL] line when a global entry goes live or is removed, on
+ * the hub the admin typed it on and on every hub it reaches (2.5.7 plan §7):
+ * the admin and the origin hub by name + uuid. */
+static void gacl_log_change(hub_state_t *state, const hub_gacl_t *g, int change,
+                            const char *where) {
+  const char *scope = g->e.console ? " (console)" : "";
+  if (change == GACL_ADDED) {
+    hub_log_info("[ACCESS_CONTROL] Global deny %s%s added by %s on %s%s%s%s\n", g->e.pattern,
+                 scope, g->e.by_uuid[0] ? hub_who(state, 'u', g->e.by_uuid) : "an unknown admin",
+                 where ? where : g->by_hub[0] ? hub_who(state, 'h', g->by_hub) : "an unknown hub",
+                 g->e.reason[0] ? " reason \"" : "", g->e.reason, g->e.reason[0] ? "\"" : "");
+  } else if (change == GACL_REMOVED) {
+    hub_log_info("[ACCESS_CONTROL] Global deny %s%s removed by %s%s%s\n", g->e.pattern, scope,
+                 g->del_by[0] ? hub_who(state, 'u', g->del_by) : "an unknown admin",
+                 where ? " on " : "", where ? where : "");
+  }
+}
+
 static void process_peer_sync(hub_state_t *state, char *payload,
                               int origin_fd, bool bcast) {
   char *saveptr;
@@ -4886,6 +4962,27 @@ static void process_peer_sync(hub_state_t *state, char *payload,
         if (fwd_offset < (int)sync_cap - HS_LINE_MAX) {
           int wfwd = usnprintf(forward_buf + fwd_offset, sync_cap - (size_t)fwd_offset,
                               "%s\n", line);
+          if (wfwd > 0) fwd_offset += wfwd;
+        }
+      }
+      line = strtok_r(NULL, "\n", &saveptr);
+      continue;
+    }
+
+    /* gx|...: a global deny entry (2.5.7, hub_gacl.c), merged field-wise. */
+    if (strncmp(line, "gx|", 3) == 0) {
+      hub_gacl_t in;
+      int change = GACL_SAME;
+      hub_gacl_t *g = NULL;
+      if (!hub_gacl_parse(line + 3, &in)) {
+        hub_log_warning("[MESH] Dropped malformed gx| line from peer\n");
+      } else if ((g = hub_gacl_merge(state, &in, &change)) && change != GACL_SAME) {
+        updates++;
+        state->config_dirty = true;
+        state->ip_acl_changed = true;
+        if (change == GACL_ADDED || change == GACL_REMOVED) gacl_log_change(state, g, change, NULL);
+        if (fwd_offset < (int)sync_cap - GACL_LINE_MAX) {
+          int wfwd = hub_gacl_format(g, forward_buf + fwd_offset, sync_cap - (size_t)fwd_offset);
           if (wfwd > 0) fwd_offset += wfwd;
         }
       }
@@ -5450,6 +5547,7 @@ int hub_execute_purge(hub_state_t *state, time_t cutoff, reply_t *tombs) {
   // --- Channel-binding tombstones, and flags / bindings whose user is gone
   //     (a live user's "*" del stays: hub_access_purge) ---
   purged_count += hub_access_purge(state, cutoff);
+  purged_count += hub_gacl_purge(state, cutoff);   /* 2.5.7 global deny tombstones */
 
   // --- Purge tombstoned bots (d=1 entry present, regardless of is_active) ---
   // Heap-allocated: bot_config_t[MAX_BOTS] is ~6.8 MB, too large for the stack.
@@ -5681,6 +5779,42 @@ const char *hub_who_client(const hub_state_t *state, const hub_client_t *c) {
   return who_clean(out);
 }
 
+/* A presence caps list ("d,g") holds the one-letter capability cap. */
+static bool caps_has(const char *caps, char cap) {
+  for (const char *p = caps;;) {
+    const char *q = strchr(p, ',');
+    size_t n = q ? (size_t)(q - p) : strlen(p);
+    if (n == 1 && p[0] == cap) return true;
+    if (!q) return false;
+    p = q + 1;
+  }
+}
+
+/* 2.5.7: the hubs whose presence record lacks capability `cap` (g = global
+ * ACL), names comma-separated into out.  Their count. */
+int hub_p2_hubs_without(hub_state_t *state, char cap, char *out, size_t outcap) {
+  int n = 0;
+  size_t at = 0;
+  if (outcap) out[0] = '\0';
+  p2_state_t *p = state->p2;
+  for (int i = 0; p && i < p->nrecs; i++) {
+    if (caps_has(p->recs[i].caps, cap)) continue;
+    const mesh_hub_t *mh = mesh_hub_find(state, p->recs[i].origin);
+    const char *nm = mh && mh->name[0] ? mh->name : p->recs[i].origin;
+    if (at < outcap) {
+      int w = usnprintf(out + at, outcap - at, "%s%s", n ? ", " : "", nm);
+      if (w > 0) at += (size_t)w < outcap - at ? (size_t)w : outcap - at - 1;
+    }
+    n++;
+  }
+  return n;
+}
+
+const char *hub_bot_addr(const hub_state_t *state, const hub_client_t *c) {
+  if (state->public_ip[0] && hub_ip_is_loopback(c->ip)) return state->public_ip;
+  return c->ip;
+}
+
 static bot_config_t *bot_by_uuid(hub_state_t *state, const char *uuid) {
   for (int i = 0; i < state->bot_count; i++)
     if (strcmp(state->bots[i].uuid, uuid) == 0) return &state->bots[i];
@@ -5762,7 +5896,7 @@ static void reply_bot(hub_state_t *state, reply_t *r, const bot_config_t *b) {
     reply_kv(r, "hub", "local");
     if (state->hub_uuid[0]) reply_kv(r, "hub_uuid", state->hub_uuid);
     reply_kv(r, "hub_name", hub_display_name(state));
-    reply_kv(r, "ip", c->ip);
+    reply_kv(r, "ip", hub_bot_addr(state, c));
     reply_kvi(r, "since", (long long)c->connected_at);
   } else if (e) {
     if (e->version[0]) reply_kv(r, "ver", e->version);
@@ -6045,7 +6179,7 @@ static void bot_move_act(hub_state_t *state, const char *by, const bot_config_t 
   if (strcmp(kind, "hub") == 0 && !to[0]) {
     time_t since = c->connected_at;
     char ip[64];
-    usnprintf(ip, sizeof(ip), "%s", c->ip);
+    usnprintf(ip, sizeof(ip), "%s", hub_bot_addr(state, c));
     hub_log_warning("[HUB] %s: dropping bot %s's link (bot move hub)\n", by, who);
     hub_disconnect_client(state, c);
     reply_ok(r, "bot.kicked");
@@ -6893,6 +7027,123 @@ static void reply_acl_size(reply_t *r, const hub_ip_acl_t *e) {
   }
 }
 
+/* What a new global entry e (all scope) would cut off, "" when nothing: a
+ * peer of this hub (configured, looked up or linked from), this hub's own
+ * public address, a linked hub, or a bot in the roster (plan §4). */
+static void gacl_lockout_what(hub_state_t *state, const hub_ip_acl_t *e, char *what,
+                              size_t cap) {
+  what[0] = '\0';
+  for (int i = 0; i < state->peer_count; i++) {
+    const hub_peer_config_t *p = &state->peers[i];
+    bool hit = hub_ip_acl_covers(e, p->ip) || (p->remote_ip[0] && hub_ip_acl_covers(e, p->remote_ip));
+    for (int k = 0; !hit && k < p->resolved_n && k < HUB_RESOLVE_MAX; k++)
+      hit = hub_ip_acl_covers(e, p->resolved[k]);
+    if (hit) {
+      usnprintf(what, cap, "%s", hub_who(state, 'h', p->uuid));
+      return;
+    }
+  }
+  if (state->public_ip[0] && hub_ip_acl_covers(e, state->public_ip)) {
+    usnprintf(what, cap, "this hub's public address %s", state->public_ip);
+    return;
+  }
+  for (int i = 0; i < state->client_count; i++) {
+    const hub_client_t *c = state->clients[i];
+    if ((c->type == CLIENT_HUB || c->type == CLIENT_BOT) && c->authenticated &&
+        hub_ip_acl_covers(e, c->ip) && !hub_gacl_trusted_lo(c->ip)) {
+      usnprintf(what, cap, "%s at %s", hub_who_client(state, c), c->ip);
+      return;
+    }
+  }
+  for (int i = 0; i < state->roster_count; i++) {
+    const bot_roster_t *b = &state->roster[i];
+    if (b->ip[0] && hub_ip_acl_covers(e, b->ip)) {
+      usnprintf(what, cap, "%s at %s", hub_who(state, 'b', b->bot_uuid), b->ip);
+      return;
+    }
+  }
+}
+
+/* acl add|del deny <ip[/n]> [console] global [reason] (2.5.7): the mesh-wide
+ * deny list.  e is parsed and carries scope, who and why. */
+static bool admin_gacl_change(hub_state_t *state, hub_client_t *client, bool add,
+                              hub_ip_acl_t *e, const hub_user_record_t *me) {
+  char msg[300];
+  hub_gacl_t *cur = hub_gacl_find(state, e);
+  time_t now = time(NULL);
+  hub_gacl_t rec;
+  memset(&rec, 0, sizeof(rec));
+  rec.e = *e;
+  if (add) {
+    if (cur && hub_gacl_live(cur)) {
+      usnprintf(msg, sizeof(msg), "%s is already on the global deny list%s", e->pattern,
+                e->console ? " (console scope)" : "");
+      return admin_err(state, client, "acl.exists", msg, "acl list");
+    }
+    if (hub_gacl_live_count(state) >= MAX_GLOBAL_ACL_LIVE) {
+      usnprintf(msg, sizeof(msg), "the global deny list is full (%d entries)", MAX_GLOBAL_ACL_LIVE);
+      return admin_err(state, client, "acl.full", msg, "acl del deny <ip[/n]> global to make room");
+    }
+    /* never your own address, in either scope (loopback is never matched) */
+    if (hub_ip_acl_covers(e, client->ip) && !hub_gacl_trusted_lo(client->ip)) {
+      usnprintf(msg, sizeof(msg), "refused: this would lock out your own address %s", client->ip);
+      return admin_err(state, client, "acl.self_lockout", msg, NULL);
+    }
+    if (!e->console) {
+      char what[200];
+      gacl_lockout_what(state, e, what, sizeof(what));
+      if (what[0]) {
+        usnprintf(msg, sizeof(msg), "refused: %s covers %s", e->pattern, what);
+        return admin_err(state, client, "acl.lockout", msg, "ban a narrower range");
+      }
+    }
+    /* after a delete in this same second the tie would keep it deleted */
+    rec.add_ts = cur && cur->del_ts >= now ? cur->del_ts + 1 : now;
+    rec.del_ts = cur ? cur->del_ts : 0;
+    usnprintf(rec.del_by, sizeof(rec.del_by), "%s", cur ? cur->del_by : "");
+    usnprintf(rec.by_hub, sizeof(rec.by_hub), "%s", state->hub_uuid);
+    rec.e.added = rec.add_ts;
+  } else {
+    if (!cur || !hub_gacl_live(cur)) {
+      usnprintf(msg, sizeof(msg), "%s is not on the global deny list%s", e->pattern,
+                e->console ? " with the console scope" : "");
+      return admin_err(state, client, "acl.not_found", msg, "acl list");
+    }
+    rec = *cur;
+    rec.del_ts = cur->add_ts > now ? cur->add_ts : now;
+    usnprintf(rec.del_by, sizeof(rec.del_by), "%s", me ? me->uuid : "");
+  }
+  int change = GACL_SAME;
+  hub_gacl_t *g = hub_gacl_merge(state, &rec, &change);
+  if (!g)
+    return admin_err(state, client, "acl.full", "the global deny list is full", NULL);
+  char line[GACL_LINE_MAX];
+  if (hub_gacl_format(g, line, sizeof(line)) > 0) hub_broadcast_sync_to_peers(state, line, -1);
+  state->ip_acl_changed = true;
+  state->config_dirty = true;
+  gacl_log_change(state, g, add ? GACL_ADDED : GACL_REMOVED, hub_who(state, 'h', state->hub_uuid));
+
+  int closing = 0;
+  for (int i = 0; i < state->client_count; i++) {
+    const hub_client_t *c = state->clients[i];
+    if (c != client && c->inbound && !hub_ip_acl_permits(state, c->ip)) closing++;
+  }
+  reply_t r;
+  reply_init(&r);
+  reply_ok(&r, add ? "acl.added" : "acl.removed");
+  reply_kv(&r, "list", "deny");
+  reply_kv(&r, "pattern", g->e.pattern);
+  reply_acl_size(&r, &g->e);
+  if (g->e.console) reply_kv(&r, "scope", "console");
+  reply_kv(&r, "where", "global");
+  if (add && g->e.reason[0]) reply_kv(&r, "reason", g->e.reason);
+  reply_kvi(&r, "hubs", linked_peer_count(state));
+  char without[256];
+  if (hub_p2_hubs_without(state, 'g', without, sizeof(without)) > 0) reply_kv(&r, "not_on", without);
+  reply_kvi(&r, "closing", closing);
+  return send_reply(state, client, &r);
+}
+
 static bool admin_ip_acl_change(hub_state_t *state, hub_client_t *client,
                                 char list, bool add, const char *payload) {
   const char *name = list == 'w' ? "allow" : "deny";
@@ -6901,28 +7152,63 @@ static bool admin_ip_acl_change(hub_state_t *state, hub_client_t *client,
 
   if (!payload || !payload[0])
     return admin_err(state, client, "acl.usage", "say which address",
-                     "acl add|del allow|deny <ip[/n]> [console]");
-  /* "<pattern>" or "<pattern>|console" (D27: the entry applies only once the
-   * first bytes say SSH).  Anything else after the pattern is refused. */
-  char pat[IP_ACL_INPUT_MAX + 2];
-  bool console_scope = false;
-  const char *bar = strchr(payload, '|');
-  if (bar) {
-    if (strcmp(bar + 1, "console") != 0 || (size_t)(bar - payload) >= sizeof(pat))
-      return admin_err(state, client, "acl.bad_scope", "the only scope word is console",
-                       "acl add allow <ip[/n]> console");
-    memcpy(pat, payload, (size_t)(bar - payload));
-    pat[bar - payload] = '\0';
-    console_scope = true;
-  } else {
-    usnprintf(pat, sizeof(pat), "%s", payload);
-  }
+                     "acl add|del allow|deny <ip[/n]> [console] [reason]");
+  /* "<pattern>[|<console>[|<where>[|<reason>]]]": scope "" or console (D27:
+   * the entry applies only once the first bytes say SSH); where "" (this
+   * hub); reason (2.5.7, add only) at most ACL_REASON_MAX bytes, no control
+   * characters, no '|'.  Anything else is refused. */
+  char buf[IP_ACL_INPUT_MAX + 32 + ACL_REASON_MAX];
+  if (strlen(payload) >= sizeof(buf))
+    return admin_err(state, client, "acl.bad_reason",
+                     "an acl reason is at most 120 bytes with no control characters or |", NULL);
+  usnprintf(buf, sizeof(buf), "%s", payload);
+  static char none[] = "";
+  char *fld[4] = {buf, none, none, none};
+  int nf = 1;
+  for (char *p = buf; *p && nf < 4; p++)
+    if (*p == '|') {
+      *p = '\0';
+      fld[nf++] = p + 1;
+    }
+  if (strchr(fld[nf - 1], '|'))
+    return admin_err(state, client, "acl.bad_reason",
+                     "an acl reason is at most 120 bytes with no control characters or |", NULL);
+  if (fld[1][0] && strcmp(fld[1], "console") != 0)
+    return admin_err(state, client, "acl.bad_scope", "the only scope word is console",
+                     "acl add allow <ip[/n]> console");
+  if (fld[2][0] && strcmp(fld[2], "global") != 0)
+    return admin_err(state, client, "acl.bad_scope", "unknown acl place word",
+                     "acl add deny <ip[/n]> [console] [global] [reason]");
+  bool global = fld[2][0] != '\0';
+  if (global && list != 'x')
+    return admin_err(state, client, "acl.bad_scope", "global entries are deny only",
+                     "acl add deny <ip[/n]> [console] global [reason]");
+  const char *reason = fld[3];
+  if (strlen(reason) > ACL_REASON_MAX || (reason[0] && !add))
+    return admin_err(state, client, "acl.bad_reason",
+                     add ? "an acl reason is at most 120 bytes with no control characters or |"
+                         : "acl del takes no reason",
+                     NULL);
+  for (const char *p = reason; *p; p++)
+    if ((unsigned char)*p < 0x20 || *p == 0x7f)
+      return admin_err(state, client, "acl.bad_reason",
+                       "an acl reason is at most 120 bytes with no control characters or |", NULL);
+  bool console_scope = fld[1][0] != '\0';
+  const char *pat = fld[0];
   if (!hub_ip_acl_parse(pat, &e)) {
     usnprintf(msg, sizeof(msg), "%.*s is not an IP address or CIDR", uprec(pat, 50), pat);
     return admin_err(state, client, "acl.bad_pattern", msg,
                      "1.2.3.4, 1.2.3.0/24, 2001:db8::1 or 2001:db8::/32");
   }
   e.console = console_scope;
+  /* 2.5.7: who (from this session, never the payload) and why */
+  const hub_user_record_t *me = admin_of_client(state, client);
+  if (me) {
+    usnprintf(e.by_uuid, sizeof(e.by_uuid), "%s", me->uuid);
+    usnprintf(e.by_name, sizeof(e.by_name), "%s", me->name);
+  }
+  usnprintf(e.reason, sizeof(e.reason), "%s", reason);
+  if (global) return admin_gacl_change(state, client, add, &e, me);
 
   hub_ip_acl_t *l = list == 'w' ? state->ip_allow : state->ip_deny;
   int *count = list == 'w' ? &state->ip_allow_count : &state->ip_deny_count;
@@ -6968,8 +7254,11 @@ static bool admin_ip_acl_change(hub_state_t *state, hub_client_t *client,
   }
   state->ip_acl_changed = true;
   state->config_dirty = true;
-  hub_log_info("[ACCESS_CONTROL] %s %s %slist by %s\n", e.pattern,
-               add ? "added to" : "removed from", name, hub_who_client(state, client));
+  hub_log_info("[ACCESS_CONTROL] %s %s %slist%s by %s%s%s%s\n", e.pattern,
+               add ? "added to" : "removed from", name, console_scope ? " (console)" : "",
+               me ? hub_who(state, 'u', me->uuid) : hub_who_client(state, client),
+               e.reason[0] ? " reason \"" : "", e.reason,
+               e.reason[0] ? "\"" : "");
 
   reply_t r;
   reply_init(&r);
@@ -6978,6 +7267,7 @@ static bool admin_ip_acl_change(hub_state_t *state, hub_client_t *client,
   reply_kv(&r, "pattern", e.pattern);
   reply_acl_size(&r, &e);
   if (console_scope) reply_kv(&r, "scope", "console");
+  if (add && e.reason[0]) reply_kv(&r, "reason", e.reason);
   int in_scope = hub_ip_acl_scope_count(l, *count, console_scope);
   if (list == 'w' && add && in_scope == 1) reply_kvb(&r, "first", true);
   if (list == 'w' && !add && in_scope == 0) reply_kvb(&r, "empty", true);
@@ -7063,6 +7353,12 @@ static bool admin_list_acl(hub_state_t *state, hub_client_t *client) {
   reply_ok(&r, "acl.list");
   reply_kvi(&r, "allow", state->ip_allow_count);
   reply_kvi(&r, "deny", state->ip_deny_count);
+  reply_kvi(&r, "global", hub_gacl_live_count(state));
+  {
+    char without[256];
+    if (hub_p2_hubs_without(state, 'g', without, sizeof(without)) > 0)
+      reply_kv(&r, "not_on", without);
+  }
   time_t now = time(NULL);
   int nb = 0;
   for (int i = 0; i < state->ip_limits_count; i++) nb += state->ip_limits[i].blocked_until > now;
@@ -7070,7 +7366,7 @@ static bool admin_list_acl(hub_state_t *state, hub_client_t *client) {
   reply_kvi(&r, "blocked", nb);
   reply_kv(&r, "self_ip", client->ip);
   reply_kv(&r, "self",
-           !state->ip_allow_count && !state->ip_deny_count ? "open"
+           !state->ip_allow_count && !state->ip_deny_count && !hub_gacl_live_count(state) ? "open"
            : hub_ip_acl_permits(state, client->ip) &&
              hub_ip_acl_permits_console(state, client->ip)  ? "allowed"
                                                              : "denied");
@@ -7087,7 +7383,31 @@ static bool admin_list_acl(hub_state_t *state, hub_client_t *client) {
       if (l[i].added > 0) reply_kvi(&r, "ts", (long long)l[i].added);
       reply_kvi(&r, "hits", (long long)(l[i].hits > LLONG_MAX ? LLONG_MAX : l[i].hits));
       if (l[i].hits) reply_kvi(&r, "last", (long long)l[i].last_hit);
+      /* 2.5.7: who added it and why (none on an entry from an older config) */
+      if (l[i].by_name[0]) reply_kv(&r, "by", l[i].by_name);
+      if (l[i].by_uuid[0]) reply_kv(&r, "by_uuid", l[i].by_uuid);
+      if (l[i].reason[0]) reply_kv(&r, "reason", l[i].reason);
     }
+  }
+  /* 2.5.7: the global deny list (live entries), this hub's own hits */
+  int ng = 0;
+  for (int i = 0; i < state->gacl_count; i++) {
+    const hub_gacl_t *g = &state->gacl[i];
+    if (!hub_gacl_live(g)) continue;
+    reply_rec(&r, "acl");
+    reply_kv(&r, "list", "deny");
+    reply_kv(&r, "where", "global");
+    reply_kvi(&r, "n", ++ng);
+    reply_kv(&r, "pattern", g->e.pattern);
+    reply_acl_size(&r, &g->e);
+    if (g->e.console) reply_kv(&r, "scope", "console");
+    reply_kvi(&r, "ts", (long long)g->add_ts);
+    reply_kvi(&r, "hits", (long long)(g->e.hits > LLONG_MAX ? LLONG_MAX : g->e.hits));
+    if (g->e.hits) reply_kvi(&r, "last", (long long)g->e.last_hit);
+    if (g->e.by_name[0]) reply_kv(&r, "by", g->e.by_name);
+    if (g->e.by_uuid[0]) reply_kv(&r, "by_uuid", g->e.by_uuid);
+    if (g->by_hub[0]) reply_kv(&r, "by_hub", g->by_hub);
+    if (g->e.reason[0]) reply_kv(&r, "reason", g->e.reason);
   }
   /* 2.5.5: the temporary blocks in force (rate limits and strikes; never
    * written to the lists above, lifted when they expire) */
@@ -12113,6 +12433,19 @@ static void ce_done_up(hub_state_t *state, chan_elect_t *e, const char *bot_uuid
   ce_done_up_id(state, e, e->id, bot_uuid, bot_nick, status, detail);
 }
 
+/* ELECT_DO for election e to peer p.  A `mode` job reads the C| modes and c|
+ * key the console stored just before the election started, and those travel
+ * as CMD_PEER_BCAST on LANE_DELTA: the DO goes on the same lane so it stays
+ * behind them on every link (URGENT jumped them, and the bot set the previous
+ * key -- nightly ring 2026-12-12).  Every other kind stays URGENT. */
+static bool ce_do_send(hub_state_t *state, const chan_elect_t *e, hub_client_t *p,
+                       const char *payload) {
+  if (strcmp(e->kind, "mode") != 0) return peer_send_urgent(state, p, CMD_CHAN_ELECT_DO, payload);
+  queued_msg_t *m = queued_msg_new(CMD_CHAN_ELECT_DO, LANE_DELTA, (const unsigned char *)payload,
+                                   (int)strlen(payload));
+  return m && peer_enqueue(p, m);
+}
+
 /* Origin, nobody local can: the next hub with a ready bot, else nobody.  A
  * bot that never answered the probe is not handed a blind old-style request:
  * every bot the mesh admits (MESH_MIN_VERSION) answers probes, so silence
@@ -12146,7 +12479,7 @@ static void ce_try_hub(hub_state_t *state, chan_elect_t *e) {
                       e->tg[j].uuid);
         first = false;
       }
-      if (!p || !peer_send_urgent(state, p, CMD_CHAN_ELECT_DO, buf)) break;
+      if (!p || !ce_do_send(state, e, p, buf)) break;
       for (int j = 0; j < e->tg_n; j++)
         if (e->tg[j].st == 'p') e->tg[j].st = 'd';
       usnprintf(e->doing, sizeof(e->doing), "%s", h->uuid);
@@ -12598,7 +12931,7 @@ static void process_chan_elect_do(hub_state_t *state, hub_client_t *client,
     for (int i = 0; i < e->hub_n; i++)
       if (strcmp(e->hubs[i].uuid, hub) == 0) {
         hub_client_t *p = ce_peer(state, e->hubs[i].fd, e->hubs[i].serial);
-        if (p) peer_send_urgent(state, p, CMD_CHAN_ELECT_DO, payload);
+        if (p) ce_do_send(state, e, p, payload);
         return;
       }
     return;

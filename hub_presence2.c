@@ -362,15 +362,18 @@ static void p2_pull(hub_state_t *state, p2_rec_t *r, hub_client_t *c) {
 
 /* ---------- detail (G1): items ---------- */
 
-static bool p2_caps_has_d(const char *caps) {
+static bool p2_caps_has(const char *caps, char cap) {
   for (const char *p = caps;;) {
     const char *q = strchr(p, ',');
     size_t n = q ? (size_t)(q - p) : strlen(p);
-    if (n == 1 && p[0] == 'd') return true;
+    if (n == 1 && p[0] == cap) return true;
     if (!q) return false;
     p = q + 1;
   }
 }
+
+static bool p2_caps_has_d(const char *caps) { return p2_caps_has(caps, 'd'); }
+
 
 /* One body field: 1..P2_BODY_MAX bytes, no control byte (the N part splits
  * items on '\n'), never '|' (the frame splits on it). */
@@ -1085,6 +1088,7 @@ static bool p2_dhandshake(hub_state_t *state, hub_client_t *from, const char *or
                           const char *caps) {
   p2_state_t *p = state->p2;
   if (strcmp(origin, p2_peer_uuid(state, from)) != 0) return true;
+  from->p2_g = p2_caps_has(caps, 'g');  /* 2.5.7: gets gx| lines and digests */
   if (!p2_caps_has_d(caps)) {
     hub_log_warning("[MESH] %s at %s sends no presence detail (a hub before %s): link "
                     "refused; upgrade it by hand to %s\n",

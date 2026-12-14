@@ -206,6 +206,15 @@ bool hub_ip_is_wild(const char *ip) {
   return fam && memcmp(a, zero, fam == AF_INET ? 4 : 16) == 0;
 }
 
+/* 127.0.0.0/8 or ::1 (accepted addresses are already unmapped). */
+bool hub_ip_is_loopback(const char *ip) {
+  uint8_t a[16], one[16] = {0};
+  one[15] = 1;
+  int fam = ip ? hub_ip_parse(ip, a) : 0;
+  if (fam == AF_INET) return a[0] == 127;
+  return fam == AF_INET6 && memcmp(a, one, 16) == 0;
+}
+
 /* 1-5 decimal digits, no sign or leading zero, 1..65535. */
 static bool port_ok(const char *s, int *out) {
   size_t n = strnlen(s, 6);
@@ -350,6 +359,17 @@ static int ip_acl_first_match(const hub_ip_acl_t *list, int count, int fam,
   return -1;
 }
 
+/* Does entry e cover address ip (scope not compared)? */
+bool hub_ip_acl_covers(const hub_ip_acl_t *e, const char *ip) {
+  uint8_t a[16] = {0};
+  int fam = hub_ip_parse(ip, a);
+  if (fam == AF_INET6 && hub_ip6_mapped(a)) {
+    memmove(a, a + 12, 4);
+    fam = AF_INET;
+  }
+  return fam && fam == e->family && prefix_eq(a, e->net, e->prefix);
+}
+
 static bool ip_acl_match(const hub_ip_acl_t *list, int count, int fam, const uint8_t a[16],
                          bool console) {
   return ip_acl_first_match(list, count, fam, a, console) >= 0;
@@ -362,6 +382,18 @@ int hub_ip_acl_scope_count(const hub_ip_acl_t *list, int count, bool console) {
   return n;
 }
 
+/* The first live global entry of that scope covering the address, -1 none. */
+static int gacl_first_match(const hub_state_t *state, int fam, const uint8_t a[16],
+                            bool console) {
+  for (int i = 0; i < state->gacl_count; i++) {
+    const hub_gacl_t *g = &state->gacl[i];
+    if (hub_gacl_live(g) && g->e.console == console && g->e.family == fam &&
+        prefix_eq(a, g->e.net, g->e.prefix))
+      return i;
+  }
+  return -1;
+}
+
 int hub_ip_acl_verdict(const hub_state_t *state, const char *ip, bool console) {
   uint8_t a[16] = {0};
   int fam = hub_ip_parse(ip, a);
@@ -371,6 +403,10 @@ int hub_ip_acl_verdict(const hub_state_t *state, const char *ip, bool console) {
   }
   bool parsed = fam != 0;
 
+  /* 2.5.7: a live global deny wins over everything local (plan D4); never
+   * over this hub's own peers or loopback (D3).  3 = refused by it. */
+  if (parsed && gacl_first_match(state, fam, a, console) >= 0 && !hub_gacl_exempt(state, ip))
+    return 3;
   if (hub_ip_acl_scope_count(state->ip_deny, state->ip_deny_count, console) > 0 &&
       (!parsed || ip_acl_match(state->ip_deny, state->ip_deny_count, fam, a, console)))
     return 1;
@@ -390,6 +426,15 @@ int hub_ip_acl_check(hub_state_t *state, const char *ip, bool console) {
     fam = AF_INET;
   }
   if (!fam) return v;
+  if (v == 3) {
+    int g = gacl_first_match(state, fam, a, console);
+    if (g >= 0) {
+      state->gacl[g].e.last_hit = time(NULL);
+      if (state->gacl[g].e.hits < ULLONG_MAX) state->gacl[g].e.hits++;
+      state->acl_hits_dirty = true;
+    }
+    return v;
+  }
   hub_ip_acl_t *l = v == 1 ? state->ip_deny : state->ip_allow;
   int i = ip_acl_first_match(l, v == 1 ? state->ip_deny_count : state->ip_allow_count, fam,
                              a, console);

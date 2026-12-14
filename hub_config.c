@@ -1,6 +1,8 @@
 #include <stdarg.h>
 #include "hub_uhist.h"
 #include "utf8_cut.h"
+#include "field_codec.h"
+#include <ctype.h>
 #include <fcntl.h>
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
@@ -321,6 +323,9 @@ void hub_config_write(hub_state_t *state) {
   /* The revoke list: permanent, never purged. */
   if (!overflow && !hub_revoke_append(state, buffer, estimated_size, &offset))
     overflow = true;
+  /* 2.5.7: the global deny list, live entries and tombstones */
+  if (!overflow && !hub_gacl_append(state, buffer, estimated_size, &offset))
+    overflow = true;
 
   /* D3: persist the loopback-trust flag. Always written so the security
    * posture is explicit in the config file rather than implied by absence. */
@@ -460,6 +465,22 @@ void hub_config_write(hub_state_t *state) {
       if (l[i].hits)
         SAFE_WRITE("ah|%s%s|%s|%lld|%llu\n", pass == 0 ? "w" : "x", l[i].console ? "c" : "",
                    l[i].pattern, (long long)l[i].last_hit, l[i].hits);
+  }
+  for (int i = 0; i < state->gacl_count; i++)
+    if (state->gacl[i].e.hits)
+      SAFE_WRITE("ah|g%s|%s|%lld|%llu\n", state->gacl[i].e.console ? "c" : "",
+                 state->gacl[i].e.pattern, (long long)state->gacl[i].e.last_hit,
+                 state->gacl[i].e.hits);
+  /* 2.5.7: am|<list>|<pattern>|<by_uuid>|<by_name>|<reason>, who added an
+   * entry and why: a key of its own for the same reason as ah|.  The name
+   * rides field_codec; a reason never holds '|' (refused when typed). */
+  for (int pass = 0; pass < 2; pass++) {
+    const hub_ip_acl_t *l = pass == 0 ? state->ip_allow : state->ip_deny;
+    int n = pass == 0 ? state->ip_allow_count : state->ip_deny_count;
+    for (int i = 0; i < n; i++)
+      if (l[i].by_uuid[0] || l[i].reason[0])
+        SAFE_WRITE("am|%s%s|%s|%s|%s|%s\n", pass == 0 ? "w" : "x", l[i].console ? "c" : "",
+                   l[i].pattern, l[i].by_uuid, field_esc_tmp(l[i].by_name), l[i].reason);
   }
 
   // Write named admin/oper records (a| and o| lines) — every record: a name
@@ -687,16 +708,64 @@ static bool load_ip_acl_line(hub_state_t *state, char list, char *v, bool consol
  * hits of the loaded entry it names (list, scope and canonical pattern).  A
  * line that does not parse, or names no entry, is dropped silently: the
  * next write leaves it out. */
+/* The loaded entry an ah| / am| line names: list + scope field ("w", "x",
+ * "wc", "xc") and canonical pattern.  NULL when none. */
+static hub_ip_acl_t *acl_line_entry(hub_state_t *state, const char *k, size_t kl,
+                                    const char *pat, size_t pl) {
+  if (kl < 1 || kl > 2 || (k[0] != 'w' && k[0] != 'x' && k[0] != 'g') ||
+      (kl == 2 && k[1] != 'c'))
+    return NULL;
+  bool console = kl == 2;
+  if (k[0] == 'g') {   /* 2.5.7: a global entry's hits (ah|g, ah|gc) */
+    for (int i = 0; i < state->gacl_count; i++) {
+      hub_ip_acl_t *e = &state->gacl[i].e;
+      if (e->console == console && strlen(e->pattern) == pl && memcmp(e->pattern, pat, pl) == 0)
+        return e;
+    }
+    return NULL;
+  }
+  hub_ip_acl_t *l = k[0] == 'w' ? state->ip_allow : state->ip_deny;
+  int n = k[0] == 'w' ? state->ip_allow_count : state->ip_deny_count;
+  for (int i = 0; i < n; i++)
+    if (l[i].console == console && strlen(l[i].pattern) == pl && memcmp(l[i].pattern, pat, pl) == 0)
+      return &l[i];
+  return NULL;
+}
+
+/* Body of an am| line (2.5.7), "<w|x|wc|xc>|<pattern>|<by_uuid>|<by_name>|
+ * <reason>": who added the loaded entry it names, and why.  A field out of
+ * bounds drops the line silently (the entry stays, without them). */
+static void load_ip_acl_meta(hub_state_t *state, const char *v) {
+  const char *f[5];
+  size_t fl[5];
+  if (split_fields(v, f, fl, 5) != 5 || (fl[0] && f[0][0] == 'g')) return;
+  hub_ip_acl_t *e = acl_line_entry(state, f[0], fl[0], f[1], fl[1]);
+  if (!e) return;
+  if (fl[2] != 0 && fl[2] != 36) return;
+  for (size_t i = 0; i < fl[2]; i++)
+    if (!isxdigit((unsigned char)f[2][i]) && f[2][i] != '-') return;
+  char name[3 * ACL_BY_NAME_MAX + 1];
+  if (fl[3] >= sizeof(name) || fl[4] > ACL_REASON_MAX) return;
+  memcpy(name, f[3], fl[3]);
+  name[fl[3]] = '\0';
+  if (!field_unescape(name, name, sizeof(name)) || strlen(name) > ACL_BY_NAME_MAX) return;
+  for (const char *p = name; *p; p++)
+    if ((unsigned char)*p < 0x20 || *p == 0x7f) return;
+  for (size_t i = 0; i < fl[4]; i++)
+    if ((unsigned char)f[4][i] < 0x20 || f[4][i] == 0x7f) return;
+  memcpy(e->by_uuid, f[2], fl[2]);
+  e->by_uuid[fl[2]] = '\0';
+  usnprintf(e->by_name, sizeof(e->by_name), "%s", name);
+  memcpy(e->reason, f[4], fl[4]);
+  e->reason[fl[4]] = '\0';
+}
+
 static void load_ip_acl_hits(hub_state_t *state, const char *v) {
   const char *f[4];
   size_t fl[4];
   if (split_fields(v, f, fl, 4) != 4) return;
-  if (fl[0] < 1 || fl[0] > 2 || (f[0][0] != 'w' && f[0][0] != 'x') ||
-      (fl[0] == 2 && f[0][1] != 'c'))
-    return;
-  bool console = fl[0] == 2;
-  hub_ip_acl_t *l = f[0][0] == 'w' ? state->ip_allow : state->ip_deny;
-  int n = f[0][0] == 'w' ? state->ip_allow_count : state->ip_deny_count;
+  hub_ip_acl_t *e = acl_line_entry(state, f[0], fl[0], f[1], fl[1]);
+  if (!e) return;
   char num[24];
   unsigned long long hits = 0;
   long long last = 0;
@@ -712,13 +781,8 @@ static void load_ip_acl_hits(hub_state_t *state, const char *v) {
   errno = 0;
   hits = strtoull(num, NULL, 10);
   if (errno) return;
-  for (int i = 0; i < n; i++)
-    if (l[i].console == console && strlen(l[i].pattern) == fl[1] &&
-        memcmp(l[i].pattern, f[1], fl[1]) == 0) {
-      l[i].last_hit = (time_t)last;
-      l[i].hits = hits;
-      return;
-    }
+  e->last_hit = (time_t)last;
+  e->hits = hits;
 }
 
 // FIXED: Use PBKDF2 and improved error handling
@@ -1401,6 +1465,13 @@ static bool config_load(hub_state_t *state, const char *password) {
           cfg_acl_fixed++;
       } else if (strcmp(k, "ah") == 0) {
         load_ip_acl_hits(state, v);
+      } else if (strcmp(k, "am") == 0) {
+        load_ip_acl_meta(state, v);
+      } else if (strcmp(k, "gx") == 0) {
+        hub_gacl_t g;
+        int change;
+        if (hub_gacl_parse(v, &g)) hub_gacl_merge(state, &g, &change);
+        else hub_log_warning("[CONFIG] Dropping invalid gx| line '%.60s'\n", v);
       } else if (strcmp(k, "ssh") == 0 || strcmp(k, "conn") == 0) {
         /* an invalid line leaves the built-in: a damaged file never loosens
          * a limit below its floor */

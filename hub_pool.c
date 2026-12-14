@@ -657,7 +657,8 @@ static void ord_addr_key(const char *ip, char *out, size_t cap) {
 }
 
 /* The address a bot dials IRC from, as maxperhost counts it: its reported
- * vhost (CMD_BOT_IRC_SRC), else the address its hub link comes from; its
+ * vhost (CMD_BOT_IRC_SRC), else the address its hub link comes from (this
+ * hub's public address for a loopback link: hub_bot_addr); its
  * own link here first, else the newest roster row.  Known before the bot's
  * first IRC connect, unlike its h| mask. */
 static void ord_src(const hub_state_t *state, const char *bot_uuid, char *out, size_t cap) {
@@ -665,7 +666,7 @@ static void ord_src(const hub_state_t *state, const char *bot_uuid, char *out, s
   for (int i = 0; i < state->client_count; i++) {
     const hub_client_t *c = state->clients[i];
     if (c->type == CLIENT_BOT && c->authenticated && !c->retiring && strcmp(c->id, bot_uuid) == 0) {
-      ord_addr_key(c->bot_irc_src[0] ? c->bot_irc_src : c->ip, out, cap);
+      ord_addr_key(c->bot_irc_src[0] ? c->bot_irc_src : hub_bot_addr(state, c), out, cap);
       return;
     }
   }

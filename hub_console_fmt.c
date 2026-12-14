@@ -3031,23 +3031,32 @@ static void render_acl_list(const fmt_ctx_t *ctx, const creply_t *rep, flines_t 
   const crec_t *r = &rep->res;
   const char *self = rv(r, "self") ? rv(r, "self") : "?";
   char right[160];
-  usnprintf(right, sizeof(right), "allow %lld %s deny %lld %s blocked %lld %s you: %s %s %s",
-           rvi(r, "allow", 0), GL(G_DOT), rvi(r, "deny", 0), GL(G_DOT), rvi(r, "blocked", 0),
-           GL(G_DOT), rv(r, "self_ip") ? rv(r, "self_ip") : "?",
+  usnprintf(right, sizeof(right), "allow %lld %s deny %lld %s global %lld %s blocked %lld %s you: %s %s %s",
+           rvi(r, "allow", 0), GL(G_DOT), rvi(r, "deny", 0), GL(G_DOT), rvi(r, "global", 0),
+           GL(G_DOT), rvi(r, "blocked", 0), GL(G_DOT), rv(r, "self_ip") ? rv(r, "self_ip") : "?",
            !strcmp(self, "denied") ? GL(G_ERR) : GL(G_ON), self);
   fmt_title(ctx, out, "Access lists", right);
-  for (int pass = 0; pass < 2; pass++) {
+  /* pass 2 (2.5.7): the global deny list, the same on every hub */
+  for (int pass = 0; pass < 3; pass++) {
     const char *list = pass == 0 ? "allow" : "deny";
-    fmt_title(ctx, out, pass == 0 ? "Allow" : "Deny",
-              pass == 0 ? "only these addresses may connect" : "these addresses are refused");
+    bool gpass = pass == 2;
+    fmt_title(ctx, out, pass == 0 ? "Allow" : pass == 1 ? "Deny" : "Global deny",
+              pass == 0   ? "only these addresses may connect"
+              : pass == 1 ? "these addresses are refused"
+                          : "refused on every hub, before the lists above");
+    /* 2.5.7: BY (the admin who added it) and REASON go to line 2 when the
+     * table is stacked */
     static const col_t cols[] = {{"#", 'R', 1},        {"PATTERN", 'L', 1}, {"COVERS", 'L', 1},
                                  {"SCOPE", 'L', 1},    {"ADDED", 'L', 1},   {"LAST HIT", 'L', 1},
-                                 {"HITS", 'R', 1},     {"", 'L', 1}};
+                                 {"HITS", 'R', 1},     {"", 'L', 1},        {"BY", 'L', 2},
+                                 {"REASON", 'L', 2}};
     tbl_t t;
-    tbl_init(&t, cols, 8, -1, 1, 1);
+    tbl_init(&t, cols, 10, -1, 1, 1);
     for (int i = 0; i < rep->n; i++) {
       const crec_t *x = &rep->r[i];
       if (strcmp(x->type, "acl") || !rv(x, "list") || strcmp(rv(x, "list"), list)) continue;
+      bool xg = rv(x, "where") && !strcmp(rv(x, "where"), "global");
+      if (xg != gpass) continue;
       char nn[16], cov[48], added[64], last[64], hits[32];
       usnprintf(nn, sizeof(nn), "%lld", rvi(x, "n", 0));
       acl_covers_text(rv(x, "size"), cov, sizeof(cov));
@@ -3057,15 +3066,21 @@ static void render_acl_list(const fmt_ctx_t *ctx, const creply_t *rep, flines_t 
       fmt_count((unsigned long long)rvi(x, "hits", 0), hits, sizeof(hits));
       char you[16];
       usnprintf(you, sizeof(you), "%s you", ctx->ascii ? "<-" : "←");
-      const char *cells[8] = {nn, rv(x, "pattern"), cov,
-                              rv(x, "scope") ? rv(x, "scope") : "all", added, last, hits,
-                              acl_covers(rv(x, "pattern"), rv(r, "self_ip")) ? you : " "};
+      const char *cells[10] = {nn, rv(x, "pattern"), cov,
+                               rv(x, "scope") ? rv(x, "scope") : "all", added, last, hits,
+                               acl_covers(rv(x, "pattern"), rv(r, "self_ip")) ? you : " ",
+                               rv(x, "by"), rv(x, "reason")};
       tbl_row(ctx, &t, RL_NORMAL, NULL, cells);
     }
     if (t.nr) tbl_render(ctx, out, &t);
     else if (pass == 0) line(out, RL_DIM, "  (empty %s every address may connect, subject to the deny list)", GL(G_DASH));
     else line(out, RL_DIM, "  (empty)");
     tbl_free(&t);
+    if (gpass && rv(r, "not_on")) {
+      char w[320];
+      usnprintf(w, sizeof(w), "not enforced on hubs before 2.5.7: %s", rv(r, "not_on"));
+      warn(ctx, out, w);
+    }
   }
   /* 2.5.5: temporary blocks (rate limits and strikes), never in the lists */
   fmt_title(ctx, out, "Blocked", "temporary: lifted when the time is up");
@@ -3107,14 +3122,34 @@ static void render_acl_change(const fmt_ctx_t *ctx, const creply_t *rep, flines_
   const char *list = rv(r, "list") ? rv(r, "list") : "?";
   char what[32], subj[160], cov[48];
   bool cscope = rv(r, "scope") && !strcmp(rv(r, "scope"), "console");
-  usnprintf(what, sizeof(what), "%s list%s", !strcmp(list, "allow") ? "Allow" : "Deny",
+  bool global = rv(r, "where") && !strcmp(rv(r, "where"), "global");
+  usnprintf(what, sizeof(what), "%s list%s", global ? "Global deny" : !strcmp(list, "allow") ? "Allow" : "Deny",
            cscope ? " (console)" : "");
   acl_covers_text(rv(r, "size"), cov, sizeof(cov));
   usnprintf(subj, sizeof(subj), "%s   %s  (%s)", add ? "added" : "removed",
            rv(r, "pattern") ? rv(r, "pattern") : "?", cov);
   fmt_ok(ctx, what, subj, out);
-  effect(ctx, out, "local to this hub (the lists are not synced)");
-  if (cscope) effect(ctx, out, "console scope: applies to SSH logins only, bots and other hubs are not affected");
+  if (rv(r, "reason")) {
+    char why[ACL_REASON_MAX + 16];
+    usnprintf(why, sizeof(why), "reason: %s", rv(r, "reason"));
+    effect(ctx, out, why);
+  }
+  if (global) {
+    char e[96];
+    usnprintf(e, sizeof(e), "every hub of the network: sent to %lld linked hub%s", rvi(r, "hubs", 0),
+              rvi(r, "hubs", 0) == 1 ? "" : "s");
+    effect(ctx, out, e);
+    if (rv(r, "not_on")) {
+      char w[320];
+      usnprintf(w, sizeof(w), "not enforced on hubs before 2.5.7: %s", rv(r, "not_on"));
+      warn(ctx, out, w);
+    }
+  } else {
+    effect(ctx, out, "local to this hub (the lists are not synced)");
+  }
+  if (cscope)
+    effect(ctx, out, global ? "console scope: applies to SSH logins only, bots and hub links are not affected"
+                            : "console scope: applies to SSH logins only, bots and other hubs are not affected");
   if (rvb(r, "first"))
     warn(ctx, out, cscope ? "the console allow list was empty: from now on only listed addresses can open the console"
                           : "the allow list was empty: from now on only listed addresses can connect");
@@ -3449,12 +3484,12 @@ static void render_channel_list(const fmt_ctx_t *ctx, const creply_t *rep, fline
   usnprintf(right, sizeof(right), "%lld channel%s %s %lld bots online", count, count == 1 ? "" : "s",
            GL(G_DOT), rvi(&rep->res, "bots_online", 0));
   fmt_title(ctx, out, "Channels", right);
-  /* CHANNEL, the registry's settings, ADDED / CHANGED, OTHER (unknown set.*) */
+  /* CHANNEL, the registry's settings, MODIFIED, OTHER (unknown set.*) */
   col_t cols[2 + NCHANSET + 1];
   int nc = 0;
   cols[nc++] = (col_t){"CHANNEL", 'L', 1};
   for (int i = 0; i < NCHANSET; i++) cols[nc++] = (col_t){CHAN_SETTINGS[i].head, 'L', 2};
-  cols[nc++] = (col_t){"ADDED / CHANGED", 'L', 1};
+  cols[nc++] = (col_t){"MODIFIED", 'L', 1};
   bool other = false;
   for (int i = 0; i < rep->n; i++) {
     const crec_t *c = &rep->r[i];
@@ -4037,7 +4072,7 @@ static void render_pool_list(const fmt_ctx_t *ctx, const creply_t *rep, flines_t
   qsort(rows, (size_t)nr, sizeof(*rows), pool_row_cmp);
   static const col_t cols[] = {{"HOST", 'L', 1},     {"PORT", 'R', 1},  {"NETWORK", 'L', 1},
                                {"STATE", 'L', 1},    {"BOTS", 'R', 1},  {"ASSIGNED", 'R', 1},
-                               {"WEIGHT", 'R', 2},   {"MAX", 'R', 2},   {"ADDED", 'L', 2}};
+                               {"WEIGHT", 'R', 2},   {"MAX", 'R', 2},   {"MODIFIED", 'L', 2}};
   tbl_t t;
   tbl_init(&t, cols, 9, -1, 1, 1);
   for (int i = 0; i < nr; i++) {
@@ -4435,7 +4470,7 @@ static void render_ban_list(const fmt_ctx_t *ctx, const creply_t *rep, flines_t 
   qsort(rows, (size_t)nr, sizeof(*rows), ban_row_cmp);
   static const col_t cols[] = {{"CHANNEL", 'L', 1}, {"MASK", 'L', 1}, {"EXPIRES", 'L', 1},
                                {"LAST USED", 'L', 1}, {"STICKY", 'L', 2}, {"BY", 'L', 2},
-                               {"REASON", 'L', 2}, {"ADDED", 'L', 2}};
+                               {"REASON", 'L', 2}, {"MODIFIED", 'L', 2}};
   tbl_t t;
   tbl_init(&t, cols, 8, -1, 1, 1);
   for (int i = 0; i < nr; i++) {
