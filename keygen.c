@@ -188,16 +188,37 @@ static bool derive_pub(const unsigned char priv[64], unsigned char pub[64]) {
   return ok;
 }
 
-/* First line of a key file, trailing CR/LF removed, into out (cap bytes). */
+/* First line of a key file, trailing CR/LF removed, into out (cap bytes).
+ * Read with read(2) straight into out: no stdio buffer left in freed heap
+ * holding a plain private key (review KG-3), and a symlink is refused. */
 static bool read_key_line(const char *path, char *out, size_t cap) {
-  FILE *f = fopen(path, "r");
-  if (!f) {
+  int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0) {
     fprintf(stderr, "keygen: cannot open %s: %s\n", path, strerror(errno));
     return false;
   }
-  bool ok = fgets(out, (int)cap, f) != NULL;
-  fclose(f);
-  if (!ok) {
+  size_t n = 0;
+  for (;;) {
+    char c;
+    ssize_t r = read(fd, &c, 1);
+    if (r < 0 && errno == EINTR) continue;
+    if (r < 0) {
+      fprintf(stderr, "keygen: cannot read %s: %s\n", path, strerror(errno));
+      OPENSSL_cleanse(out, n);
+      OPENSSL_cleanse(&c, sizeof(c));
+      close(fd);
+      return false;
+    }
+    if (r == 0 || c == '\n') {
+      OPENSSL_cleanse(&c, sizeof(c));
+      break;
+    }
+    if (n + 1 < cap) out[n++] = c;
+    OPENSSL_cleanse(&c, sizeof(c));
+  }
+  close(fd);
+  out[n] = '\0';
+  if (n == 0) {
     fprintf(stderr, "keygen: %s is empty\n", path);
     return false;
   }
@@ -225,6 +246,27 @@ static void tty_restore(void) {
 }
 
 /* A signal during a prompt must not leave the terminal without echo. */
+static struct termios tty_noecho;
+
+/* Ctrl-Z during a prompt: give the shell the terminal as it was, stop, and on
+ * resume switch echo off again, so the rest of the passphrase is never shown
+ * (review KG-2; what readpassphrase(3) does). */
+static void on_stop(int sig) {
+  if (tty_echo_off) (void)tcsetattr(tty_fd, TCSAFLUSH, &tty_saved);
+  struct sigaction dfl, mine;
+  memset(&dfl, 0, sizeof(dfl));
+  dfl.sa_handler = SIG_DFL;
+  sigemptyset(&dfl.sa_mask);
+  (void)sigaction(sig, &dfl, &mine);
+  sigset_t s;
+  sigemptyset(&s);
+  sigaddset(&s, sig);
+  (void)sigprocmask(SIG_UNBLOCK, &s, NULL);
+  (void)raise(sig); /* stops here until SIGCONT */
+  (void)sigaction(sig, &mine, NULL);
+  if (tty_echo_off) (void)tcsetattr(tty_fd, TCSAFLUSH, &tty_noecho);
+}
+
 static void on_signal(int sig) {
   if (tty_echo_off) (void)tcsetattr(tty_fd, TCSAFLUSH, &tty_saved);
   put_fd(STDERR_FILENO, "\n", 1);
@@ -243,6 +285,10 @@ static bool tty_open(void) {
   (void)sigaction(SIGTERM, &sa, NULL);
   (void)sigaction(SIGHUP, &sa, NULL);
   (void)sigaction(SIGQUIT, &sa, NULL);
+  sa.sa_handler = on_stop;
+  (void)sigaction(SIGTSTP, &sa, NULL);
+  (void)sigaction(SIGTTIN, &sa, NULL);
+  (void)sigaction(SIGTTOU, &sa, NULL);
   return true;
 }
 
@@ -254,6 +300,7 @@ static int tty_read_secret(const char *prompt, char *buf, size_t cap) {
   struct termios t = tty_saved;
   t.c_lflag &= ~(tcflag_t)(ECHO | ECHONL);
   t.c_lflag |= ICANON;
+  tty_noecho = t;
   tty_echo_off = 1;
   if (tcsetattr(tty_fd, TCSAFLUSH, &t) != 0) {
     tty_echo_off = 0;
@@ -304,18 +351,25 @@ static int file_read_secret(const char *path, char *buf, size_t cap) {
     return -1;
   }
   size_t n = 0;
-  bool too_long = false;
+  bool too_long = false, read_err = false;
   for (;;) {
     char c;
     ssize_t r = read(fd, &c, 1);
     if (r < 0 && errno == EINTR) continue;
-    if (r <= 0 || c == '\n') break;
+    if (r < 0) { read_err = true; break; } /* never a truncated passphrase (KG-4) */
+    if (r == 0 || c == '\n') break;
     if (n + 1 < cap && n < PASS_MAX)
       buf[n++] = c;
     else
       too_long = true;
   }
+  int read_errno = errno;
   close(fd);
+  if (read_err) {
+    OPENSSL_cleanse(buf, cap);
+    fprintf(stderr, "keygen: cannot read %s: %s\n", path, strerror(read_errno));
+    return -1;
+  }
   if (n > 0 && buf[n - 1] == '\r') n--;
   buf[n] = '\0';
   if (too_long) {
@@ -338,6 +392,12 @@ static int ask_new_passphrase(const pass_src_t *src, char *buf, size_t cap) {
   if (src->none) return 0;
   if (src->file) {
     n = file_read_secret(src->file, buf, cap);
+    if (n == 0) {
+      /* fail closed: an empty file must not silently mean "no passphrase" (KG-1) */
+      fprintf(stderr, "keygen: %s holds an empty passphrase (use --no-passphrase "
+                      "to write the keys unprotected)\n", src->file);
+      return -1;
+    }
     if (n > 0 && n < PASS_MIN) {
       fprintf(stderr, "keygen: passphrase must be at least %d bytes\n", PASS_MIN);
       OPENSSL_cleanse(buf, cap);
@@ -463,7 +523,7 @@ static bool irckey_parse(const char *line, irckey_t *k) {
   if (strlen(line) >= sizeof(buf)) return false;
   memcpy(buf, line, strlen(line) + 1);
   for (char *t = strtok_r(buf, " ", &save); t; t = strtok_r(NULL, " ", &save)) {
-    if (nf == 8) return false;
+    if (nf == 8) { nf = 9; break; } /* too many: falls to the cleanse below */
     f[nf++] = t;
   }
   /* single spaces only, so the AAD is exactly what the writer produced */
@@ -521,8 +581,13 @@ static bool load_private(const char *path, const char *old_file,
     int n = old_file ? file_read_secret(old_file, pass, sizeof(pass))
                      : tty_read_secret("Current passphrase: ", pass, sizeof(pass));
     if (n < 0) {
-      if (!old_file) fprintf(stderr, "keygen: the key is encrypted and there is no "
-                                     "terminal to ask for its passphrase\n");
+      if (!old_file) {
+        if (!tty_open())
+          fprintf(stderr, "keygen: the key is encrypted and there is no "
+                          "terminal to ask for its passphrase\n");
+        else
+          fprintf(stderr, "keygen: no passphrase entered\n");
+      }
       break;
     }
     ok = irckey_kdf(pass, (size_t)n, k.salt, k.log2n, k.r, k.p, key) &&
@@ -565,11 +630,18 @@ static void ssh_fingerprint(const unsigned char pub[32], char out[64]) {
   snprintf(out, 64, "SHA256:%s", b);
 }
 
+static const char *private_suffix(const char *base) {
+  size_t len = strlen(base);
+  return len >= 12 && !strcmp(base + len - 12, ".private.b64") ? base + len - 12 : NULL;
+}
+
 static int cmd_ssh_fingerprint(const char *path) {
   char line[256];
   unsigned char pub[64];
   if (!read_key_line(path, line, sizeof(line))) return 1;
-  if (strstr(path, ".private.") || is_irckey(line)) {
+  const char *base = strrchr(path, '/');
+  if (private_suffix(base ? base + 1 : path) || is_irckey(line)) {
+    OPENSSL_cleanse(line, sizeof(line));
     fprintf(stderr, "keygen: %s is a PRIVATE key; give the .public.b64\n", path);
     return 1;
   }
@@ -712,12 +784,33 @@ static bool write_file(const char *path, mode_t mode, const char *text, bool rep
   }
   (void)fchmod(fd, mode); /* independent of the caller's umask */
   size_t n = strlen(text);
+  int err = 0;
   bool ok = write(fd, text, n) == (ssize_t)n && write(fd, "\n", 1) == 1 &&
             fsync(fd) == 0;
-  if (close(fd) != 0) ok = false;
-  if (ok && replace && rename(tmp, path) != 0) ok = false;
+  if (!ok) err = errno; /* kept: close/rename below must not overwrite it (KG-7) */
+  if (close(fd) != 0 && ok) {
+    ok = false;
+    err = errno;
+  }
+  if (ok && replace && rename(tmp, path) != 0) {
+    ok = false;
+    err = errno;
+  }
+  if (ok && replace) {
+    /* the rename itself survives a crash: fsync the directory (best effort) */
+    char dir[PATH_CAP + 32];
+    const char *slash = strrchr(path, '/');
+    if (!slash) snprintf(dir, sizeof(dir), ".");
+    else if (slash == path) snprintf(dir, sizeof(dir), "/");
+    else snprintf(dir, sizeof(dir), "%.*s", (int)(slash - path), path);
+    int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd >= 0) {
+      (void)fsync(dfd);
+      close(dfd);
+    }
+  }
   if (!ok) {
-    fprintf(stderr, "keygen: writing %s failed: %s\n", path, strerror(errno));
+    fprintf(stderr, "keygen: writing %s failed: %s\n", path, strerror(err));
     unlink(target);
   }
   return ok;
@@ -789,8 +882,8 @@ static void secrets_free(secrets_t *s) {
 static int cmd_passwd(const char *path, const char *old_file, const pass_src_t *src) {
   const char *base = strrchr(path, '/');
   base = base ? base + 1 : path;
-  const char *suf = strstr(base, ".private.b64");
-  if (!suf || suf[12] != '\0' || suf == base) {
+  const char *suf = private_suffix(base);
+  if (!suf || suf == base) {
     fprintf(stderr, "keygen: expected a <YYYYMMDDHHMMSS>_<name>.private.b64 file\n");
     return 1;
   }

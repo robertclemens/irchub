@@ -135,6 +135,9 @@ bool hub_cron_set_one(hub_state_t *state, char kind, const char *uuid, bool on, 
   time_t last = i >= 0 && state->cron_recs[i].ts > gts ? state->cron_recs[i].ts : gts;
   time_t ts = hub_lww_next_ts(last);
   bool changed;
+  /* a deleted bot keeps no setting: no success, nothing for the peers (RV-4;
+   * the console says so before it gets here) */
+  if (kind == 'b' && hub_revoke_find(state, uuid)) return false;
   if (!cron_rec_put(state, kind, uuid, on ? 1 : 0, ts, &changed)) return false;
   usnprintf(line, cap, "hs|cr.%c.%s|%d|%lld\n", kind, uuid, on ? 1 : 0, (long long)ts);
   return true;
@@ -267,6 +270,31 @@ hub_revoked_t *hub_revoke_find(hub_state_t *state, const char *uuid) {
   return NULL;
 }
 
+/* A live bot record for a uuid that is now revoked is deleted the way
+ * `bot del` does it: a d|1 tombstone stamped after both its own d and the
+ * revoke's del_ts, so it outranks a peer still holding the bot live and the
+ * bot drops out of the trusted list.  Nothing for an unknown or already
+ * deleted record. */
+static void revoke_deactivate(hub_state_t *state, const hub_revoked_t *r) {
+  bot_config_t *b = NULL;
+  for (int i = 0; i < state->bot_count && !b; i++)
+    if (strcmp(state->bots[i].uuid, r->uuid) == 0) b = &state->bots[i];
+  if (!b || !b->is_active) return;
+  time_t prev = r->del_ts;
+  for (int j = 0; j < b->entry_count; j++)
+    if (strcmp(b->entries[j].key, "d") == 0 && b->entries[j].timestamp > prev)
+      prev = b->entries[j].timestamp;
+  time_t ts = hub_lww_next_ts(prev);
+  /* update_entry forces is_active=false for a revoked uuid even if the
+   * stamp lost, so a live record never survives this call. */
+  hub_storage_update_entry(state, r->uuid, "d", "1", "", "", ts);
+  b = NULL;
+  for (int i = 0; i < state->bot_count && !b; i++)
+    if (strcmp(state->bots[i].uuid, r->uuid) == 0) b = &state->bots[i];
+  if (b) b->is_active = false;
+  state->config_dirty = true;
+}
+
 /* Union merge of one record.  True when the list changed. */
 bool hub_revoke_merge(hub_state_t *state, const hub_revoked_t *in) {
   hub_revoked_t *r = hub_revoke_find(state, in->uuid);
@@ -292,6 +320,7 @@ bool hub_revoke_merge(hub_state_t *state, const hub_revoked_t *in) {
     state->revoked[state->revoked_count++] = *in;
     state->config_dirty = true;
     cron_rec_drop(state, 'b', in->uuid);
+    revoke_deactivate(state, in);
     return true;
   }
   bool changed = false;
@@ -301,7 +330,10 @@ bool hub_revoke_merge(hub_state_t *state, const hub_revoked_t *in) {
     r->pub_ts = in->pub_ts;
     changed = true;
   }
-  if (!r->nick[0] && in->nick[0]) {
+  /* The nick carries no stamp of its own: a non-empty one beats none, and
+   * two non-empty ones take the greater byte string, so every hub ends on
+   * the same nick whatever the merge order. */
+  if (in->nick[0] && (!r->nick[0] || strcmp(in->nick, r->nick) > 0)) {
     memcpy(r->nick, in->nick, sizeof(r->nick));
     changed = true;
   }
@@ -348,8 +380,10 @@ bool hub_revoke_parse(const char *rest, hub_revoked_t *out) {
     memcpy(tmp, f[num[i]], fl[num[i]]);
     tmp[fl[num[i]]] = '\0';
     char *end;
+    errno = 0;
     v[i] = strtoll(tmp, &end, 10);
-    if (*end || v[i] < 0) return false;
+    /* RV-3: ERANGE and a stamp ahead of this clock are refused (0 stays: "never") */
+    if (errno || *end || v[i] < 0 || (v[i] > 0 && hub_ts_ahead((time_t)v[i]))) return false;
   }
   out->pub_ts = (time_t)v[0];
   out->wiped_ts = (time_t)v[1];

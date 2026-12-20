@@ -161,6 +161,7 @@ static int build_creds(hub_state_t *state, console_cred_t *out, int max) {
         same++;
     }
     if (same != 1) continue;
+    memset(&out[n], 0, sizeof(out[n])); /* CO-2: the digest hashes every byte */
     usnprintf(out[n].name, sizeof(out[n].name), "%s", u->name);
     memcpy(out[n].ed_pub, pub, 32);
     n++;
@@ -272,14 +273,16 @@ static const hub_user_record_t *admin_by_name(hub_state_t *state,
   return NULL;
 }
 
-/* "OPEN|<fd>|<name>|<ip>": a console logged in; its session fd is ours now. */
+/* "OPEN|<fd>|<name>|<ip>|<ed25519 pub hex>": a console logged in; its session
+ * fd is ours now.  The key is the one that passed auth (CO-1). */
 static void ctl_open(hub_state_t *state, char *args) {
   char *save = NULL;
   char *sfd = strtok_r(args, "|", &save);
   char *name = strtok_r(NULL, "|", &save);
   char *ip = strtok_r(NULL, "|", &save);
+  char *khex = strtok_r(NULL, "|", &save);
   unsigned long fdv = 0;
-  if (!sfd || !name || !ip || !hub_parse_uint(sfd, 65535, &fdv) || fdv < 3) {
+  if (!sfd || !name || !ip || !khex || !hub_parse_uint(sfd, 65535, &fdv) || fdv < 3) {
     hub_log_error("[CONSOLE] Malformed OPEN from the console thread\n");
     return;
   }
@@ -293,6 +296,25 @@ static void ctl_open(hub_state_t *state, char *args) {
     close(fd);
     return;
   }
+  /* CO-1: the key that logged in must still be the admin's key. */
+  unsigned char authed[32];
+  bool key_ok = strlen(khex) == 64;
+  for (int i = 0; key_ok && i < 32; i++) {
+    unsigned hi, lo;
+    char c1 = khex[2 * i], c2 = khex[2 * i + 1];
+    hi = c1 >= '0' && c1 <= '9' ? (unsigned)(c1 - '0') : c1 >= 'a' && c1 <= 'f' ? (unsigned)(c1 - 'a' + 10) : 16u;
+    lo = c2 >= '0' && c2 <= '9' ? (unsigned)(c2 - '0') : c2 >= 'a' && c2 <= 'f' ? (unsigned)(c2 - 'a' + 10) : 16u;
+    if (hi > 15 || lo > 15) key_ok = false;
+    else authed[i] = (unsigned char)(hi << 4 | lo);
+  }
+  if (!key_ok || CRYPTO_memcmp(authed, pub, 32) != 0) {
+    hub_log_warning("[CONSOLE] Login for '%s' from %s used a key that is no longer "
+                    "the admin's — closing\n", name, ip);
+    secure_wipe(authed, sizeof(authed));
+    close(fd);
+    return;
+  }
+  secure_wipe(authed, sizeof(authed));
   if (state->client_count >= MAX_CLIENTS) {
     hub_log_warning("[CONSOLE] Console for %s from %s refused: client table "
                     "full\n", name, ip);
@@ -326,6 +348,7 @@ static void ctl_open(hub_state_t *state, char *args) {
   c->last_seen = c->connected_at = time(NULL);
   state->clients[state->client_count++] = c;
   increment_active_connections(state, c->ip);
+  c->conn_counted = true;
 
   char fp[KEY_FP_LEN + 1];
   hub_crypto_key_fingerprint(pub, fp);
@@ -412,17 +435,23 @@ bool hub_console_send(hub_client_t *c, uint8_t op, const void *data, size_t len)
   }
   if (l->outq_off > 0 && l->outq_len + need > l->outq_cap) {
     memmove(l->outq, l->outq + l->outq_off, l->outq_len - l->outq_off);
+    secure_wipe(l->outq + l->outq_len - l->outq_off, l->outq_off);
     l->outq_len -= l->outq_off;
     l->outq_off = 0;
   }
   if (l->outq_len + need > l->outq_cap) {
     size_t cap = l->outq_cap ? l->outq_cap : 16384;
     while (cap < l->outq_len + need) cap *= 2;
-    unsigned char *nb = realloc(l->outq, cap);
+    unsigned char *nb = malloc(cap);
     if (!nb) {
       if (op == CONSOLE_REPLY) return false;
       l->drops++;
       return true;
+    }
+    if (l->outq) {
+      memcpy(nb, l->outq, l->outq_len);
+      secure_wipe(l->outq, l->outq_len);
+      free(l->outq);
     }
     l->outq = nb;
     l->outq_cap = cap;
@@ -461,6 +490,7 @@ void hub_console_drain(hub_state_t *state, hub_client_t *c) {
     ssize_t s = send(c->fd, l->outq + l->outq_off, l->outq_len - l->outq_off,
                      MSG_DONTWAIT | MSG_NOSIGNAL);
     if (s > 0) {
+      secure_wipe(l->outq + l->outq_off, (size_t)s);
       l->outq_off += (size_t)s;
       continue;
     }
@@ -474,6 +504,7 @@ void hub_console_drain(hub_state_t *state, hub_client_t *c) {
 
 void hub_console_link_free(hub_client_t *c) {
   if (!c->console) return;
+  if (c->console->outq) secure_wipe(c->console->outq, c->console->outq_len);
   free(c->console->outq);
   secure_wipe(c->console, sizeof(*c->console));
   free(c->console);

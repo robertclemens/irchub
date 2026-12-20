@@ -51,8 +51,16 @@ const char *hub_pubip_source_name(int i) {
   return i >= 0 && i < PUBIP_SOURCES ? g_src[i].who : "?";
 }
 
-/* A public answer only: no private, shared, loopback, link-local, multicast
- * or reserved range (any of those means the server answered something else). */
+/* 192.0.2/24, 198.51.100/24, 203.0.113/24: the documentation ranges
+ * (RFC 5737).  h is the address in host order. */
+static bool pubip_is_doc(uint32_t h) {
+  uint32_t n24 = h >> 8;
+  return n24 == 0xC00002u || n24 == 0xC63364u || n24 == 0xCB0071u;
+}
+
+/* A public answer only: no private, shared, loopback, link-local, multicast,
+ * documentation or reserved range (any of those means the server answered
+ * something else; review PI-2 added the documentation ranges). */
 bool hub_pubip_is_global(const char *ip) {
   struct in_addr a;
   if (!ip || inet_pton(AF_INET, ip, &a) != 1) return false;
@@ -65,7 +73,20 @@ bool hub_pubip_is_global(const char *ip) {
   if (o1 == 192 && o2 == 168) return false;
   if (o1 == 192 && o2 == 0 && ((h >> 8) & 0xff) == 0) return false; /* 192.0.0/24 */
   if (o1 == 198 && (o2 & 0xfe) == 18) return false;  /* 198.18/15 benchmarking */
+  if (pubip_is_doc(h)) return false;                  /* RFC 5737 TEST-NETs */
   return true;
+}
+
+/* What the hub keeps as its public address: a global one, or in a test-hooks
+ * build also a documentation address -- the sandbox pin (203.0.113.10)
+ * stands for a public address without being anybody's. */
+bool hub_pubip_keepable(const char *ip) {
+  if (hub_pubip_is_global(ip)) return true;
+#ifdef IRC_TEST_HOOKS
+  struct in_addr a;
+  if (ip && inet_pton(AF_INET, ip, &a) == 1 && pubip_is_doc(ntohl(a.s_addr))) return true;
+#endif
+  return false;
 }
 
 /* The query for source i into buf (cap >= 512); returns its length, 0 on error. */
@@ -198,6 +219,9 @@ static int pubip_recv(int fd, int i, unsigned short id, char *out, size_t cap) {
     if (fl < sizeof(from) || from.sin_family != AF_INET || from.sin_port != htons(53) ||
         from.sin_addr.s_addr != want.s_addr)
       continue;
+    /* PI-1: a datagram with the wrong id is noise (a spoof guess): read on;
+     * only an answer to our query that has nothing usable ends this server */
+    if (n < 2 || (unsigned short)((b[0] << 8) | b[1]) != id) continue;
     return hub_pubip_parse(i, id, b, (size_t)n, out, cap) ? 1 : -1;
   }
   return 0;
@@ -275,7 +299,11 @@ static void pubip_found(hub_state_t *state, const char *ip, int src, time_t now)
   state->public_ip_at = now;
   /* the timestamp alone is not worth a config rewrite: a day-old one only
    * says the last restart looked */
-  if (changed) state->config_dirty = true;
+  if (changed) {
+    state->config_dirty = true;
+    /* a loopback-linked bot's I| names the public address (2.5.7 PL-2) */
+    state->bot_config_pending = true;
+  }
 }
 
 void hub_pubip_tick(hub_state_t *state, time_t now) {
@@ -284,7 +312,7 @@ void hub_pubip_tick(hub_state_t *state, time_t now) {
   if (h) {
     if (now < g_pl.next) return;
     g_pl.next = now + PUBIP_REFRESH;
-    if (strcmp(h, "off") != 0 && hub_pubip_is_global(h)) pubip_found(state, h, -1, now);
+    if (strcmp(h, "off") != 0 && hub_pubip_keepable(h)) pubip_found(state, h, -1, now);
     return;
   }
 #endif

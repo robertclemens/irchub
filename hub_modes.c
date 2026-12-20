@@ -327,7 +327,7 @@ static bool chan_name_shape(const char *s) {
   if (n < 2 || n >= MAX_CHAN || (s[0] != '#' && s[0] != '&')) return false;
   for (size_t i = 0; i < n; i++) {
     unsigned char c = (unsigned char)s[i];
-    if (c <= 0x20 || c == ',' || c == 0x7f || c == '|') return false;
+    if (c <= 0x20 || c == ',' || c == 0x7f || c == '|' || c == ':') return false; /* AC-4 */
   }
   return true;
 }
@@ -442,10 +442,10 @@ int hub_setting_effective(const hub_state_t *state, const char *chan,
     return 0;
   }
   hub_chanset_t cs;
-  if (chan && !d->net_only && hub_chanset_get(state, chan, &cs) &&
+  if (state && chan && !d->net_only && hub_chanset_get(state, chan, &cs) &&
       hub_settings_get(cs.settings, name, out, cap))
     return 'c';
-  if (hub_netset_get(state, &cs) && hub_settings_get(cs.settings, name, out, cap))
+  if (state && hub_netset_get(state, &cs) && hub_settings_get(cs.settings, name, out, cap))
     return 'n';
   if (out && cap) usnprintf(out, cap, "%s", d->def);
   return 'b';

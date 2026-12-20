@@ -17,13 +17,17 @@
 #define HUB_RESOLVE_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
+#include <time.h>
 #include "hub_addr.h"
 
 /* Addresses kept from one lookup, in the resolver's order. */
 #define HUB_RESOLVE_MAX 4
 /* Lookups queued or running at once: a dial per peer plus a few console adds. */
 #define HUB_RESOLVE_JOBS 16
+#define HUB_RESOLVE_THREADS 3      /* resolver threads (RS-1) */
+#define HUB_DIAL_RESOLVE_SECS 15   /* a peer dial lookup older than this is given up on */
 
 enum {
   HUB_RESOLVE_OK = 0,
@@ -41,6 +45,19 @@ typedef struct {
   char addr[HUB_RESOLVE_MAX][HUB_IP_TEXT_MAX]; /* canonical IP text        */
 } hub_resolve_result_t;
 
+/* 2.5.7 PL-2: forward-confirmed reverse DNS (FCrDNS) of a bot's addresses,
+ * for the I| line of its config.  The same threads answer it: the PTR name
+ * of an ip, kept only when it is a valid host name and resolves back to
+ * that ip.  Answers are cached per ip (HUB_FCRDNS_CACHE entries, least
+ * recently asked evicted), a confirmed name for HUB_FCRDNS_TTL, a miss
+ * (no PTR, a bad name, no confirm, a DNS failure) for HUB_FCRDNS_NEG_TTL.
+ * At most HUB_FCRDNS_RUNNING lookups run at once, so one thread is always
+ * left for peer dials, which go first. */
+#define HUB_FCRDNS_CACHE   256
+#define HUB_FCRDNS_TTL     3600   /* s a confirmed name is kept           */
+#define HUB_FCRDNS_NEG_TTL 600    /* s a miss is kept                     */
+#define HUB_FCRDNS_RUNNING (HUB_RESOLVE_THREADS - 1)
+
 /* Queue a lookup of name (a valid host name).  The job id (> 0), or 0 when
  * the queue is full or the thread cannot start. */
 uint64_t hub_resolve_start(const char *name);
@@ -48,6 +65,15 @@ uint64_t hub_resolve_start(const char *name);
 bool hub_resolve_take(hub_resolve_result_t *out);
 /* Look name up now, blocking (-setup only); fills *out, returns out->err. */
 int hub_resolve_now(const char *name, hub_resolve_result_t *out);
+/* The event loop's view of ip's FCrDNS name: copies the cached name into
+ * out ("" = none or not known yet) and returns true when there is one.  A
+ * missing or stale entry queues a lookup (never blocks); a stale name is
+ * still given until its answer replaces it. */
+bool hub_fcrdns_name(const char *ip, char *out, size_t cap, time_t now);
+/* One ip whose cached answer changed since it was last taken (its I| lines
+ * need a push); false = none. */
+bool hub_fcrdns_take_changed(char *ip, size_t cap);
+
 /* The outcome in words: "no such host", "DNS did not answer", ... */
 const char *hub_resolve_err_text(int err);
 

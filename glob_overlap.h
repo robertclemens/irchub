@@ -23,10 +23,11 @@ bool glob_overlap(const char *a, const char *b);
  * "a!b@149.76.x!y@aol.com"), which no real hostmask can be.  A pattern not
  * of that shape falls back to glob_overlap() of the whole string.
  * Host parts are typed first: one with a ':' (IPv6), or of only digits, '.',
- * '*' and '?' with at least one digit (IPv4), is an address; one with any
- * other symbol (a letter, '-', '/') is a name; an address pattern never
- * overlaps a name pattern ("*aol.com" vs "149.76.*.*"), since no admin
- * writes a name host as bare digits.  Wildcards-only ("*") overlap both. */
+ * '*' and '?' that starts with a digit and holds a '.' (IPv4 shape), is an
+ * address; one with any other symbol (a letter, '-', '/') is a name; an
+ * address pattern never overlaps a name pattern ("*aol.com" vs
+ * "149.76.*.*"), since no admin writes a name host as bare digits.
+ * Everything else ("*", "*1*", "*.5*", "2?") overlaps both. */
 bool hostmask_overlap(const char *a, const char *b);
 
 #endif

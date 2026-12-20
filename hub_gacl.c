@@ -9,6 +9,7 @@
  * when typed, dropped when read).  Synced to peers whose presence S says
  * caps g; written to the config as the same line. */
 #include "hub.h"
+#include <limits.h>
 #include "hub_addr.h"
 #include "field_codec.h"
 #include "utf8_cut.h"
@@ -57,7 +58,10 @@ static bool ts_field(const char *s, size_t n, time_t *out) {
   long long v = 0;
   for (size_t i = 0; i < n; i++) {
     if (s[i] < '0' || s[i] > '9') return false;
-    v = v * 10 + (s[i] - '0');
+    int d = s[i] - '0';
+    /* GA-1: past i64 max is refused, as Rust's parse::<i64> refuses it */
+    if (v > (LLONG_MAX - d) / 10) return false;
+    v = v * 10 + d;
   }
   *out = (time_t)v;
   return true;
@@ -115,14 +119,37 @@ int hub_gacl_format(const hub_gacl_t *g, char *buf, size_t cap) {
   return w > 0 && (size_t)w < cap ? w : -1;
 }
 
-/* Room for one more record: the oldest tombstone goes; never a live one. */
-static bool make_room(hub_state_t *state) {
-  if (state->gacl_count < MAX_GLOBAL_ACL) return true;
+/* The newest delete stamp a full table may drop: older than the purge age
+ * (TOMB_MIN_AGE_OFF when autopurge is off), as evict_oldest_tombstone in
+ * hub_storage.c.  A younger tombstone may still be the only thing that
+ * stops an old add of that entry coming back (review 2026-12-13 GA-3). */
+static time_t droppable_before(const hub_state_t *state) {
+  long keep = state->purge_days_setting > 0 ? (long)state->purge_days_setting * 86400L
+                                            : TOMB_MIN_AGE_OFF;
+  return time(NULL) - keep;
+}
+
+/* The oldest tombstone a full table may drop, or -1 (none: the table is
+ * full until a purge or the purge age frees one). */
+static int droppable_tomb(const hub_state_t *state) {
+  time_t before = droppable_before(state);
   int old = -1;
   for (int i = 0; i < state->gacl_count; i++)
-    if (!hub_gacl_live(&state->gacl[i]) &&
+    if (!hub_gacl_live(&state->gacl[i]) && state->gacl[i].del_ts < before &&
         (old < 0 || state->gacl[i].del_ts < state->gacl[old].del_ts))
       old = i;
+  return old;
+}
+
+bool hub_gacl_has_room(const hub_state_t *state) {
+  return state->gacl_count < MAX_GLOBAL_ACL || droppable_tomb(state) >= 0;
+}
+
+/* Room for one more record: only a tombstone past the purge age goes, never
+ * a live one or a younger tombstone (GA-3: the add is refused instead). */
+static bool make_room(hub_state_t *state) {
+  if (state->gacl_count < MAX_GLOBAL_ACL) return true;
+  int old = droppable_tomb(state);
   if (old < 0) return false;
   memmove(&state->gacl[old], &state->gacl[old + 1],
           sizeof(state->gacl[0]) * (size_t)(state->gacl_count - old - 1));
@@ -147,10 +174,27 @@ hub_gacl_t *hub_gacl_merge(hub_state_t *state, const hub_gacl_t *in, int *change
     cur->e.last_hit = 0;
     cur->e.hits = 0;
     *change = hub_gacl_live(cur) ? GACL_ADDED : GACL_STORED;
+    if (*change == GACL_ADDED && hub_gacl_live_count(state) > MAX_GLOBAL_ACL_LIVE)
+      hub_log_warning("[ACCESS_CONTROL] The global deny list holds %d live entries, over the "
+                      "%d the console allows (concurrent adds on several hubs)\n",
+                      hub_gacl_live_count(state), MAX_GLOBAL_ACL_LIVE);
     return cur;
   }
   bool was = hub_gacl_live(cur), touched = false;
-  if (in->add_ts > cur->add_ts) {
+  /* GA-2: equal stamps settle by the mesh tie rule (greater string wins), so
+   * hubs that saw the same second's writes keep the same by/reason: the
+   * formatted tail "by_uuid|by_name(escaped)|by_hub|reason" for an add, the
+   * del_by text for a delete. */
+  bool add_tie = false;
+  if (in->add_ts == cur->add_ts) {
+    char ta[320], tb[320];
+    usnprintf(ta, sizeof(ta), "%s|%s|%s|%s", in->e.by_uuid, field_esc_tmp(in->e.by_name),
+              in->by_hub, in->e.reason);
+    usnprintf(tb, sizeof(tb), "%s|%s|%s|%s", cur->e.by_uuid, field_esc_tmp(cur->e.by_name),
+              cur->by_hub, cur->e.reason);
+    add_tie = strcmp(ta, tb) > 0;
+  }
+  if (in->add_ts > cur->add_ts || add_tie) {
     cur->add_ts = in->add_ts;
     cur->e.added = in->add_ts;
     memcpy(cur->e.by_uuid, in->e.by_uuid, sizeof(cur->e.by_uuid));
@@ -159,7 +203,8 @@ hub_gacl_t *hub_gacl_merge(hub_state_t *state, const hub_gacl_t *in, int *change
     memcpy(cur->e.reason, in->e.reason, sizeof(cur->e.reason));
     touched = true;
   }
-  if (in->del_ts > cur->del_ts) {
+  if (in->del_ts > cur->del_ts ||
+      (in->del_ts == cur->del_ts && strcmp(in->del_by, cur->del_by) > 0)) {
     cur->del_ts = in->del_ts;
     memcpy(cur->del_by, in->del_by, sizeof(cur->del_by));
     touched = true;

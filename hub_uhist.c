@@ -89,6 +89,11 @@ static bool uh_unesc(const char *s, size_t n, char *dst, size_t cap) {
   return true;
 }
 
+/* UH-1: a rev past this is refused from peers, and the owner stops counting
+ * there, so its next update can never reach 19 digits (which every parser
+ * refuses). */
+#define UHIST_REV_MAX 1000000000000LL
+
 /* A whole non-negative decimal in [s, s+n); empty reads as 0. */
 static bool uh_num(const char *s, size_t n, long long *out) {
   long long v = 0;
@@ -173,7 +178,7 @@ bool hub_uhist_parse(const char *body, uhist_view_t *v) {
 
   long long step = 0, steps = 0;
   if (!uh_unesc(f[0], fl[0], v->id, sizeof(v->id)) || !uh_id_ok(v->id) ||
-      !uh_num(f[1], fl[1], &v->rev) || v->rev <= 0 ||
+      !uh_num(f[1], fl[1], &v->rev) || v->rev <= 0 || v->rev > UHIST_REV_MAX ||
       !uh_unesc(f[2], fl[2], v->driver_uuid, sizeof(v->driver_uuid)) || !v->driver_uuid[0] ||
       !uh_unesc(f[3], fl[3], v->driver_name, sizeof(v->driver_name)) ||
       !uh_unesc(f[4], fl[4], v->by, sizeof(v->by)) ||
@@ -454,22 +459,27 @@ void hub_uhist_process(hub_state_t *state, hub_client_t *from, const char *paylo
 
 /* The driver stores a new rev of its own record, floods it and writes the file
  * now: it may be about to replace this process. */
-void hub_uhist_put_own(hub_state_t *state, uhist_view_t *v) {
+bool hub_uhist_put_own(hub_state_t *state, uhist_view_t *v) {
   int at = hub_uhist_find(state, v->id);
-  v->rev = at >= 0 ? state->uhist[at].rev + 1 : 1;
+  v->rev = at >= 0 ? (state->uhist[at].rev >= UHIST_REV_MAX ? UHIST_REV_MAX : state->uhist[at].rev + 1) : 1;
   char *body = malloc(UHIST_LINE_MAX);
   if (!body) {
     hub_log_error("[UPGRADE] OOM recording upgrade %s\n", v->id);
-    return;
+    return false;
   }
-  if (!hub_uhist_format(v, body, UHIST_LINE_MAX)) {
+  uhist_view_t checked;
+  if (!hub_uhist_format(v, body, UHIST_LINE_MAX) || !hub_uhist_parse(body, &checked)) {
     hub_log_warning("[UPGRADE] History record for %s does not fit; not kept\n", v->id);
     free(body);
-    return;
+    return false;
   }
-  if (uh_merge(state, v, body)) uh_flood(state, body, NULL);
+  if (uh_merge(state, &checked, body)) {
+    state->config_dirty = true;
+    uh_flood(state, body, NULL);
+  }
   free(body);
-  hub_config_write(state);
+  hub_uhist_view_free(&checked);
+  return hub_config_write(state);
 }
 
 /* What the plan's earlier steps recorded as the admin who typed it. */
@@ -618,7 +628,8 @@ int hub_uhist_reply_one(const hub_state_t *state, const char *pfx, reply_t *r) {
   int rc = uh_find_prefix(state, pfx, &at);
   if (rc != 0) return rc;
   uhist_view_t v;
-  if (!hub_uhist_parse(state->uhist[at].body, &v)) return -1;
+  /* kept, but its body does not read back: not "no such run" (UH-2) */
+  if (!hub_uhist_parse(state->uhist[at].body, &v)) return -3;
   reply_ok(r, "upg.run");
   uh_reply_run(r, &v);
   if (v.variant[0]) reply_kv(r, "variant", v.variant);

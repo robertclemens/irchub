@@ -139,6 +139,11 @@ static bool known_merge(hub_state_t *state, const char *fp, const char *uuid, ti
   int i = known_find(state, fp);
   if (i >= 0) {
     known_hub_t *k = &state->known_hubs[i];
+    /* NI-1: an exact tie of the same state reconciles the uuid: the greater wins */
+    if (ts == k->ts && k->gone == gone && uuid[0] && strcmp(uuid, k->uuid) > 0) {
+      usnprintf(k->uuid, sizeof(k->uuid), "%s", uuid);
+      return true;
+    }
     if (ts < k->ts || (ts == k->ts && (k->gone || !gone))) return false;
     k->ts = ts;
     k->gone = gone;

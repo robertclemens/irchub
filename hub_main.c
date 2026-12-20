@@ -38,7 +38,7 @@ hub_state_t *g_state = NULL;  // Global state pointer for use in hub_log() and o
  * Same guard the codebase documents in keygen.c. */
 static FILE *hub_log_open(bool truncate) {
     int flags = O_CREAT | O_WRONLY | (truncate ? O_TRUNC : O_APPEND);
-    int fd = open(HUB_LOG_FILE, flags, 0600);
+    int fd = open(HUB_LOG_FILE, flags | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) return NULL;
     struct stat st;
     if (fstat(fd, &st) == 0 && (st.st_mode & 0777) != 0600)
@@ -74,54 +74,72 @@ static size_t hub_log_utf8_len(const unsigned char *p, size_t n) {
  * message is followed by an indent so it can never start a line that looks
  * like a fresh "[timestamp]" entry.  Only the message's final newline is kept
  * as-is. */
-static void hub_log_write_sanitized(FILE *fp, const char *msg, size_t n) {
+/* Returns the bytes it wrote (the size cap counts them, HM-10). */
+static size_t hub_log_write_sanitized(FILE *fp, const char *msg, size_t n) {
     const unsigned char *p = (const unsigned char *)msg;
+    size_t out = 0;
     for (size_t i = 0; i < n; i++) {
         unsigned char c = p[i];
         if (c == '\n') {
             fputc('\n', fp);
-            if (i + 1 < n) fputs("    ", fp);
+            out++;
+            if (i + 1 < n) {
+                fputs("    ", fp);
+                out += 4;
+            }
         } else if (c == '\t' || (c >= 0x20 && c < 0x7F)) {
             fputc(c, fp);
+            out++;
         } else if (c >= 0x80) {
             size_t ul = hub_log_utf8_len(p + i, n - i);
             if (ul) {
                 fwrite(p + i, 1, ul, fp);
+                out += ul;
                 i += ul - 1;
             } else {
                 fprintf(fp, "\\x%02X", c);
+                out += 4;
             }
         } else {
             fprintf(fp, "\\x%02X", c);
+            out += 4;
         }
     }
+    return out;
+}
+
+/* HM-10 (review 2026-12-13): the path/inode and size checks run at most once
+ * a second; between them the size cap counts the bytes written here.  The
+ * per-line fflush stays: the log is read live (tail, the testnet), and a
+ * crash keeps every line written before it. */
+static long long g_log_size;    /* bytes in the file, as far as we know */
+static time_t g_log_checked;    /* when the path and size were last checked */
+
+/* After an open: the file's real size. */
+static void hub_log_size_reset(void) {
+    struct stat st;
+    g_log_size = (log_fp && fstat(fileno(log_fp), &st) == 0) ? (long long)st.st_size : 0;
 }
 
 /* The file sink: the size-capped, inode-checked HUB_LOG_FILE.  Returns
  * without writing when the file cannot be opened. */
 static void hub_log_file_write(const char *time_buf, const char *msg, size_t len) {
-    if (!log_fp) {
-        log_fp = hub_log_open(false);
-        if (!log_fp) {
-            return;  // Silent fail if can't open
+    time_t now = time(NULL);
+    if (log_fp && now != g_log_checked) {
+        g_log_checked = now;
+        // Check if the path still points to the same inode as our open fd.
+        // A plain stat() check misses the case where the file was deleted and
+        // recreated (different inode) — the old fd silently writes to the
+        // unlinked inode while the new path belongs to a different file.
+        struct stat st_path, st_fd;
+        if (stat(HUB_LOG_FILE, &st_path) != 0 ||  // path gone
+            fstat(fileno(log_fp), &st_fd) != 0 ||
+            st_fd.st_ino != st_path.st_ino || st_fd.st_dev != st_path.st_dev) {
+            fclose(log_fp);  // path replaced with a different file
+            log_fp = NULL;
+        } else {
+            g_log_size = (long long)st_fd.st_size;  // truncated from outside, say
         }
-    }
-
-    // Check if the path still points to the same inode as our open fd.
-    // A plain stat() check misses the case where the file was deleted and
-    // recreated (different inode) — the old fd silently writes to the
-    // unlinked inode while the new path belongs to a different file.
-    struct stat st_path, st_fd;
-    bool need_reopen = false;
-    if (stat(HUB_LOG_FILE, &st_path) != 0) {
-        need_reopen = true;  // path gone
-    } else if (fstat(fileno(log_fp), &st_fd) != 0 ||
-               st_fd.st_ino != st_path.st_ino) {
-        need_reopen = true;  // path replaced with a different file
-    }
-    if (need_reopen) {
-        fclose(log_fp);
-        log_fp = NULL;
     }
 
     // Reopen if not open
@@ -130,27 +148,30 @@ static void hub_log_file_write(const char *time_buf, const char *msg, size_t len
         if (!log_fp) {
             return;  // Silent fail if can't open
         }
+        hub_log_size_reset();
+        g_log_checked = now;
     }
 
     // Check file size using g_state->log_max_size if available
     int log_max_size = (g_state && g_state->log_max_size > 0) ?
                        g_state->log_max_size : HUB_LOG_FILE_SIZE;
 
-    struct stat file_stat;
-    if (stat(HUB_LOG_FILE, &file_stat) == 0 && file_stat.st_size >= log_max_size) {
+    if (g_log_size >= log_max_size) {
         // File exceeded size limit, truncate it
         fclose(log_fp);
         log_fp = hub_log_open(true);
         if (!log_fp) {
             return;  // Silent fail if can't reopen
         }
-        fprintf(log_fp, "[%s] Log file truncated (size limit reached)\n", time_buf);
+        int w = fprintf(log_fp, "[%s] Log file truncated (size limit reached)\n", time_buf);
+        g_log_size = w > 0 ? w : 0;
         fflush(log_fp);
         /* fall through: the line that tripped the cap is kept, after it */
     }
 
-    fprintf(log_fp, "[%s] ", time_buf);
-    hub_log_write_sanitized(log_fp, msg, len);
+    int w = fprintf(log_fp, "[%s] ", time_buf);
+    if (w > 0) g_log_size += w;
+    g_log_size += (long long)hub_log_write_sanitized(log_fp, msg, len);
     fflush(log_fp);
 }
 
@@ -164,9 +185,10 @@ static void hub_log_v(int level, const char *format, va_list ap) {
     if (!to_file && !to_ring) return;
 
     time_t now = time(NULL);
-    struct tm *t = localtime(&now);
+    struct tm tmv, *t = localtime_r(&now, &tmv);
     char time_buf[32];
-    strftime(time_buf, sizeof(time_buf), "%Y-%m-%d %H:%M:%S", t);
+    if (!t || !strftime(time_buf, sizeof(time_buf), "%Y-%m-%d %H:%M:%S", t))
+        usnprintf(time_buf, sizeof(time_buf), "?");
 
     char stack_msg[2048];
     char *msg = stack_msg;
@@ -292,7 +314,8 @@ void hub_disconnect_client(hub_state_t *state, hub_client_t *c) {
             hub_log_info("[HUB] Disconnecting client %s (FD: %d)\n", c->ip, c->fd);
     }
 
-    decrement_active_connections(state, c->ip);
+    if (c->conn_counted) decrement_active_connections(state, c->ip);
+    if (c->type == CLIENT_BOT && c->authenticated) hub_pool_order_touch(); /* HP-3 */
 
     // 1. Update Peer Status FIRST
     for(int p = 0; p < state->peer_count; p++) {
@@ -327,6 +350,7 @@ void hub_disconnect_client(hub_state_t *state, hub_client_t *c) {
     secure_wipe(c->session_key, sizeof(c->session_key));
     secure_wipe(c->bot_eph_x25519_priv, sizeof(c->bot_eph_x25519_priv));
     c->bot_eph_priv_set = false;
+    secure_wipe(c->bot_nonce, sizeof(c->bot_nonce));
     if (c->recv_buf) secure_wipe(c->recv_buf, (size_t)c->recv_len);
     hub_cfg_delta_release(c); /* the bot's config texts (S and the queued one) */
     /* Free per-peer outbound queues + in-flight ciphertext.  Done after the
@@ -338,16 +362,10 @@ void hub_disconnect_client(hub_state_t *state, hub_client_t *c) {
     free(c);
 }
 
-// Sealed-box sender for peer and admin connections
-static int hub_seal_send(const unsigned char hub_x25519_pub[32],
-                         const unsigned char *plain_in, int plain_len,
-                         const unsigned char *info, size_t info_len,
-                         unsigned char *out, int out_max,
-                         unsigned char session_key_out[32]) {
-    if (out_max < 32 + GCM_IV_LEN + plain_len + GCM_TAG_LEN) return -1;
-
-    // Generate ephemeral X25519 keypair
-    unsigned char eph_priv[32], eph_pub[32];
+/* A fresh X25519 keypair for one sealed box (the hello's eph key).  2.5.7
+ * (HM-1): made before the hello is signed, so the v4 signature covers its
+ * public half.  False = none (eph_priv wiped). */
+static bool hub_seal_eph_new(unsigned char eph_priv[32], unsigned char eph_pub[32]) {
     EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new_id(EVP_PKEY_X25519, NULL);
     EVP_PKEY *pk = NULL;
     size_t len = 32;
@@ -357,11 +375,24 @@ static int hub_seal_send(const unsigned char hub_x25519_pub[32],
                   && EVP_PKEY_get_raw_public_key(pk, eph_pub,  &len) > 0 && len == 32;
     if (pk)  EVP_PKEY_free(pk);
     if (ctx) EVP_PKEY_CTX_free(ctx);
-    if (!ok) { secure_wipe(eph_priv, 32); return -1; }
+    if (!ok) secure_wipe(eph_priv, 32);
+    return ok;
+}
+
+/* Sealed-box sender for peer connections: eph_pub(32) || IV || ct || tag to
+ * hub_x25519_pub, with the caller's eph keypair (hub_seal_eph_new).  The
+ * caller wipes eph_priv. */
+static int hub_seal_send(const unsigned char hub_x25519_pub[32],
+                         const unsigned char eph_priv[32],
+                         const unsigned char eph_pub[32],
+                         const unsigned char *plain_in, int plain_len,
+                         const unsigned char *info, size_t info_len,
+                         unsigned char *out, int out_max,
+                         unsigned char session_key_out[32]) {
+    if (out_max < 32 + GCM_IV_LEN + plain_len + GCM_TAG_LEN) return -1;
 
     unsigned char shared[32];
-    ok = hub_crypto_x25519_derive(eph_priv, hub_x25519_pub, shared);
-    secure_wipe(eph_priv, 32);
+    bool ok = hub_crypto_x25519_derive(eph_priv, hub_x25519_pub, shared);
     if (!ok) return -1;
 
     unsigned char session_key[32];
@@ -398,6 +429,14 @@ static void hub_peer_handshake(hub_state_t *state, hub_client_t *c,
     unsigned char pack[1024];
     int msg_len;
 
+    /* 2.5.7 (HM-1): the box's eph key first, so the v4 signature covers it */
+    unsigned char eph_priv[32], eph_pub[32];
+    if (!hub_seal_eph_new(eph_priv, eph_pub)) {
+        hub_log_error("[PEER] Ephemeral X25519 keygen failed\n");
+        hub_disconnect_client(state, c);
+        return;
+    }
+
     {
         /* Build the transcript the signature commits to. The receiver
          * reconstructs the same transcript from the parsed fields and the
@@ -411,38 +450,71 @@ static void hub_peer_handshake(hub_state_t *state, hub_client_t *c,
                             "irchub-peer-auth-v3|%s|%s|%d|%s|%s",
                             state->hub_uuid, ts_str, state->port,
                             state->hub_friendly_name, state->bind_ip);
-        if (tlen < 0 || tlen >= (int)sizeof(transcript)) {
-            hub_log_error("[PEER] v3 transcript too long\n");
+        /* 2.5.7 (HM-1): v4 also binds the recipient's uuid and the box's
+         * eph key: "irchub-peer-auth-v4|uuid|ts|port|name|bind_ip|<to_uuid>|
+         * <eph_b64>".  The v3 signature stays for 2.5.6 acceptors, which
+         * read six tokens and ignore the "v4=" one. */
+        char transcript4[640];
+        int tlen4 = -1;
+        char *eph_b64 = peer->uuid[0] ? base64_encode(eph_pub, 32) : NULL;
+        if (eph_b64) {
+            tlen4 = usnprintf(transcript4, sizeof(transcript4),
+                              "irchub-peer-auth-v4|%s|%s|%d|%s|%s|%s|%s",
+                              state->hub_uuid, ts_str, state->port,
+                              state->hub_friendly_name, state->bind_ip,
+                              peer->uuid, eph_b64);
+            free(eph_b64);
+        }
+        if (tlen < 0 || tlen >= (int)sizeof(transcript) ||
+            (peer->uuid[0] && (tlen4 < 0 || tlen4 >= (int)sizeof(transcript4)))) {
+            hub_log_error("[PEER] v3/v4 transcript too long (or eph encode failed)\n");
+            secure_wipe(eph_priv, 32);
             hub_disconnect_client(state, c);
             return;
         }
 
-        unsigned char sig[ED25519_SIG_LEN];
+        unsigned char sig[ED25519_SIG_LEN], sig4[ED25519_SIG_LEN];
         if (!hub_crypto_ed25519_sign(state->hub_ed25519_priv,
                                      (unsigned char *)transcript, (size_t)tlen,
-                                     sig)) {
-            hub_log_error("[PEER] v3 Ed25519 sign failed\n");
+                                     sig) ||
+            (tlen4 > 0 && !hub_crypto_ed25519_sign(state->hub_ed25519_priv,
+                                                   (unsigned char *)transcript4,
+                                                   (size_t)tlen4, sig4))) {
+            hub_log_error("[PEER] v3/v4 Ed25519 sign failed\n");
+            secure_wipe(eph_priv, 32);
             hub_disconnect_client(state, c);
             return;
         }
 
         char *sig_b64 = base64_encode(sig, ED25519_SIG_LEN);
-        if (!sig_b64) {
-            hub_log_error("[PEER] v3 signature base64 encode failed\n");
+        char *sig4_b64 = tlen4 > 0 ? base64_encode(sig4, ED25519_SIG_LEN) : NULL;
+        if (!sig_b64 || (tlen4 > 0 && !sig4_b64)) {
+            hub_log_error("[PEER] v3/v4 signature base64 encode failed\n");
+            free(sig_b64);
+            free(sig4_b64);
+            secure_wipe(eph_priv, 32);
             hub_disconnect_client(state, c);
             return;
         }
 
+        /* A peer added without its uuid gets the v3 hello alone (no v4
+         * recipient to bind); hub add asks for the uuid. */
         msg_len = usnprintf((char *)pack, sizeof(pack),
-                           "HUBv3|%s|%d|%s|%s|%s|%s",
+                           "HUBv3|%s|%d|%s|%s|%s|%s%s%s",
                            state->hub_uuid, state->port,
                            state->hub_friendly_name, state->bind_ip,
-                           ts_str, sig_b64);
+                           ts_str, sig_b64, sig4_b64 ? "|v4=" : "",
+                           sig4_b64 ? sig4_b64 : "");
         secure_wipe(sig_b64, strlen(sig_b64));
         free(sig_b64);
+        if (sig4_b64) {
+            secure_wipe(sig4_b64, strlen(sig4_b64));
+            free(sig4_b64);
+        }
 
         if (msg_len < 0 || msg_len >= (int)sizeof(pack)) {
             hub_log_error("[PEER] v3 packet too long\n");
+            secure_wipe(eph_priv, 32);
             hub_disconnect_client(state, c);
             return;
         }
@@ -452,10 +524,11 @@ static void hub_peer_handshake(hub_state_t *state, hub_client_t *c,
     unsigned char enc[4 + MAX_BUFFER];
     static const unsigned char PEER_INFO[] = "irchub-peer-session-v1";
     const unsigned char *seal_target = peer->x25519_pub;
-    int enc_len = hub_seal_send(seal_target,
+    int enc_len = hub_seal_send(seal_target, eph_priv, eph_pub,
                                 pack, msg_len + 1,
                                 PEER_INFO, sizeof(PEER_INFO) - 1,
                                 enc + 4, sizeof(enc) - 4, c->session_key);
+    secure_wipe(eph_priv, 32);
     secure_wipe(pack, sizeof(pack));
 
     if (enc_len <= 0) {
@@ -501,13 +574,14 @@ static void hub_peer_handshake(hub_state_t *state, hub_client_t *c,
          * stack buffer cut the dialing side's startup sync short. */
         char *full_sync = malloc(MAX_SYNC_PAYLOAD);
         if (!full_sync) {
+            /* the first sync waits for anti-entropy; the bans still go (HM-8) */
             hub_log_error("[PEER] OOM building initial sync for %s\n", c->ip);
-            return;
+        } else {
+            hub_generate_sync_packet(state, full_sync, MAX_SYNC_PAYLOAD);
+            hub_peer_enqueue_sync(state, c, CMD_PEER_SYNC, LANE_BULK, full_sync,
+                                  "handshake_sync", hub_next_lamport_seq(state));
+            free(full_sync);
         }
-        hub_generate_sync_packet(state, full_sync, MAX_SYNC_PAYLOAD);
-        hub_peer_enqueue_sync(state, c, CMD_PEER_SYNC, LANE_BULK, full_sync, "handshake_sync",
-                              hub_next_lamport_seq(state));
-        free(full_sync);
     }
     hub_activity_send_bans(state, c);
 }
@@ -594,8 +668,12 @@ static void hub_maintenance(hub_state_t *state) {
     /* Config write debounce */
     if (state->config_dirty &&
         (now - state->last_config_write) >= CONFIG_WRITE_DEBOUNCE_S) {
-        hub_config_write(state);
-        state->config_dirty = false;
+        /* HM-3: a failed write keeps the dirty flag and retries after the
+         * debounce interval (the failure is logged by hub_config_write). */
+        if (hub_config_write(state)) {
+          state->config_dirty = false;
+          state->config_writes++;
+        }
         state->last_config_write = now;
     }
 
@@ -648,6 +726,14 @@ static void hub_maintenance(hub_state_t *state) {
      * 50+ clients 4x/sec when the ping window is 60 s and timeout is 180 s). */
     if (now - state->last_client_scan >= 5) {
         state->last_client_scan = now;
+        if (state->floor_retry) {
+            int restored;
+            char *floor = hub_admin_floor_restore(state, "deferred recovery", &restored);
+            if (floor) {
+                hub_broadcast_sync_to_peers(state, floor, -1);
+                free(floor);
+            }
+        }
         for (int i = 0; i < state->client_count; i++) {
             hub_client_t *c = state->clients[i];
             /* An SSH console has no pings: the console thread owns its idle
@@ -661,6 +747,31 @@ static void hub_maintenance(hub_state_t *state) {
             time_t idle_limit = (p2_keepalive || unheard) ? P2_LINK_TIMEOUT : CLIENT_TIMEOUT;
             if ((now - c->last_seen) > idle_limit) {
                 hub_log_warning("[HUB] Client %s timed out.\n", c->ip);
+                hub_disconnect_client(state, c);
+                i--;
+                continue;
+            }
+            /* 2.5.7 (HC-5): sequenced both ways by LINK_SEQ_DEADLINE */
+            if (hub_link_seq_overdue(state, c, now)) {
+                hub_disconnect_client(state, c);
+                i--;
+                continue;
+            }
+            if (c->send_dead) {
+                hub_log_warning("[HUB] %s: send failed — dropping\n", hub_who_client(state, c));
+                hub_disconnect_client(state, c);
+                i--;
+                continue;
+            }
+            /* 2.5.7: a bot that overflowed its own queue during this stall
+             * and took nothing for OVERFLOW_STALL_TIMEOUT floods replies it
+             * does not read: dropped well before WRITE_STALL_TIMEOUT. */
+            if (c->type == CLIENT_BOT && peer_has_pending_writes(c) &&
+                c->write_wait_since > 0 && c->overflow_at >= c->write_wait_since &&
+                (now - c->write_wait_since) > OVERFLOW_STALL_TIMEOUT) {
+                hub_log_warning("[HUB] %s overflowed its queue and took no output for %lds — "
+                                "dropping\n", hub_who_client(state, c),
+                                (long)(now - c->write_wait_since));
                 hub_disconnect_client(state, c);
                 i--;
                 continue;
@@ -831,6 +942,22 @@ static void hub_resolve_poll(hub_state_t *state) {
         peer_dial_resolved(state, i, now);
     }
     hub_addr_wait_tick(state, now);
+    /* 2.5.7 PL-2: an FCrDNS answer changed: the local bots at that address
+     * (link, IRC source, or our public ip for a private link) owe an I| push
+     * (hash-checked, coalesced). */
+    char fip[HUB_IP_TEXT_MAX];
+    while (hub_fcrdns_take_changed(fip, sizeof(fip))) {
+        for (int k = 0; k < state->client_count; k++) {
+            hub_client_t *c = state->clients[k];
+            if (c->type != CLIENT_BOT || !c->authenticated) continue;
+            char at[HUB_IP_TEXT_MAX] = "";
+            if ((hub_ip_canon(hub_bot_addr(state, c), at, sizeof(at)) && strcmp(at, fip) == 0) ||
+                strcmp(c->bot_irc_src, fip) == 0 ||
+                (pool_ip_private(c->ip) && state->public_ip[0] &&
+                 hub_ip_canon(state->public_ip, at, sizeof(at)) && strcmp(at, fip) == 0))
+                hub_bot_config_owe(c);
+        }
+    }
 }
 
 static void hub_check_peers(hub_state_t *state) {
@@ -857,7 +984,20 @@ static void hub_check_peers(hub_state_t *state) {
          * resolver thread (getaddrinfo blocks; this is the event loop); the
          * dial goes out from hub_resolve_poll when the answer lands. */
         if (hub_addr_is_name(pc->ip)) {
-            if (pc->resolve_job) continue;          /* still being looked up */
+            if (pc->resolve_job) {
+                /* RS-1: a lookup that outlives its deadline is given up on (its late
+                 * answer matches no job and is dropped); the next round asks again. */
+                if (now - pc->resolve_started > HUB_DIAL_RESOLVE_SECS) {
+                    pc->resolve_job = 0;
+                    pc->resolve_err = HUB_RESOLVE_TIMEOUT;
+                    pc->resolve_err_at = now;
+                    hub_log_warning("[PEER] Cannot dial %s for %s: %s\n", hp,
+                                    hub_who(state, 'h', pc->uuid),
+                                    hub_resolve_err_text(HUB_RESOLVE_TIMEOUT));
+                }
+                continue;                           /* still being looked up */
+            }
+            pc->resolve_started = now;
             pc->resolve_job = hub_resolve_start(pc->ip);
             if (!pc->resolve_job)
                 hub_log_warning("[PEER] Cannot look up %s for %s: resolver busy\n", hp,
@@ -948,11 +1088,26 @@ static void read_pass_hidden(const char *prompt, char *buf, size_t len) {
         newt.c_lflag &= ~(tcflag_t)(ECHO | ECHONL);
         tcsetattr(STDIN_FILENO, TCSANOW, &newt);
     }
-    if (!fgets(buf, (int)len, stdin)) buf[0] = 0;
+    bool fit = true;
+    if (!fgets(buf, (int)len, stdin)) {
+        buf[0] = 0;
+    } else if (strlen(buf) == len - 1 && !strchr(buf, '\n')) {
+        int c; /* drop the rest of an over-long line */
+        while ((c = getchar()) != '\n' && c != EOF)
+            if (c != '\r') fit = false;
+    }
     if (is_tty) {
         tcsetattr(STDIN_FILENO, TCSANOW, &oldt);
     }
     printf("\n");
+    if (!fit) {
+        /* CF2-1: longer than any config password.  It fails exactly as a
+         * wrong one does, with no hint: a lone newline, which no password
+         * read here can ever be (line ends are stripped), never decrypts. */
+        secure_wipe(buf, len);
+        buf[0] = '\n';
+        return;
+    }
     buf[strcspn(buf, "\n")] = 0;
 }
 
@@ -983,23 +1138,46 @@ static int pass_exit(char pw[MAX_PASS], int rc) {
     return rc;
 }
 
+/* HM-9: the one cleanup for an early exit after the config password or the
+ * hub keys exist in `state`: wipe both, forget the derived config key, and
+ * (run path, pid file held) remove the pid file before the lock goes.
+ * Returns rc so an exit path reads `return state_exit(&state, 1, false);`. */
+static int state_exit(hub_state_t *st, int rc, bool pid_held) {
+    secure_wipe(st->hub_ed25519_priv, sizeof(st->hub_ed25519_priv));
+    secure_wipe(st->hub_x25519_priv, sizeof(st->hub_x25519_priv));
+    OPENSSL_cleanse(st->config_pass, sizeof(st->config_pass));
+    hub_config_key_forget(st);
+    munlock(st->config_pass, sizeof(st->config_pass));
+    if (pid_held) {
+        unlink(HUB_PID_FILE);
+        if (st->pid_fd >= 0) {
+            close(st->pid_fd);
+            st->pid_fd = -1;
+        }
+    }
+    return rc;
+}
+
 /* out_pass: the caller locks it (mlock) and wipes it (pass_exit). */
 static bool passfile_load(const char *path, char *out_pass, size_t out_len) {
     struct stat st;
     bool ok = false;
-    if (stat(path, &st) != 0) return false;
+    /* HM-7: one open (no symlink), then the owner and mode of that very file */
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return false;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return false; }
     if (st.st_uid != getuid()) {
         fprintf(stderr, "[WARN] .irchub.pass: wrong owner, ignoring.\n");
+        close(fd);
         return false;
     }
     if ((st.st_mode & 0777) != 0600) {
         fprintf(stderr, "[WARN] .irchub.pass: must be 0600, ignoring.\n");
+        close(fd);
         return false;
     }
     int min_size = SALT_SIZE + GCM_IV_LEN + 1 + GCM_TAG_LEN;
-    if (st.st_size < min_size) return false;
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) return false;
+    if (st.st_size < min_size) { close(fd); return false; }
     size_t total = (size_t)st.st_size;
     unsigned char *buf = malloc(total);
     if (!buf) { close(fd); return false; }
@@ -1077,7 +1255,8 @@ static bool passfile_create(const char *path, const char *password) {
     if (usnprintf(tmp, sizeof(tmp), "%s.tmp", path) >= (int)sizeof(tmp)) {
         free(enc_buf); goto done;
     }
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    unlink(tmp);   /* HM-7: a stale or planted .tmp is replaced, never followed */
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) { perror("open"); free(enc_buf); goto done; }
 
     if (fchmod(fd, 0600) != 0) {
@@ -1514,11 +1693,12 @@ int main(int argc, char *argv[]) {
          * no PID lock, no network, no config rewrite — run on a STAGED build
          * by the updater before anything is swapped. */
         if (strcmp(argv[i], "-selftest") == 0) selftest_mode = true;
-        /* -stage <ver> <variant>: the updater's own stage process (see
+        /* -stage <ver> <variant> <work-dir>: the updater's own stage process (see
          * hub_update_stage_main); no config, no password, no PID lock. */
         if (strcmp(argv[i], "-stage") == 0)
             return hub_update_stage_main(i + 1 < argc ? argv[i + 1] : NULL,
-                                         i + 2 < argc ? argv[i + 2] : NULL);
+                                         i + 2 < argc ? argv[i + 2] : NULL,
+                                         i + 3 < argc ? argv[i + 3] : NULL);
     }
 
     /* -selftest stays in the caller's directory: the updater runs a staged
@@ -1718,9 +1898,15 @@ int main(int argc, char *argv[]) {
             {
                 char cfg_pass1[MAX_PASS], cfg_pass2[MAX_PASS];
                 for (;;) {
-                    cli_ask_secret("password", cfg_pass1, sizeof(cfg_pass1));
-                    cli_ask_secret("confirm", cfg_pass2, sizeof(cfg_pass2));
-                    bool same = cfg_pass1[0] && strcmp(cfg_pass1, cfg_pass2) == 0;
+                    /* CF2-1: a longer password is refused, never cut to fit */
+                    if (!cli_ask_secret("password", cfg_pass1, sizeof(cfg_pass1))) {
+                        secure_wipe(cfg_pass1, sizeof(cfg_pass1));
+                        cli_err("that password is too long (at most %d characters): pick another",
+                                MAX_PASS - 1);
+                        continue;
+                    }
+                    bool cfit = cli_ask_secret("confirm", cfg_pass2, sizeof(cfg_pass2));
+                    bool same = cfit && cfg_pass1[0] && strcmp(cfg_pass1, cfg_pass2) == 0;
                     if (same) {
                         cli_ok("the passwords match");
                         break;
@@ -1728,7 +1914,7 @@ int main(int argc, char *argv[]) {
                     if (feof(stdin)) {
                         secure_wipe(cfg_pass1, sizeof(cfg_pass1));
                         secure_wipe(cfg_pass2, sizeof(cfg_pass2));
-                        return 1;
+                        return state_exit(&state, 1, false);
                     }
                     cli_err("the passwords do not match, or are empty: again");
                 }
@@ -1747,7 +1933,7 @@ int main(int argc, char *argv[]) {
                 unsigned char priv64[64], pub64[64];
                 if (!hub_crypto_generate_combined_keypair(priv64, pub64)) {
                     cli_err("key generation failed");
-                    return 1;
+                    return state_exit(&state, 1, false);
                 }
                 hub_crypto_split_combined(priv64, state.hub_ed25519_priv, state.hub_x25519_priv);
                 hub_crypto_split_combined(pub64,  state.hub_ed25519_pub,  state.hub_x25519_pub);
@@ -1758,15 +1944,6 @@ int main(int argc, char *argv[]) {
                 secure_wipe(priv64, 64);
                 if (pub_b64) {
                     usnprintf(pub_b64_keep, sizeof(pub_b64_keep), "%s", pub_b64);
-                    /* Dump the public key only.  The private key is persisted
-                     * inside the AES-256-GCM encrypted .irchub.cnf. */
-                    int pfd = open("hub_public.b64",
-                                   O_WRONLY | O_CREAT | O_TRUNC, 0644);
-                    if (pfd >= 0) {
-                        FILE *fpu = fdopen(pfd, "w");
-                        if (fpu) { fprintf(fpu, "%s", pub_b64); fclose(fpu); }
-                        else close(pfd);
-                    }
                     free(pub_b64);
                 }
                 /* What ssh shows admins on their first login to the console. */
@@ -1775,7 +1952,7 @@ int main(int argc, char *argv[]) {
                 cli_kv("public key", "%s", pub_b64_keep);
                 cli_kv("fingerprint", "%s", id_fp);
                 cli_kv("host key", "ssh-ed25519 %s", sshfp);
-                cli_note("The public key is also in hub_public.b64; the private key never "
+                cli_note("Setup will also write the public key to hub_public.b64; the private key never "
                          "leaves this machine (it is stored encrypted in %s).  ./irchub -id "
                          "prints all of this again at any time.", HUB_CONFIG_FILE);
             }
@@ -1792,15 +1969,15 @@ int main(int argc, char *argv[]) {
             cli_note("Every hub and bot of one network shares its network id; hubs of "
                      "different networks never link.");
             first_hub = cli_ask_yes("Is this the first hub of a new network?", true);
-            if (feof(stdin)) return 1;
+            if (feof(stdin)) return state_exit(&state, 1, false);
             if (first_hub) {
                 if (!hub_netid_setup_mint(&state)) {
                     cli_err("no random bytes for a network id");
-                    return 1;
+                    return state_exit(&state, 1, false);
                 }
                 cli_ok("network id %s (sealed)", state.net_id);
             } else if (!setup_join_network(&state)) {
-                return 1;
+                return state_exit(&state, 1, false);
             }
 
             if (first_hub) {
@@ -1820,11 +1997,11 @@ int main(int argc, char *argv[]) {
                 }
                 if (!admin_name[0]) {
                     cli_err("no admin name given: setup stopped");
-                    return 1;
+                    return state_exit(&state, 1, false);
                 }
                 if (!setup_read_pubkey(admin_name, admin_pub_b64)) {
                     cli_err("no public key given: setup stopped");
-                    return 1;
+                    return state_exit(&state, 1, false);
                 }
 
                 /* Generate UUID and create the user record */
@@ -1923,17 +2100,31 @@ int main(int argc, char *argv[]) {
                                                          : state.peers[0].ip);
             cli_rule();
             if (cli_ask_yes("write " HUB_CONFIG_FILE "?", true)) break;
-            if (feof(stdin)) return 1;
+            if (feof(stdin)) return state_exit(&state, 1, false);
             cli_note("Starting over.");
             secure_wipe(state.hub_ed25519_priv, 32);
             secure_wipe(state.hub_x25519_priv,  32);
             secure_wipe(state.config_pass, sizeof(state.config_pass));
         }
 
-        hub_config_write(&state);
+        if (!hub_config_write(&state)) {
+            cli_err("could not write %s", HUB_CONFIG_FILE);
+            return state_exit(&state, 1, false);
+        }
         secure_wipe(state.config_pass, sizeof(state.config_pass));
         hub_config_key_forget(&state);
         printf("\n");
+        char tmp[] = "hub_public.b64.XXXXXX";
+        int pfd = mkstemp(tmp);
+        bool exported = pfd >= 0 && pub_b64_keep[0] &&
+                        write(pfd, pub_b64_keep, strlen(pub_b64_keep)) == (ssize_t)strlen(pub_b64_keep) &&
+                        fchmod(pfd, 0644) == 0 && fsync(pfd) == 0;
+        if (pfd >= 0 && close(pfd) != 0) exported = false;
+        if (!exported || rename(tmp, "hub_public.b64") != 0) {
+            if (pfd >= 0) unlink(tmp);
+            cli_err("wrote %s, but public key export failed. Use ./irchub -id", HUB_CONFIG_FILE);
+            return state_exit(&state, 1, false);
+        }
         cli_ok("wrote %s and hub_public.b64", HUB_CONFIG_FILE);
         cli_kv("next", "./irchub -p, then ./irchub");
         if (first_hub)
@@ -1955,25 +2146,49 @@ int main(int argc, char *argv[]) {
     /* -p: create/replace .irchub.pass from an interactive password prompt */
     if (passfile_mode) {
         char pass1[MAX_PASS], pass2[MAX_PASS];
+        memset(pass1, 0, sizeof(pass1));
+        memset(pass2, 0, sizeof(pass2));
+        mlock(pass1, sizeof(pass1));
+        mlock(pass2, sizeof(pass2));
         cli_header("irchub", HUB_VERSION, "password file");
         cli_note("%s holds the config password, bound to this machine, so the hub starts "
                  "without typing it.", HUB_PASS_FILE);
         printf("\n");
-        do {
-            cli_ask_secret("password", pass1, sizeof(pass1));
+        for (;;) {
+            if (!cli_ask_secret("password", pass1, sizeof(pass1))) {
+                /* CF2-1: no config password is longer, so this one cannot be it */
+                secure_wipe(pass1, sizeof(pass1));
+                cli_err("that password is too long (at most %d characters)", MAX_PASS - 1);
+                continue;
+            }
             if (!pass1[0]) {
                 cli_err("the password cannot be empty");
-                secure_wipe(pass1, sizeof(pass1));
-                secure_wipe(pass2, sizeof(pass2));
+                pass_exit(pass1, 0);
+                pass_exit(pass2, 0);
                 return 1;
             }
-            cli_ask_secret("confirm", pass2, sizeof(pass2));
-            if (strcmp(pass1, pass2) != 0) cli_err("the passwords do not match: again");
-        } while (strcmp(pass1, pass2) != 0);
+            bool fit = cli_ask_secret("confirm", pass2, sizeof(pass2));
+            if (fit && strcmp(pass1, pass2) == 0) break;
+            cli_err("the passwords do not match: again");
+            secure_wipe(pass1, sizeof(pass1));
+            secure_wipe(pass2, sizeof(pass2));
+        }
 
-        bool ok = passfile_create(HUB_PASS_FILE, pass1);
-        secure_wipe(pass1, sizeof(pass1));
-        secure_wipe(pass2, sizeof(pass2));
+        struct stat cfg_stat;
+        bool ok = true;
+        if (lstat(HUB_CONFIG_FILE, &cfg_stat) == 0 || errno != ENOENT) {
+            g_hub_config_readonly = true;
+            hub_set_config_pass(&state, pass1);
+            ok = hub_config_load(&state, state.config_pass);
+            secure_wipe(state.config_pass, sizeof(state.config_pass));
+            hub_config_key_forget(&state);
+            secure_wipe(state.hub_ed25519_priv, sizeof(state.hub_ed25519_priv));
+            secure_wipe(state.hub_x25519_priv, sizeof(state.hub_x25519_priv));
+            if (!ok) cli_err("cannot load config, password file unchanged");
+        }
+        if (ok) ok = passfile_create(HUB_PASS_FILE, pass1);
+        pass_exit(pass1, 0);
+        pass_exit(pass2, 0);
         if (ok) {
             cli_ok("wrote %s (0600, bound to this machine)", HUB_PASS_FILE);
             cli_kv("next", "./irchub");
@@ -2027,8 +2242,14 @@ int main(int argc, char *argv[]) {
     srand((unsigned int)(time(NULL) ^ getpid()));
 
     log_fp = hub_log_open(false);
+    hub_log_size_reset();
+    g_log_checked = time(NULL);
 
     signal(SIGPIPE, SIG_IGN);
+    /* HM-6: a stray SIGHUP (a closed terminal, a tool that HUPs daemons) no
+     * longer kills the hub without its orderly stop; the log caps and
+     * reopens itself, and the config is the hub's own, so nothing reloads */
+    signal(SIGHUP, SIG_IGN);
     {
         /* No SA_RESTART: a stop signal interrupts select() at once. */
         struct sigaction sa;
@@ -2075,12 +2296,9 @@ int main(int argc, char *argv[]) {
      * config_pass), and this one goes now. */
     pass_exit(_hub_plain_pass, 0);
     if (!hub_config_load(&state, state.config_pass)) {
-        OPENSSL_cleanse(state.config_pass, sizeof(state.config_pass));
-        hub_config_key_forget(&state);
         printf("Config load failed. Run -setup.\n");
         if (log_fp) fprintf(log_fp, "Config load failed.\n");
-        remove(HUB_PID_FILE);
-        return 1;
+        return state_exit(&state, 1, true);
     }
     hub_uhist_boot(&state);
     hub_plan_boot(&state);
@@ -2102,7 +2320,7 @@ int main(int argc, char *argv[]) {
 
     if (!state.hub_keys_loaded) {
         hub_log_error("[HUB] No Curve25519 keypair in config. Re-run -setup.\n");
-        return 1;
+        return state_exit(&state, 1, true);
     }
     hub_netid_start(&state); /* 2.5.5: network id + this hub's own key in the set */
     if (state.net_join[0])
@@ -2179,18 +2397,21 @@ int main(int argc, char *argv[]) {
     }
     if (state.listen_fd < 0) {
         hub_log_error("[HUB] Cannot open the listening socket: %s\n", strerror(bind_err));
-        return 1;
+        return state_exit(&state, 1, true);
     }
     if (bind_err) {
         hub_log_error("[HUB] Bind failed\n");
-        return 1;
+        return state_exit(&state, 1, true);
     }
 
     /* As the Rust hub: a listen() that fails is a bind that failed (2.5.5). */
     if (listen(state.listen_fd, 10) < 0) {
         hub_log_error("[HUB] Bind failed\n");
-        return 1;
+        return state_exit(&state, 1, true);
     }
+    /* HM-5: non-blocking, so an accept() after a connection that was reset
+     * between select and accept (BSD kernels drop it) cannot block the loop. */
+    (void)fcntl(state.listen_fd, F_SETFL, fcntl(state.listen_fd, F_GETFL, 0) | O_NONBLOCK);
     {
         /* the address actually bound, in canonical text (listen_ip) */
         uint8_t la[16] = {0};
@@ -2231,6 +2452,7 @@ int main(int argc, char *argv[]) {
                             "(IPv4 only)\n", hp6);
         }
         if (fd6 >= 0) {
+            (void)fcntl(fd6, F_SETFL, fcntl(fd6, F_GETFL, 0) | O_NONBLOCK);   /* HM-5 */
             state.listen_fd6 = fd6;
             uint8_t la6[16];
             memcpy(la6, &((const struct sockaddr_in6 *)(const void *)&a6)->sin6_addr, 16);
@@ -2310,7 +2532,19 @@ int main(int argc, char *argv[]) {
             }
         }
         if (sniffing && tv.tv_usec > 10 * 1000) tv.tv_usec = 10 * 1000;
-        if (select(max_fd + 1, &read_fds, &write_fds, NULL, &tv) < 0) continue;
+        if (select(max_fd + 1, &read_fds, &write_fds, NULL, &tv) < 0) {
+            if (errno != EINTR) {
+                /* HM-11: a persistent EBADF/EINVAL must not hot-spin */
+                static bool select_logged = false;
+                if (!select_logged) {
+                    select_logged = true;
+                    hub_log_error("[HUB] select failed: %s\n", strerror(errno));
+                }
+                struct timespec back = {0, 100 * 1000 * 1000};
+                nanosleep(&back, NULL);
+            }
+            continue;
+        }
 
         /* Dials whose connect() finished (or timed out) first: a finished
          * one is a peer whose handshake goes out now. */
@@ -2376,6 +2610,7 @@ int main(int argc, char *argv[]) {
                         state.clients[state.client_count++] = c;
 
                         increment_active_connections(&state, c->ip);
+                        c->conn_counted = true;
 
                         hub_log_info("[HUB] Incoming connect: %s\n", c->ip);
                     } else {
@@ -2494,7 +2729,8 @@ int main(int argc, char *argv[]) {
      * made for something else: a hit never writes the file by itself. */
     if (state.acl_hits_dirty) state.config_dirty = true;
     if (state.config_dirty) {
-        hub_config_write(&state);
+        if (!hub_config_write(&state))
+            hub_log_error("[HUB] The last config change could not be saved at shutdown\n");
         state.config_dirty = false;
     }
 

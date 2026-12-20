@@ -632,11 +632,8 @@ bcrypt_pbkdf(const char *pass, size_t passlen, const uint8_t *salt, size_t saltl
 	}
 
 	/* collapse password */
-	if (EVP_Digest(pass, passlen, sha2pass, NULL, EVP_sha512(), NULL) != 1) {
-		free(state);
-		free(countsalt);
-		return -1;
-	}
+	if (EVP_Digest(pass, passlen, sha2pass, NULL, EVP_sha512(), NULL) != 1)
+		goto fail;
 
 	/* generate key, sizeof(out) at a time */
 	for (count = 1; keylen > 0; count++) {
@@ -680,6 +677,8 @@ bcrypt_pbkdf(const char *pass, size_t passlen, const uint8_t *salt, size_t saltl
 	rc = 0;
 fail:
 	/* zap */
+	if (rc != 0)
+		OPENSSL_cleanse(key, origkeylen);
 	OPENSSL_cleanse(out, sizeof(out));
 	OPENSSL_cleanse(tmpout, sizeof(tmpout));
 	OPENSSL_cleanse(sha2pass, sizeof(sha2pass));

@@ -240,11 +240,15 @@ static ssh_ip_t *ssh_find(ssh_ip_t *tab, int *count, const char *ip, time_t now)
     /* Full: recycle an address that is not blocked, longest unseen; failing
      * that, the one whose block ends first.  Never refuses a newcomer. */
     slot = -1;
-    for (int i = 0; i < *count; i++) {
-      bool bl = tab[i].blocked_until > now;
-      if (bl) continue;
-      if (slot < 0 || tab[i].last_seen < tab[slot].last_seen) slot = i;
-    }
+    /* CN-1: entries with no escalation memory go first, so recycling cannot be
+     * used to wipe the doubling of an address that was blocked before. */
+    for (int pass = 0; pass < 2 && slot < 0; pass++)
+      for (int i = 0; i < *count; i++) {
+        bool bl = tab[i].blocked_until > now;
+        if (bl) continue;
+        if (pass == 0 && (tab[i].level > 0 || tab[i].last_block > 0)) continue;
+        if (slot < 0 || tab[i].last_seen < tab[slot].last_seen) slot = i;
+      }
     if (slot < 0) {
       slot = 0;
       for (int i = 1; i < *count; i++)

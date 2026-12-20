@@ -54,7 +54,7 @@ CFLAGS = -std=c11
 # Left out of the full set on purpose: -Wjump-misses-init (C++ compatibility
 # only) and -Wformat-truncation=2 (flags bounded snprintf whose result is
 # checked).
-WARN_STD    = -Wall -Wextra -Wpedantic
+WARN_STD    = -Wall -Wextra -Wpedantic -Wformat -Werror=format-security
 WARN_COMMON = $(WARN_STD) -Wshadow -Wformat=2 -Wstrict-prototypes \
               -Wmissing-prototypes -Wmissing-declarations -Wold-style-definition \
               -Wnested-externs -Wbad-function-cast -Wcast-qual -Wcast-align \
@@ -166,18 +166,35 @@ ifeq ($(BUILD_MODE),debug)
 	LDFLAGS += -fsanitize=address -fsanitize=undefined
 endif
 
+# Hardening that only some toolchains have (HMK-1): each flag is probed with
+# the compiler in use, so gcc 8.5 (Rocky 8), clang and the static musl build
+# keep working.  Ubuntu's gcc turns most of these on by default; others do not.
+cc_probe = $(shell printf 'int main(void){return 0;}\n' | $(CC) -x c - $(1) -o /dev/null 2>/dev/null && echo $(1))
+HARDEN_FLAGS := $(call cc_probe,-fstack-clash-protection) $(call cc_probe,-fcf-protection=full)
+# A non-executable stack stated to the linker, not left to the objects' notes:
+# the static musl build LTO-links Alpine libraries whose mixed -Wa options make
+# lto-wrapper drop --noexecstack ("dropping all '-Xassembler' options").
+comma := ,
+HARDEN_LDFLAGS := $(call cc_probe,-Wl$(comma)-z$(comma)noexecstack)
+# _FORTIFY_SOURCE=3 needs __builtin_dynamic_object_size (gcc 12 / clang 9) and,
+# on glibc, 2.33+; musl has no fortify layer, so the level does not matter there.
+# GNU make before 4.3 (Rocky 8: 4.2.1) reads a bare '#' inside $(shell ...) as a
+# comment, so the probe spells it $(hash).
+hash := \#
+FORTIFY_LEVEL := $(shell printf '$(hash)include <features.h>\n$(hash)if defined(__GLIBC__) && !__GLIBC_PREREQ(2,33)\n$(hash)error old\n$(hash)endif\nint main(void){return (int)__builtin_dynamic_object_size("",0);}\n' | $(CC) -x c - -O2 -o /dev/null 2>/dev/null && echo 3 || echo 2)
+
 # Release mode flags
 ifeq ($(BUILD_MODE),release)
-	CFLAGS += -O2 -g -DNDEBUG -D_FORTIFY_SOURCE=2
+	CFLAGS += -O2 -g -DNDEBUG -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=$(FORTIFY_LEVEL) $(HARDEN_FLAGS)
 	CFLAGS += -fstack-protector-strong -fPIE
-	LDFLAGS += -pie -Wl,-z,relro -Wl,-z,now
+	LDFLAGS += -pie -Wl,-z,relro -Wl,-z,now $(HARDEN_LDFLAGS)
 endif
 
 # Production mode flags — release hardening + maximum optimization
 ifeq ($(BUILD_MODE),production)
 	CFLAGS += -O3 -DNDEBUG -march=native -flto=auto
-	CFLAGS += -D_FORTIFY_SOURCE=2 -fstack-protector-strong -fPIE
-	LDFLAGS += -flto=auto -s -pie -Wl,-z,relro -Wl,-z,now
+	CFLAGS += -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=$(FORTIFY_LEVEL) $(HARDEN_FLAGS) -fstack-protector-strong -fPIE
+	LDFLAGS += -flto=auto -s -pie -Wl,-z,relro -Wl,-z,now $(HARDEN_LDFLAGS)
 endif
 
 # Warning set (WARN_* above): full for debug, standard for release/production.
@@ -277,7 +294,7 @@ $(OBJ_DIR)/bcrypt_pbkdf.o: bcrypt_pbkdf.c bcrypt_pbkdf.h
 # Object Files
 # ============================================================================
 
-$(OBJ_DIR)/%.o: $(SRC_DIR)/%.c hub.h hub_addr.h hub_resolve.h cfg_delta.h sync_digest.h elf_needs.h pool_rec.h cli_fmt.h field_codec.h utf8_cut.h
+$(OBJ_DIR)/%.o: $(SRC_DIR)/%.c hub.h hub_addr.h hub_resolve.h cfg_delta.h sync_digest.h elf_needs.h pool_rec.h cli_fmt.h field_codec.h utf8_cut.h hub_uhist.h glob_overlap.h hub_console.h hub_console_fmt.h hub_console_ui.h hub_reply.h
 	@echo "Compiling $<..."
 	@$(CC) $(CFLAGS) $(INCLUDES) -c $< -o $@
 

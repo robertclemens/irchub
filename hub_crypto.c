@@ -45,57 +45,68 @@ bool fsync_parent(const char *path) {
 }
 
 // --- Base64 Helpers ---
+/* HK-1: EVP_EncodeBlock / EVP_DecodeBlock write straight into the caller's
+ * buffer.  The old BIO chain left the text (the hub private key goes through
+ * here on every config write) in freed heap: BUF_MEM and the filter's
+ * EVP_ENCODE_CTX are freed without a cleanse. */
 char *base64_encode(const unsigned char *input, int length) {
-    BIO *bmem, *b64;
-    BUF_MEM *bptr;
-
-    b64 = BIO_new(BIO_f_base64());
-    BIO_set_flags(b64, BIO_FLAGS_BASE64_NO_NL);
-    bmem = BIO_new(BIO_s_mem());
-    b64 = BIO_push(b64, bmem);
-    BIO_write(b64, input, length);
-    BIO_flush(b64);
-    BIO_get_mem_ptr(b64, &bptr);
-
-    char *buff = (char *)malloc(bptr->length + 1);
-    if (buff) {
-        memcpy(buff, bptr->data, bptr->length);
-        buff[bptr->length] = 0;
+    if (length < 0 || (size_t)length > (size_t)INT_MAX / 4 * 3) return NULL;
+    size_t olen = 4 * (((size_t)length + 2) / 3);
+    char *buff = (char *)malloc(olen + 1);
+    if (!buff) return NULL;
+    int n = EVP_EncodeBlock((unsigned char *)buff, input, length);
+    if (n < 0 || (size_t)n != olen) {
+        secure_wipe(buff, olen + 1);
+        free(buff);
+        return NULL;
     }
-
-    BIO_free_all(b64);
+    buff[n] = 0;
     return buff;
 }
 
 unsigned char *base64_decode(const char *input, int *out_len) {
-    BIO *b64, *bmem;
+    *out_len = 0;
+    if (!input) return NULL;
     size_t slen = strlen(input);
-    if (slen == 0 || slen > INT_MAX) {
-        *out_len = 0;
-        return NULL;
+    if (slen == 0 || slen > INT_MAX / 2) return NULL;
+
+    /* EVP_DecodeBlock into our own buffers (no BIO heap that keeps the
+     * decoded key, review CR-2).  Whitespace is skipped and missing padding
+     * restored, as the BIO decoder tolerated. */
+    char *clean = (char *)malloc(slen + 4);
+    if (!clean) return NULL;
+    size_t cn = 0;
+    bool has_pad = false;
+    for (size_t i = 0; i < slen; i++) {
+        char c = input[i];
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+        if (c == '=') has_pad = true;
+        clean[cn++] = c;
     }
-    int len = (int)slen;
-    unsigned char *buffer = (unsigned char *)malloc(slen);
-    if (!buffer) {
-        *out_len = 0;
-        return NULL;
-    }
-    memset(buffer, 0, slen);
+    if (cn == 0 || (cn % 4 == 1 && !has_pad)) goto fail_clean;
+    if (!has_pad)
+        while (cn % 4) clean[cn++] = '=';
+    if (cn % 4) goto fail_clean;
+    clean[cn] = '\0';
+    size_t pads = (size_t)(cn >= 1 && clean[cn - 1] == '=') + (size_t)(cn >= 2 && clean[cn - 2] == '=');
 
-    b64 = BIO_new(BIO_f_base64());
-    BIO_set_flags(b64, BIO_FLAGS_BASE64_NO_NL);
-    bmem = BIO_new_mem_buf(input, len);
-    bmem = BIO_push(b64, bmem);
-
-    *out_len = BIO_read(bmem, buffer, len);
-    BIO_free_all(bmem);
-
-    if (*out_len <= 0) {
+    unsigned char *buffer = (unsigned char *)calloc(1, cn / 4 * 3 + 4);
+    if (!buffer) goto fail_clean;
+    int r = EVP_DecodeBlock(buffer, (const unsigned char *)clean, (int)cn);
+    secure_wipe(clean, cn);
+    free(clean);
+    if (r < 0 || (size_t)r < pads || (int)((size_t)r - pads) <= 0) {
+        secure_wipe(buffer, cn / 4 * 3 + 4);
         free(buffer);
-        *out_len = 0;
         return NULL;
     }
+    *out_len = (int)((size_t)r - pads);
     return buffer;
+
+fail_clean:
+    secure_wipe(clean, slen + 4);
+    free(clean);
+    return NULL;
 }
 
 // --- UUID Logic ---

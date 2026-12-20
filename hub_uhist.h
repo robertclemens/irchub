@@ -14,7 +14,7 @@ int  hub_uhist_find(const hub_state_t *state, const char *id);
 bool hub_uhist_load_line(hub_state_t *state, const char *body);
 void hub_uhist_send_digest(hub_state_t *state, hub_client_t *c);
 void hub_uhist_process(hub_state_t *state, hub_client_t *from, const char *payload);
-void hub_uhist_put_own(hub_state_t *state, uhist_view_t *v);
+bool hub_uhist_put_own(hub_state_t *state, uhist_view_t *v);
 void hub_uhist_plan_by(const hub_state_t *state, long long plan_id, char *out, size_t cap);
 void hub_uhist_boot(hub_state_t *state);
 void hub_uhist_reply_runs(const hub_state_t *state, reply_t *r);

@@ -3,7 +3,10 @@
 #include "pool_rec.h"
 #include "utf8_cut.h"
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
 #include <openssl/evp.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -80,9 +83,13 @@ bool pool_host_ok(const char *s) {
       alnum = true;
     else if (c == '.') {
       if (i + 1 < n && s[i + 1] == '.') return false;
-    } else if (c != '-')
+    } else if (c == '-') {
+      /* a label may not start or end with '-' (review 2026-12-13 PR-1) */
+      if ((i + 1 < n && s[i + 1] == '.') || (i > 0 && s[i - 1] == '.')) return false;
+    } else
       return false;
   }
+  if (s[n - 1] == '-') return false;
   return alnum;
 }
 
@@ -96,18 +103,23 @@ bool pool_net_name_ok(const char *s) {
   return true;
 }
 
-/* Up to POOL_NET_ALIASES names, comma separated, no empty items; "" valid. */
+/* Up to POOL_NET_ALIASES names, comma separated, no empty items; "" valid.
+ * One scan: each item is a pool_net_name_ok name, ended by ',' or the end
+ * (review PR-3: no copy, no strtok_r skipping empty items). */
 static bool aliases_ok(const char *s) {
   size_t n = strlen(s);
   if (n == 0) return true;
   if (n > POOL_NET_ALIASES_MAX) return false;
-  char buf[POOL_NET_ALIASES_MAX + 1];
-  memcpy(buf, s, n + 1);
   int count = 0;
-  char *save = NULL;
-  if (buf[0] == ',' || buf[n - 1] == ',' || strstr(buf, ",,")) return false;
-  for (char *t = strtok_r(buf, ",", &save); t; t = strtok_r(NULL, ",", &save)) {
-    if (++count > POOL_NET_ALIASES || !pool_net_name_ok(t)) return false;
+  size_t len = 0;
+  for (size_t i = 0; i <= n; i++) {
+    unsigned char c = (unsigned char)s[i];
+    if (c == ',' || c == '\0') {
+      if (len == 0 || ++count > POOL_NET_ALIASES) return false;
+      len = 0;
+      continue;
+    }
+    if (c <= 0x20 || c >= 0x7f || c == '|' || ++len > POOL_NET_NAME_MAX) return false;
   }
   return true;
 }
@@ -318,7 +330,7 @@ int pool_order_format(pool_order_t *o, char *buf, size_t cap) {
 }
 
 bool pool_order_parse(const char *value, pool_order_t *out) {
-  static pool_order_t o; /* ~2.4 KB: off the stack */
+  pool_order_t o; /* local: nothing partial outlives a failed parse (PR-2) */
   char buf[POOL_R_LINE_MAX];
   char *f[POOL_FIELDS_MAX];
   if (!value || !split_fields(value, 5, buf, sizeof(buf), f)) return false;
@@ -355,4 +367,139 @@ bool pool_order_parse(const char *value, pool_order_t *out) {
   o.gen = gen;
   if (out) *out = o;
   return true;
+}
+
+/* ---- I| / U| (2.5.7 PL-2, HP-1) ---------------------------------------- */
+
+/* s as 16 bytes (IPv4 as ::ffff:a.b.c.d), false when not a literal. */
+static bool ip16(const char *s, uint8_t out[16]) {
+  if (!s || strnlen(s, POOL_IP_TEXT_MAX) >= POOL_IP_TEXT_MAX) return false;
+  struct in_addr v4;
+  if (inet_pton(AF_INET, s, &v4) == 1) {
+    memset(out, 0, 10);
+    out[10] = out[11] = 0xff;
+    memcpy(out + 12, &v4, 4);
+    return true;
+  }
+  struct in6_addr v6;
+  if (inet_pton(AF_INET6, s, &v6) != 1) return false;
+  memcpy(out, &v6, 16);
+  return true;
+}
+
+bool pool_ip_ok(const char *s) {
+  uint8_t a[16];
+  return ip16(s, a);
+}
+
+bool pool_ip_same(const char *a, const char *b) {
+  uint8_t x[16], y[16];
+  return ip16(a, x) && ip16(b, y) && memcmp(x, y, sizeof(x)) == 0;
+}
+
+bool pool_ip_private(const char *s) {
+  uint8_t a[16];
+  if (!ip16(s, a)) return false;
+  static const uint8_t mapped[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+  if (memcmp(a, mapped, sizeof(mapped)) == 0) {
+    const uint8_t *v = a + 12;
+    return v[0] == 10 || (v[0] == 172 && (v[1] & 0xf0) == 16) ||
+           (v[0] == 192 && v[1] == 168) || (v[0] == 100 && (v[1] & 0xc0) == 64) ||
+           (v[0] == 169 && v[1] == 254);
+  }
+  return (a[0] & 0xfe) == 0xfc || (a[0] == 0xfe && (a[1] & 0xc0) == 0x80);
+}
+
+bool pool_dns_name_ok(const char *s) {
+  if (!s) return false;
+  size_t n = strnlen(s, POOL_DNS_NAME_MAX + 1);
+  if (n == 0 || n > POOL_DNS_NAME_MAX) return false;
+  size_t label = 0, dots = 0;
+  bool digits = true;
+  for (size_t i = 0; i <= n; i++) {
+    char c = i < n ? s[i] : '.';
+    if (c == '.') {
+      if (label == 0 || label > 63 || s[i - 1] == '-') return false;
+      if (i < n) dots++;
+      label = 0;
+      continue;
+    }
+    bool alpha = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+    bool digit = c >= '0' && c <= '9';
+    if (!alpha && !digit && c != '-') return false;
+    if (c == '-' && label == 0) return false;
+    if (label == 0) digits = true;
+    if (!digit) digits = false;
+    label++;
+  }
+  if (digits) return false;
+  return dots > 0 || ieq(s, "localhost");
+}
+
+int pool_addr_format(const pool_addr_t *a, char *buf, size_t cap) {
+  if (!a || !pool_ip_ok(a->ip) || (a->src[0] && !pool_ip_ok(a->src)) ||
+      (a->pub[0] && !pool_ip_ok(a->pub)))
+    return -1;
+  const char *in = pool_dns_name_ok(a->ip_name) ? a->ip_name : "-";
+  const char *sn = a->src[0] && pool_dns_name_ok(a->src_name) ? a->src_name : "-";
+  const char *pn = a->pub[0] && pool_dns_name_ok(a->pub_name) ? a->pub_name : "-";
+  int w = usnprintf(buf, cap, "%s|%s|%s|%s|%s|%s", a->ip, in, a->src[0] ? a->src : "-", sn,
+                    a->pub[0] ? a->pub : "-", pn);
+  if (w < 0 || (size_t)w >= cap) return -1;
+  return w;
+}
+
+/* One I| name field: '-' = none, else a DNS name. */
+static bool addr_name_take(const char *f, char *out, size_t cap) {
+  if (strcmp(f, "-") == 0) {
+    out[0] = '\0';
+    return true;
+  }
+  if (!pool_dns_name_ok(f) || strlen(f) >= cap) return false;
+  memcpy(out, f, strlen(f) + 1);
+  return true;
+}
+
+bool pool_addr_parse(const char *value, pool_addr_t *out) {
+  pool_addr_t a; /* local: nothing partial outlives a failed parse */
+  char buf[POOL_I_LINE_MAX];
+  char *f[POOL_FIELDS_MAX];
+  if (!value || !split_fields(value, 6, buf, sizeof(buf), f)) return false;
+  memset(&a, 0, sizeof(a));
+  if (!pool_ip_ok(f[0])) return false;
+  memcpy(a.ip, f[0], strlen(f[0]) + 1);
+  if (!addr_name_take(f[1], a.ip_name, sizeof(a.ip_name))) return false;
+  if (strcmp(f[2], "-") != 0) {
+    if (!pool_ip_ok(f[2])) return false;
+    memcpy(a.src, f[2], strlen(f[2]) + 1);
+  }
+  if (!addr_name_take(f[3], a.src_name, sizeof(a.src_name))) return false;
+  if (!a.src[0] && a.src_name[0]) return false; /* a name for no address */
+  if (strcmp(f[4], "-") != 0) {
+    if (!pool_ip_ok(f[4])) return false;
+    memcpy(a.pub, f[4], strlen(f[4]) + 1);
+  }
+  if (!addr_name_take(f[5], a.pub_name, sizeof(a.pub_name))) return false;
+  if (!a.pub[0] && a.pub_name[0]) return false;
+  if (out) *out = a;
+  return true;
+}
+
+bool pool_unplaced_parse(const char *value, bool *unplaced) {
+  if (!value || (strcmp(value, "1") != 0 && strcmp(value, "0") != 0)) return false;
+  if (unplaced) *unplaced = value[0] == '1';
+  return true;
+}
+
+bool pool_addr_host_matches(const pool_addr_t *a, const char *vhost, const char *host) {
+  if (!a || !host) return false;
+  if (pool_ip_ok(host)) {
+    if (pool_ip_same(host, a->ip) || (a->src[0] && pool_ip_same(host, a->src)) ||
+        (a->pub[0] && pool_ip_same(host, a->pub)))
+      return true;
+    return vhost && vhost[0] && pool_ip_same(host, vhost);
+  }
+  if (!pool_dns_name_ok(host)) return false;
+  return (a->ip_name[0] && ieq(host, a->ip_name)) || (a->src_name[0] && ieq(host, a->src_name)) ||
+         (a->pub_name[0] && ieq(host, a->pub_name));
 }

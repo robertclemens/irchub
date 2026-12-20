@@ -113,13 +113,27 @@ bool hub_pool_srv_get(const hub_state_t *state, const char *uuid, pool_srv_t *ou
   return i >= 0 && pool_srv_parse(state->global_entries[i].value, out);
 }
 
+/* The newest strike of a record (HP-4: slot 0 may be cleared or expired while
+ * the others are fresh, so at[0] says nothing about the record's age). */
+static time_t strikes_newest(const pool_strikes_t *p) {
+  time_t t = 0;
+  for (int i = 0; i < POOL_STRIKE_BOTS; i++)
+    if (p->bot[i][0] && p->at[i] > t) t = p->at[i];
+  return t;
+}
+
 static pool_strikes_t *strikes_for(const char *uuid) {
   pool_strikes_t *free_slot = NULL, *oldest = &g_strikes[0];
+  time_t oldest_at = strikes_newest(oldest);
   for (int i = 0; i < MAX_POOL_SERVERS; i++) {
     pool_strikes_t *p = &g_strikes[i];
     if (strcmp(p->uuid, uuid) == 0) return p;
     if (!p->uuid[0] && !free_slot) free_slot = p;
-    if (p->at[0] < oldest->at[0]) oldest = p;
+    time_t pa = strikes_newest(p);
+    if (pa < oldest_at) {
+      oldest = p;
+      oldest_at = pa;
+    }
   }
   pool_strikes_t *p = free_slot ? free_slot : oldest;
   memset(p, 0, sizeof(*p));
@@ -142,16 +156,33 @@ static int strike(const char *uuid, const char *who, time_t now, bool *added) {
   if (slot < 0) slot = 0;
   usnprintf(p->bot[slot], sizeof(p->bot[slot]), "%s", who);
   p->at[slot] = now;
+  hub_pool_order_touch();
   for (int i = 0; i < POOL_STRIKE_BOTS; i++) n += p->bot[i][0] != '\0';
   return n;
 }
 
 static void strikes_clear(const char *uuid) {
   for (int i = 0; i < MAX_POOL_SERVERS; i++)
-    if (strcmp(g_strikes[i].uuid, uuid) == 0) memset(&g_strikes[i], 0, sizeof(g_strikes[i]));
+    if (strcmp(g_strikes[i].uuid, uuid) == 0) {
+      memset(&g_strikes[i], 0, sizeof(g_strikes[i]));
+      hub_pool_order_touch();
+    }
 }
 
 void hub_pool_strikes_clear(const char *uuid) { strikes_clear(uuid); }
+
+/* Bot `who` reported entry `uuid` wrong within POOL_STRIKE_WINDOW. */
+static bool strike_live(const char *uuid, const char *who, time_t now) {
+  for (int i = 0; i < MAX_POOL_SERVERS; i++) {
+    const pool_strikes_t *p = &g_strikes[i];
+    if (strcmp(p->uuid, uuid) != 0) continue;
+    for (int k = 0; k < POOL_STRIKE_BOTS; k++)
+      if (p->bot[k][0] && strcmp(p->bot[k], who) == 0 && now - p->at[k] <= POOL_STRIKE_WINDOW)
+        return true;
+    return false;
+  }
+  return false;
+}
 
 static int active_bots(const hub_state_t *state) {
   int n = 0;
@@ -365,6 +396,7 @@ bool hub_pool_irc_link(hub_state_t *state, hub_client_t *client, const char *pay
   usnprintf(client->bot_irc_link, sizeof(client->bot_irc_link), "%s", f[2]);
   usnprintf(client->bot_irc_network, sizeof(client->bot_irc_network), "%s", net);
   if (changed && ent[0] && net[0] && strcmp(f[2], "up") == 0) learn_from_link(state, client, ent, net);
+  if (changed) hub_pool_order_touch();
   return changed;
 }
 
@@ -380,6 +412,7 @@ bool hub_pool_irc_src(hub_state_t *state, hub_client_t *client, const char *payl
   }
   if (strcmp(client->bot_irc_src, src) == 0) return false;
   usnprintf(client->bot_irc_src, sizeof(client->bot_irc_src), "%s", src);
+  hub_pool_order_touch();
   return true;
 }
 
@@ -574,6 +607,7 @@ static int view_build(hub_state_t *state, char *out, size_t cap) {
  * connected bot, it applies at its next connect. */
 
 #define ORDER_DEBOUNCE 2   /* s an input must hold still before a recompute */
+#define ORDER_BACKSTOP 1800 /* s between full looks with no event at all (HP-3) */
 #define MPH_SETTLE     300 /* s up before an unset maxperhost is written     */
 #define MPH_HOSTS_MAX  16  /* hosts kept for the console / the log           */
 
@@ -593,6 +627,11 @@ typedef struct {
   int n;
   unsigned char rk[MAX_POOL_SERVERS];  /* rank order, best first          */
   unsigned char pos[MAX_POOL_SERVERS]; /* the order                       */
+  /* servers it reported wrong (wrongnet/unverified) in the last
+   * POOL_STRIKE_WINDOW: out of its own order, so its next server is sent
+   * at once instead of it waiting out its hold (2.5.7).  Cleared when every
+   * server is struck: then there is nothing better to send. */
+  bool struck[MAX_POOL_SERVERS];
 } ord_bot_t;
 
 typedef struct {
@@ -751,8 +790,9 @@ static int ord_mph(const hub_state_t *state, int need, bool *set) {
 }
 
 /* The inputs, sorted; their digest.  Returns the bot count. */
-static int ord_inputs(const hub_state_t *state, ord_srv_t *srv, int *nsrv, ord_bot_t *bots,
-                      int *gap, int *mph, bool *mph_set, int *need, uint64_t *digest) {
+static int ord_inputs(const hub_state_t *state, time_t now, ord_srv_t *srv, int *nsrv,
+                      ord_bot_t *bots, int *gap, int *mph, bool *mph_set, int *need,
+                      uint64_t *digest) {
   int ns = 0, nb = 0;
   for (int i = 0; i < state->global_entry_count && ns < MAX_POOL_SERVERS; i++) {
     const config_entry_t *e = &state->global_entries[i];
@@ -781,6 +821,9 @@ static int ord_inputs(const hub_state_t *state, ord_srv_t *srv, int *nsrv, ord_b
     if (strcmp(hub_pool_bot_link(state, b->uuid, ent, sizeof(ent)), "up") == 0 && ent[0])
       for (int s = 0; s < ns; s++)
         if (strcmp(srv[s].uuid, ent) == 0) bots[nb].seat = s;
+    int nstruck = 0;
+    for (int s = 0; s < ns; s++) nstruck += bots[nb].struck[s] = strike_live(srv[s].uuid, b->uuid, now);
+    if (nstruck == ns) memset(bots[nb].struck, 0, sizeof(bots[nb].struck));
     nb++;
   }
   qsort(bots, (size_t)nb, sizeof(bots[0]), ord_bot_cmp);
@@ -799,6 +842,10 @@ static int ord_inputs(const hub_state_t *state, ord_srv_t *srv, int *nsrv, ord_b
     h = fnv64(fnv64(h, srv[i].uuid), num);
   }
   for (int i = 0; i < nb; i++) {
+    char st[MAX_POOL_SERVERS + 1];
+    for (int s = 0; s < ns; s++) st[s] = bots[i].struck[s] ? 'x' : '.';
+    st[ns] = '\0';
+    h = fnv64(h, st);
     usnprintf(num, sizeof(num), "|%d\n", bots[i].seat);
     h = fnv64(fnv64(fnv64(fnv64(fnv64(fnv64(h, bots[i].uuid), "|"), bots[i].origin), "|"),
                       bots[i].src), num);
@@ -812,11 +859,22 @@ static int ord_inputs(const hub_state_t *state, ord_srv_t *srv, int *nsrv, ord_b
  * the bots before b while firsts are being given, of all of them after)
  * stay under mph.  mph 0 = no cap.  Config only: where bots sit now filters
  * the order a bot is sent (ord_seat_ok), never the order itself. */
-static bool ord_hard_ok(const ord_bot_t *bots, int nb, int b, int s, int mph, bool all_firsts) {
+/* HP-2 (review 2026-12-13): each bot's siblings, ascending, worked out once
+ * per ord_compute.  The placement loops ask "is o a sibling of b" up to
+ * nb x ns x ns x nb times (100 x 64 x 64 x 100: ~41M string compares, about
+ * 120 ms per order at that size); with the lists they visit only the
+ * siblings.  Same answers, same orders. */
+typedef struct {
+  int n;
+  unsigned char o[MAX_BOTS];
+} ord_sibs_t;
+
+static bool ord_hard_ok(const ord_bot_t *bots, const ord_sibs_t *sb, int s, int mph,
+                        bool all_firsts, int b) {
   if (mph <= 0) return true;
   int n = 0;
-  for (int o = 0; o < nb; o++) {
-    if (o == b || !ord_siblings(&bots[o], &bots[b])) continue;
+  for (int k = 0; k < sb->n; k++) {
+    int o = sb->o[k];
     n += (all_firsts || o < b) && bots[o].first == s;
   }
   return n < mph;
@@ -839,9 +897,45 @@ static bool ord_seat_ok(const ord_bot_t *bots, int nb, int b, int s, int mph) {
   return n < mph;
 }
 
+/* HP-2: ranks depend only on (bot uuid, server uuids, weights), never on seats
+ * or maxperhost, so a reconnect wave that re-runs ord_compute reuses them.
+ * One cache per server-set signature (FNV-1a 64 over the servers); a changed
+ * set empties it. */
+static uint64_t g_rk_sig;
+static int g_rk_n;
+static char g_rk_uuid[MAX_BOTS][64];
+static unsigned char g_rk_rank[MAX_BOTS][MAX_POOL_SERVERS];
+
+static uint64_t ord_srv_sig(const ord_srv_t *srv, int ns) {
+  uint64_t h = 0xcbf29ce484222325ULL;
+  for (int s = 0; s < ns; s++) {
+    for (const char *p = srv[s].uuid; *p; p++) {
+      h ^= (unsigned char)*p;
+      h *= 1099511628211ULL;
+    }
+    h ^= (uint64_t)(unsigned)srv[s].weight + 0x100u * (uint64_t)(s + 1);
+    h *= 1099511628211ULL;
+  }
+  return h ^ (uint64_t)ns;
+}
+
 static void ord_compute(const ord_srv_t *srv, int ns, ord_bot_t *bots, int nb, int mph) {
+  uint64_t sig = ord_srv_sig(srv, ns);
+  if (sig != g_rk_sig || g_rk_n > MAX_BOTS) {
+    g_rk_sig = sig;
+    g_rk_n = 0;
+  }
   /* rank: each bot's servers by score, best first (ties: server uuid). */
   for (int b = 0; b < nb; b++) {
+    int hit = -1;
+    for (int c = 0; c < g_rk_n && hit < 0; c++)
+      if (strcmp(g_rk_uuid[c], bots[b].uuid) == 0) hit = c;
+    if (hit >= 0) {
+      memcpy(bots[b].rk, g_rk_rank[hit], sizeof(bots[b].rk));
+      bots[b].first = -1;
+      bots[b].n = 0;
+      continue;
+    }
     uint64_t sc[MAX_POOL_SERVERS];
     for (int s = 0; s < ns; s++) {
       uint64_t best = 0;
@@ -862,6 +956,17 @@ static void ord_compute(const ord_srv_t *srv, int ns, ord_bot_t *bots, int nb, i
     }
     bots[b].first = -1;
     bots[b].n = 0;
+    if (g_rk_n < MAX_BOTS) {   /* remember the ranks of this server set */
+      usnprintf(g_rk_uuid[g_rk_n], sizeof(g_rk_uuid[0]), "%s", bots[b].uuid);
+      memcpy(g_rk_rank[g_rk_n], bots[b].rk, sizeof(bots[b].rk));
+      g_rk_n++;
+    }
+  }
+  static ord_sibs_t sibs[MAX_BOTS];
+  for (int b = 0; b < nb; b++) {
+    sibs[b].n = 0;
+    for (int o = 0; o < nb; o++)
+      if (o != b && ord_siblings(&bots[o], &bots[b])) sibs[b].o[sibs[b].n++] = (unsigned char)o;
   }
   long long wsum = 0;
   for (int s = 0; s < ns; s++) wsum += srv[s].weight;
@@ -884,10 +989,10 @@ static void ord_compute(const ord_srv_t *srv, int ns, ord_bot_t *bots, int nb, i
     int pick[5] = {-1, -1, -1, -1, -1};
     for (int r = 0; r < ns; r++) {
       int s = bots[b].rk[r];
-      if (!ord_hard_ok(bots, nb, b, s, mph, false)) continue;
+      if (bots[b].struck[s] || !ord_hard_ok(bots, &sibs[b], s, mph, false, b)) continue;
       bool sib = false;
-      for (int o = 0; o < b && !sib; o++)
-        sib = ord_siblings(&bots[o], &bots[b]) && bots[o].first == s;
+      for (int k = 0; k < sibs[b].n && sibs[b].o[k] < b && !sib; k++)
+        sib = bots[sibs[b].o[k]].first == s;
       bool room = srv[s].max <= 0 || load[s] < srv[s].max;
       bool under = load[s] < base[s] || (load[s] == base[s] && extra > 0 && room);
       int cls = !sib && under ? 0 : !sib && room ? 1 : under ? 2 : room ? 3 : 4;
@@ -917,8 +1022,9 @@ static void ord_compute(const ord_srv_t *srv, int ns, ord_bot_t *bots, int nb, i
     out[n++] = (unsigned char)bots[b].first;
     used[bots[b].first] = true;
     for (int r = 0; r < ns; r++)
-      if (!used[bots[b].rk[r]] && !ord_hard_ok(bots, nb, b, bots[b].rk[r], mph, true))
-        used[bots[b].rk[r]] = true; /* over maxperhost: never in its order */
+      if (!used[bots[b].rk[r]] && (bots[b].struck[bots[b].rk[r]] ||
+                                   !ord_hard_ok(bots, &sibs[b], bots[b].rk[r], mph, true, b)))
+        used[bots[b].rk[r]] = true; /* over maxperhost, or reported wrong: never in its order */
     for (int p = n; p < ns; p++) {
       /* tiers: free of every earlier sibling at p > free of the siblings
        * that share this bot's order so far (they lose their servers
@@ -928,8 +1034,9 @@ static void ord_compute(const ord_srv_t *srv, int ns, ord_bot_t *bots, int nb, i
         int s = bots[b].rk[r];
         if (used[s]) continue;
         bool held = false, close = false;
-        for (int o = 0; o < b; o++) {
-          if (!ord_siblings(&bots[o], &bots[b]) || bots[o].n <= p || bots[o].pos[p] != s) continue;
+        for (int k = 0; k < sibs[b].n && sibs[b].o[k] < b; k++) {
+          int o = sibs[b].o[k];
+          if (bots[o].n <= p || bots[o].pos[p] != s) continue;
           held = true;
           if (memcmp(bots[o].pos, out, (size_t)p) == 0) close = true;
         }
@@ -1058,7 +1165,7 @@ static bool ord_refresh(hub_state_t *state, time_t now) {
   int ns = 0, gap = 0, mph = 0, need = 1;
   bool mph_set = false;
   uint64_t digest = 0;
-  int nb = ord_inputs(state, srv, &ns, bots, &gap, &mph, &mph_set, &need, &digest);
+  int nb = ord_inputs(state, now, srv, &ns, bots, &gap, &mph, &mph_set, &need, &digest);
   if (digest != g_order_input) {
     g_order_input = digest;
     g_order_input_at = now;
@@ -1109,7 +1216,8 @@ static bool ord_refresh(hub_state_t *state, time_t now) {
   for (int i = 0; i < nn && !changed; i++)
     changed = strcmp(next[i].uuid, g_orders[i].uuid) != 0 ||
               strcmp(next[i].line, g_orders[i].line) != 0 ||
-              strcmp(next[i].whole, g_orders[i].whole) != 0;
+              strcmp(next[i].whole, g_orders[i].whole) != 0 ||
+              next[i].first != g_orders[i].first; /* U| (HP-1) */
   if (changed) {
     memcpy(g_orders, next, sizeof(next[0]) * (size_t)nn);
     g_order_count = nn;
@@ -1120,10 +1228,78 @@ static bool ord_refresh(hub_state_t *state, time_t now) {
   return changed;
 }
 
+/* HP-3 (review 2026-12-13): the orders are looked at again only when an
+ * input may have moved, not every second.  The bot links (connect,
+ * disconnect, retire, CMD_BOT_IRC_LINK / _SRC), the roster (a row added,
+ * dropped, or with a new address or link) and the strikes call
+ * hub_pool_order_touch(); a config change shows as config_dirty or a new
+ * config_writes count and is confirmed by a digest of the config the orders
+ * read (servers, network, maxperhost, the bots and their h| masks), so an
+ * activity stamp or an ACL hit costs that digest only; a strike leaving
+ * POOL_STRIKE_WINDOW is due at its expiry; the hub's public address is
+ * compared each second (loopback bots count from it).  ORDER_BACKSTOP is
+ * the full look taken anyway, for a roster row that only grew newer than
+ * another. */
+static unsigned long g_touch = 1, g_touch_seen;
+static unsigned long g_cfg_writes_seen;
+static uint64_t g_cfg_digest;
+static time_t g_full_at, g_strike_due;
+static char g_pub_seen[sizeof(((hub_state_t *)0)->public_ip)];
+
+void hub_pool_order_touch(void) { g_touch++; }
+
+static uint64_t ord_cfg_digest(const hub_state_t *state) {
+  uint64_t h = 14695981039346656037ULL;
+  char num[48];
+  for (int i = 0; i < state->global_entry_count; i++) {
+    const config_entry_t *e = &state->global_entries[i];
+    if ((e->key[0] != 'S' && e->key[0] != 'N') || e->key[1]) continue;
+    h = fnv64(fnv64(fnv64(h, e->key), e->value), "\n");
+  }
+  usnprintf(num, sizeof(num), "m%d|%ld\n", state->maxperhost_setting, (long)state->maxperhost_ts);
+  h = fnv64(h, num);
+  for (int i = 0; i < state->bot_count; i++) {
+    const bot_config_t *b = &state->bots[i];
+    h = fnv64(fnv64(h, b->uuid), b->is_active ? "|1" : "|0");
+    for (int j = 0; j < b->entry_count; j++)
+      if (b->entries[j].key[0] == 'h' && !b->entries[j].key[1])
+        h = fnv64(fnv64(h, "|"), b->entries[j].value);
+    h = fnv64(h, "\n");
+  }
+  return h;
+}
+
+/* The next time a live strike leaves POOL_STRIKE_WINDOW; 0 = none. */
+static time_t strike_next_due(time_t now) {
+  time_t due = 0;
+  for (int i = 0; i < MAX_POOL_SERVERS; i++)
+    for (int k = 0; k < POOL_STRIKE_BOTS; k++) {
+      const pool_strikes_t *p = &g_strikes[i];
+      if (!p->uuid[0] || !p->bot[k][0]) continue;
+      time_t t = p->at[k] + POOL_STRIKE_WINDOW + 1;
+      if (t > now && (!due || t < due)) due = t;
+    }
+  return due;
+}
+
 void hub_pool_order_tick(hub_state_t *state, time_t now) {
   static time_t last;
   if (now == last) return;
   last = now;
+  bool look = g_order_dirty || g_touch != g_touch_seen || now - g_full_at >= ORDER_BACKSTOP ||
+              (g_strike_due && now >= g_strike_due) || strcmp(g_pub_seen, state->public_ip) != 0;
+  uint64_t cfg = g_cfg_digest;
+  if (look || state->config_dirty || state->config_writes != g_cfg_writes_seen) {
+    g_cfg_writes_seen = state->config_writes;
+    cfg = ord_cfg_digest(state);
+    look = look || cfg != g_cfg_digest;
+  }
+  if (!look) return;
+  g_touch_seen = g_touch;
+  g_cfg_digest = cfg;
+  g_full_at = now;
+  usnprintf(g_pub_seen, sizeof(g_pub_seen), "%s", state->public_ip);
+  g_strike_due = strike_next_due(now);
   if (ord_refresh(state, now)) state->bot_config_pending = true;
 }
 
@@ -1263,6 +1439,48 @@ const char *hub_pool_order_line(const hub_state_t *state, const char *bot_uuid) 
   for (int i = 0; i < g_order_count; i++)
     if (strcmp(g_orders[i].uuid, bot_uuid) == 0) return g_orders[i].line;
   return NULL;
+}
+
+/* 2.5.7 HP-1: whether a bot's computed order left it unplaced (no server
+ * under maxperhost) -- its U| line.  An empty R| is that, or a placed bot
+ * whose every server is full of its host for now.  False = no order. */
+bool hub_pool_order_unplaced(const char *bot_uuid, bool *unplaced) {
+  for (int i = 0; i < g_order_count; i++)
+    if (strcmp(g_orders[i].uuid, bot_uuid) == 0) {
+      *unplaced = !g_orders[i].first;
+      return true;
+    }
+  return false;
+}
+
+/* 2.5.7 PL-2: the I| value for a bot linked to this hub (pool_addr_format):
+ * the ip its link comes from (hub_bot_addr), its IRC source, the hub's public
+ * ip when that link comes from a private or link-local address (a bot on our
+ * LAN behind our NAT shows on IRC at the public ip, the loopback rule; the
+ * private ip stays too, for an ircd on the same LAN), and their FCrDNS names
+ * as cached so far (a lookup still out is '-'; its answer
+ * owes the bot a push, hub_resolve_poll).  False when the bot is not linked
+ * here: no I|, the bot keeps the last one it was given. */
+bool hub_pool_addr_value(const hub_state_t *state, const char *bot_uuid, char *out, size_t cap) {
+  const hub_client_t *c = NULL;
+  for (int i = 0; i < state->client_count && !c; i++) {
+    const hub_client_t *k = state->clients[i];
+    if (k->type == CLIENT_BOT && k->authenticated && !k->retiring && !k->superseded &&
+        strcmp(k->id, bot_uuid) == 0)
+      c = k;
+  }
+  if (!c) return false;
+  pool_addr_t a;
+  memset(&a, 0, sizeof(a));
+  time_t now = time(NULL);
+  if (!hub_ip_canon(hub_bot_addr(state, c), a.ip, sizeof(a.ip))) return false;
+  hub_fcrdns_name(a.ip, a.ip_name, sizeof(a.ip_name), now);
+  if (c->bot_irc_src[0] && hub_ip_canon(c->bot_irc_src, a.src, sizeof(a.src)))
+    hub_fcrdns_name(a.src, a.src_name, sizeof(a.src_name), now);
+  if (state->public_ip[0] && pool_ip_private(c->ip) &&
+      hub_ip_canon(state->public_ip, a.pub, sizeof(a.pub)))
+    hub_fcrdns_name(a.pub, a.pub_name, sizeof(a.pub_name), now);
+  return pool_addr_format(&a, out, cap) > 0;
 }
 
 const hub_pool_caps_t *hub_pool_caps(void) { return &g_caps; }

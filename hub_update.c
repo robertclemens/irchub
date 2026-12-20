@@ -30,6 +30,14 @@
 
 #include "hub.h"
 
+/* Close every descriptor above stderr in a forked child, up to the real
+ * limit (the hub's sockets are not close-on-exec). */
+static void close_fds_from3(void) {
+  long max = sysconf(_SC_OPEN_MAX);
+  if (max < 0 || max > 65536) max = 65536;
+  for (int fd = 3; fd < (int)max; fd++) close(fd);
+}
+
 /* Close every descriptor above stderr before this process exec()s into the
  * upgrade script or the retained build.  None of the hub's sockets are
  * close-on-exec, so without this the replacement inherits the old listening
@@ -40,9 +48,7 @@
  * Nothing is logged after this point; the log file's fd is closed too. */
 static void hub_update_close_fds_for_exec(void) {
   fflush(NULL); /* every stdio stream, the log included */
-  long max = sysconf(_SC_OPEN_MAX);
-  if (max < 0 || max > 65536) max = 65536;
-  for (int fd = 3; fd < (int)max; fd++) close(fd);
+  close_fds_from3();
 }
 
 #ifdef HAVE_CURL
@@ -96,7 +102,9 @@ void hub_update_host_libc(char *out, size_t out_size) {
 #endif
 }
 
+#ifdef HAVE_CURL /* defined with the curl updater; a no-curl hub has no caller */
 static int run_bounded(const char *const argv[], int timeout_s, char *out, size_t out_size);
+#endif
 
 /* The host's glibc version (the highest GLIBC_x.y its libc.so.6 defines,
  * read from that file's version table — elf_needs.c), or NULL when there is
@@ -177,8 +185,9 @@ bool hub_upgrade_marker_write(const char *upgrade_id, const char *target_ver,
                               const char *variant) {
   if (!upgrade_id || !target_ver || !variant) return false;
   int fd = open(HUB_UPGRADE_MARKER_FILE,
-                O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+                O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
   if (fd < 0) return false;
+  (void)fchmod(fd, 0600);   /* UP-7: the mode of an existing file too */
   char line[256];
   /* id|version|variant.  The variant is what makes a C<->Rust switch at the
    * same version checkable: without it the old build, restored by the
@@ -186,6 +195,9 @@ bool hub_upgrade_marker_write(const char *upgrade_id, const char *target_ver,
   int n = usnprintf(line, sizeof(line), "%s|%s|%s\n", upgrade_id, target_ver,
                    variant);
   bool ok = (n > 0 && n < (int)sizeof(line) && write(fd, line, (size_t)n) == n);
+  /* On disk before the exec: a crash after COMMIT must not leave it empty
+   * (RUP-B7; the directory is synced once, at the end of failback_stage). */
+  if (ok && fsync(fd) != 0) ok = false;
   if (close(fd) != 0) ok = false;
   if (!ok) remove(HUB_UPGRADE_MARKER_FILE);
   return ok;
@@ -305,8 +317,14 @@ static const char *const FAILBACK_BODY[] = {
   "}\n",
   "cron_sweep() { # in out\n",
   "  sed -nE 's/.*# (ircbot|irchub):(production|failback):(\\/[^:]*):$/\\3/p' \"$1\" |\n",
-  "    while read -r dd; do [ -d \"$dd\" ] || printf ':%s:\\n' \"$dd\"; done >\"$2.dead\"\n",
-  "  if [ -s \"$2.dead\" ]; then grep -vF -f \"$2.dead\" \"$1\" >\"$2\"; else cp \"$1\" \"$2\"; fi\n",
+  "    while IFS= read -r dd; do [ -d \"$dd\" ] || printf ':%s:\\n' \"$dd\"; done >\"$2.dead\" || return 1\n",
+  "  if [ -s \"$2.dead\" ]; then\n",
+  "    grep -vF -f \"$2.dead\" \"$1\" >\"$2\"\n",
+  "    gst=$?\n",
+  "    [ \"$gst\" -le 1 ] || return \"$gst\"\n",
+  "  else\n",
+  "    cp \"$1\" \"$2\" || return 1\n",
+  "  fi\n",
   "}\n",
   "cron_edit() { # add|remove|orphan tag line\n",
   "  command -v crontab >/dev/null 2>&1 || return 3\n",
@@ -321,16 +339,32 @@ static const char *const FAILBACK_BODY[] = {
   "  while [ \"$n\" -lt 3 ]; do\n",
   "    n=$((n + 1))\n",
   "    cron_read \"$T.cur\" || break\n",
-  "    if [ \"$1\" = remove ] && ! grep -qF \"$2\" \"$T.cur\"; then rc=0; break; fi\n",
+  "    if [ \"$1\" = remove ]; then\n",
+  "      grep -qF \"$2\" \"$T.cur\"\n",
+  "      gst=$?\n",
+  "      [ \"$gst\" -eq 1 ] && { rc=0; break; }\n",
+  "      [ \"$gst\" -eq 0 ] || { sleep 1; continue; }\n",
+  "    fi\n",
   "    if [ \"$1\" = add ] && grep -qxF \"$3\" \"$T.cur\"; then rc=0; break; fi\n",
-  "    cron_sweep \"$T.cur\" \"$T.swept\"\n",
+  "    cron_sweep \"$T.cur\" \"$T.swept\" || { sleep 1; continue; }\n",
   "    grep -vF \"$2\" \"$T.swept\" >\"$T.rest\"\n",
-  "    cp \"$T.rest\" \"$T.new\"\n",
-  "    [ \"$1\" = add ] && printf '%s\\n' \"$3\" >>\"$T.new\"\n",
+  "    gst=$?\n",
+  "    [ \"$gst\" -le 1 ] || { sleep 1; continue; }\n",
+  "    cp \"$T.rest\" \"$T.new\" || { sleep 1; continue; }\n",
+  "    if [ \"$1\" = add ]; then\n",
+  "      printf '%s\\n' \"$3\" >>\"$T.new\" || { sleep 1; continue; }\n",
+  "    fi\n",
   "    crontab \"$T.new\" >/dev/null 2>&1 || { sleep 1; continue; }\n",
-  "    crontab -l >\"$T.chk\" 2>/dev/null\n",
-  "    grep -vF \"$2\" \"$T.chk\" | grep -v '^# \\(DO NOT EDIT\\|(\\)' >\"$T.a\"\n",
+  "    crontab -l >\"$T.chk\" 2>/dev/null || { sleep 1; continue; }\n",
+  "    grep -vF \"$2\" \"$T.chk\" >\"$T.filt\"\n",
+  "    gst=$?\n",
+  "    [ \"$gst\" -le 1 ] || { sleep 1; continue; }\n",
+  "    grep -v '^# \\(DO NOT EDIT\\|(\\)' \"$T.filt\" >\"$T.a\"\n",
+  "    gst=$?\n",
+  "    [ \"$gst\" -le 1 ] || { sleep 1; continue; }\n",
   "    grep -v '^# \\(DO NOT EDIT\\|(\\)' \"$T.rest\" >\"$T.b\"\n",
+  "    gst=$?\n",
+  "    [ \"$gst\" -le 1 ] || { sleep 1; continue; }\n",
   "    if cmp -s \"$T.a\" \"$T.b\"; then\n",
   "      if [ \"$1\" = add ]; then grep -qF \"$2\" \"$T.chk\" && { rc=0; break; }\n",
   "      else grep -qF \"$2\" \"$T.chk\" || { rc=0; break; }; fi\n",
@@ -543,7 +577,9 @@ static bool failback_write(const char *path, const char *exe, const char *id, bo
   for (size_t i = 0; i < sizeof(FAILBACK_BODY) / sizeof(FAILBACK_BODY[0]); i++)
     fputs(FAILBACK_BODY[i], f);
   (void)fchmod(fileno(f), 0700);
-  if (fclose(f) != 0) {
+  /* On disk before it is renamed into place: cron runs it after a crash. */
+  bool synced = fflush(f) == 0 && fsync(fileno(f)) == 0;
+  if (fclose(f) != 0 || !synced) {
     remove(path);
     return false;
   }
@@ -555,7 +591,7 @@ static int failback_run(const char *arg) {
   pid_t pid = fork();
   if (pid < 0) return -1;
   if (pid == 0) {
-    for (int fd = 3; fd < 1024; fd++) close(fd);
+    close_fds_from3();
     execl("./" FAILBACK_FILE, "./" FAILBACK_FILE, arg, (char *)NULL);
     _exit(127);
   }
@@ -585,8 +621,13 @@ void hub_update_failback_confirm(void) {
   if (strncmp(phase, "started|", 8) != 0) return;
   char tmp[64];
   usnprintf(tmp, sizeof(tmp), "%s.tmp", FAILBACK_CONFIRM);
-  f = fopen(tmp, "w");
-  if (!f) return;
+  unlink(tmp);
+  int cfd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+  f = cfd >= 0 ? fdopen(cfd, "w") : NULL;
+  if (!f) {
+    if (cfd >= 0) close(cfd);
+    return;
+  }
   fprintf(f, "%s\n", line);
   if (fclose(f) == 0) (void)rename(tmp, FAILBACK_CONFIRM);
 }
@@ -649,6 +690,7 @@ static void cron_note(int rc, time_t now) {
   else if (rc == 3) usnprintf(next, sizeof(next), "failed:no crontab tool");
   else if (rc == 4) usnprintf(next, sizeof(next), "failed:unsafe path");
   else if (rc == CRON_RC_BUSY) usnprintf(next, sizeof(next), "busy");
+  else if (rc == 124) usnprintf(next, sizeof(next), "failed:timed out");
   else usnprintf(next, sizeof(next), "failed:cannot read crontab");
   usnprintf(g_cron_status, sizeof(g_cron_status), "%s", next);
   /* Ours: look at the stamp in this same pass, so a host whose cron is dead
@@ -712,7 +754,9 @@ bool hub_update_cron_tick(const char *exe) {
     cron_work_rm(g_cron_pid);
     g_cron_pid = 0;
     remove(CRON_HELPER);
-    cron_note(r > 0 && WIFEXITED(st) ? WEXITSTATUS(st) : 1, now);
+    /* UP-8: a helper killed at CRON_HELPER_TIMEOUT is "timed out" (124), not a read error */
+    cron_note(r > 0 && WIFEXITED(st) ? WEXITSTATUS(st)
+                                     : (r > 0 && WIFSIGNALED(st)) ? 124 : 1, now);
   }
   if (now >= g_cron_next && exe && exe[0]) {
     const char *fail = NULL;
@@ -724,7 +768,7 @@ bool hub_update_cron_tick(const char *exe) {
       pid_t pid = fork();
       if (pid == 0) {
         (void)setpgid(0, 0);
-        for (int fd = 3; fd < 1024; fd++) close(fd);
+        close_fds_from3();
         execl("./" CRON_HELPER, "./" CRON_HELPER, arg, (char *)NULL);
         _exit(127);
       }
@@ -795,16 +839,54 @@ bool hub_update_rollback(hub_state_t *state, const char *reason) {
   /* Config first: if the restart races us, the old binary must not come up
    * against a config only the newer build understands. */
   bool cfg_restored = false;
-  if (access(prev_cfg, R_OK) == 0) {
-    cfg_restored = (rename(prev_cfg, HUB_CONFIG_FILE) == 0);
-    if (!cfg_restored)
-      hub_log_error("[UPGRADE] Could not restore %s; keeping the current one\n",
-              prev_cfg);
-  }
-  if (rename(prev_exe, state->executable_path) != 0) {
-    hub_log_error("[UPGRADE] Could not restore %s\n", prev_exe);
+  /* UP-5: the live config is kept under a second name until the binary is
+   * back, so a failed exe rename can put everything as it was. */
+  const char *saved_cfg = HUB_CONFIG_FILE ".live";
+  bool cfg_replaced = false;
+  struct stat retained, live;
+  if (lstat(prev_cfg, &retained) == 0) {
+    if (!S_ISREG(retained.st_mode) || lstat(HUB_CONFIG_FILE, &live) != 0 ||
+        !S_ISREG(live.st_mode)) {
+      hub_log_error("[UPGRADE] Cannot roll back without regular live and retained configs\n");
+      return false;
+    }
+    if (access(prev_cfg, R_OK) != 0) {
+      hub_log_error("[UPGRADE] Could not read %s: %s\n", prev_cfg, strerror(errno));
+      return false;
+    }
+    /* Preserve an existing recovery copy. A failed link leaves both configs alone. */
+    if (link(HUB_CONFIG_FILE, saved_cfg) != 0) {
+      hub_log_error("[UPGRADE] Could not save the live config as %s: %s\n",
+                    saved_cfg, strerror(errno));
+      return false;
+    }
+    cfg_replaced = live.st_dev != retained.st_dev || live.st_ino != retained.st_ino;
+    if (cfg_replaced && rename(prev_cfg, HUB_CONFIG_FILE) != 0) {
+      hub_log_error("[UPGRADE] Could not restore %s: %s\n", prev_cfg, strerror(errno));
+      if (unlink(saved_cfg) != 0)
+        hub_log_error("[UPGRADE] Could not remove %s: %s\n", saved_cfg, strerror(errno));
+      return false;
+    }
+    cfg_restored = true;
+  } else if (errno != ENOENT) {
+    hub_log_error("[UPGRADE] Could not inspect %s: %s\n", prev_cfg, strerror(errno));
     return false;
   }
+  if (rename(prev_exe, state->executable_path) != 0) {
+    hub_log_error("[UPGRADE] Could not restore %s: %s\n", prev_exe, strerror(errno));
+    if (cfg_replaced) {
+      if (link(HUB_CONFIG_FILE, prev_cfg) != 0)
+        hub_log_error("[UPGRADE] Could not put back %s: %s\n", prev_cfg, strerror(errno));
+      if (rename(saved_cfg, HUB_CONFIG_FILE) != 0)
+        hub_log_error("[UPGRADE] Could not restore the live config from %s: %s\n",
+                      saved_cfg, strerror(errno));
+    } else if (cfg_restored && unlink(saved_cfg) != 0) {
+      hub_log_error("[UPGRADE] Could not remove %s: %s\n", saved_cfg, strerror(errno));
+    }
+    return false;
+  }
+  if (cfg_restored && unlink(saved_cfg) != 0)
+    hub_log_error("[UPGRADE] Could not remove %s: %s\n", saved_cfg, strerror(errno));
   remove(HUB_UPGRADE_MARKER_FILE);
   failback_clear();
 
@@ -838,17 +920,25 @@ typedef struct {
  * ureq speaks HTTP/1.1 alone.  No Accept-Encoding is ever set, so brotli /
  * zstd / gzip decoding never runs either; IDN only runs for a non-ASCII host,
  * which validate_url never lets through. */
+/* file:// only where a test-hooks build can produce one (UP-15). */
+#ifdef IRC_TEST_HOOKS
+#define UPDATER_PROTO_STR "https,file"
+#define UPDATER_PROTO_MASK (CURLPROTO_HTTPS | CURLPROTO_FILE)
+#else
+#define UPDATER_PROTO_STR "https"
+#define UPDATER_PROTO_MASK CURLPROTO_HTTPS
+#endif
 #if LIBCURL_VERSION_NUM >= 0x075500
 #define UPDATER_SET_PROTOCOLS(h)                                               \
   do {                                                                         \
-    curl_easy_setopt((h), CURLOPT_PROTOCOLS_STR, "https,file");                \
+    curl_easy_setopt((h), CURLOPT_PROTOCOLS_STR, UPDATER_PROTO_STR);                \
     curl_easy_setopt((h), CURLOPT_REDIR_PROTOCOLS_STR, "https");               \
     curl_easy_setopt((h), CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);  \
   } while (0)
 #else
 #define UPDATER_SET_PROTOCOLS(h)                                               \
   do {                                                                         \
-    curl_easy_setopt((h), CURLOPT_PROTOCOLS, CURLPROTO_HTTPS | CURLPROTO_FILE);\
+    curl_easy_setopt((h), CURLOPT_PROTOCOLS, UPDATER_PROTO_MASK);            \
     curl_easy_setopt((h), CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTPS);           \
     curl_easy_setopt((h), CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);  \
   } while (0)
@@ -993,7 +1083,8 @@ static bool download_file(const char *url, const char *outfile) {
   if (!h) return false;
   /* 0600 from the start: no world-readable window on a file we are about to
    * unpack and run. */
-  int fd = open(outfile, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+  int fd = open(outfile, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+  if (fd >= 0) (void)fchmod(fd, 0600);   /* UP-7: an existing file keeps no looser mode */
   FILE *fp = (fd >= 0) ? fdopen(fd, "wb") : NULL;
   if (!fp) {
     if (fd >= 0) close(fd);
@@ -1098,8 +1189,11 @@ const char *hub_update_bot_root(void) {
 static bool url_host_trusted(const char *url) {
   if (strncmp(url, "https://", 8) != 0) return false;
   const char *h = url + 8;
-  size_t n = strcspn(h, "/:?#@");
-  if (h[n] == '@') return false;
+  /* UP-3: the authority ends at / ? #; any '@' in it is userinfo (a ':'
+   * before the '@' used to hide it); only then is the port cut off. */
+  size_t alen = strcspn(h, "/?#");
+  if (memchr(h, '@', alen)) return false;
+  size_t n = strcspn(h, "/:?#");
   static const char gh[] = "github.com", ghu[] = "githubusercontent.com";
   if (n == sizeof(gh) - 1 && strncasecmp(h, gh, n) == 0) return true;
   if (n == sizeof(ghu) - 1 && strncasecmp(h, ghu, n) == 0) return true;
@@ -1114,19 +1208,6 @@ static bool validate_url(const char *url) {
   const char *ebase = hub_update_env_base();
   if (ebase && strncmp(url, ebase, strlen(ebase)) == 0) return true;
   return url_host_trusted(url);
-}
-
-/* Keep [A-Za-z0-9._-]; the result must end in ".tar.gz". */
-static bool sanitize_filename(const char *input, char *out, size_t out_size) {
-  if (!input || !out || out_size == 0) return false;
-  size_t o = 0;
-  for (const char *p = input; *p && o + 1 < out_size; p++) {
-    if (isalnum((unsigned char)*p) || *p == '.' || *p == '_' || *p == '-')
-      out[o++] = *p;
-  }
-  out[o] = '\0';
-  size_t len = strlen(out);
-  return len >= 8 && strcmp(out + len - 7, ".tar.gz") == 0;
 }
 
 /* ---- Manifest ----------------------------------------------------------- */
@@ -1203,6 +1284,71 @@ static char *fetch_verified_manifest(const char *base, const char **err) {
   return man.buffer; /* verified manifest; caller frees */
 }
 
+/* A short-lived copy of a VERIFIED manifest per tree URL, for the callers
+ * that run on the event loop (a plan step, `upgrade start`, a roll-up
+ * presence burst): one fetch serves them all.  Only text that passed the
+ * signature check is stored; a failure is never cached.  The manifest is
+ * public data, so freeing is enough.  Returns a malloc'd copy the caller
+ * may tokenise and must free, as fetch_verified_manifest does. */
+#define MANIFEST_CACHE_SLOTS 4
+#define MANIFEST_CACHE_TTL_S 60
+#define MANIFEST_CACHE_MAX   (1024 * 1024)
+static struct {
+  char tree[600];
+  char *text;
+  time_t at; /* CLOCK_MONOTONIC seconds */
+} g_man_cache[MANIFEST_CACHE_SLOTS];
+
+static time_t man_cache_now(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return ts.tv_sec;
+}
+
+/* Drop every cached manifest: an admin's `upgrade start` / releases view
+ * reads what is published now (a release made seconds ago included). */
+void hub_update_manifest_cache_clear(void) {
+  for (int i = 0; i < MANIFEST_CACHE_SLOTS; i++) {
+    free(g_man_cache[i].text);
+    g_man_cache[i].text = NULL;
+  }
+}
+
+static char *fetch_manifest_cached(const char *tree, const char **err) {
+  *err = NULL;
+  time_t now = man_cache_now();
+  int free_slot = -1, oldest = 0;
+  for (int i = 0; i < MANIFEST_CACHE_SLOTS; i++) {
+    if (g_man_cache[i].text && now - g_man_cache[i].at >= MANIFEST_CACHE_TTL_S) {
+      free(g_man_cache[i].text);
+      g_man_cache[i].text = NULL;
+    }
+    if (!g_man_cache[i].text) {
+      if (free_slot < 0) free_slot = i;
+      continue;
+    }
+    if (strcmp(g_man_cache[i].tree, tree) == 0) {
+      char *copy = strdup(g_man_cache[i].text);
+      if (copy) return copy;
+    }
+    if (g_man_cache[i].at < g_man_cache[oldest].at) oldest = i;
+  }
+  char *m = fetch_verified_manifest(tree, err);
+  if (!m) return NULL;
+  size_t len = strlen(m);
+  if (len == 0 || len > MANIFEST_CACHE_MAX || strlen(tree) >= sizeof(g_man_cache[0].tree)) return m;
+  int slot = free_slot >= 0 ? free_slot : oldest;
+  for (int i = 0; i < MANIFEST_CACHE_SLOTS; i++) /* a stale copy of this tree */
+    if (g_man_cache[i].text && strcmp(g_man_cache[i].tree, tree) == 0) slot = i;
+  char *keep = strdup(m);
+  if (!keep) return m;
+  free(g_man_cache[slot].text);
+  g_man_cache[slot].text = keep;
+  snprintf(g_man_cache[slot].tree, sizeof(g_man_cache[slot].tree), "%s", tree);
+  g_man_cache[slot].at = now;
+  return m;
+}
+
 /* One artifact row.  Columns 1-5 are the format ircbot's original updater
  * parses; 6-9 were appended for the network upgrade and are absent from older
  * manifests, which is why they default to a source build that fits anything. */
@@ -1261,6 +1407,8 @@ static bool host_cpu_has(const char *f) {
   if (!flags[0]) return true;
   if (strcmp(f, "neon") == 0) f = "asimd";
   char needle[80];
+  /* UP-19: a name that cannot fit is no real CPU flag, never a prefix match */
+  if (strlen(f) + 3 > sizeof(needle)) return false;
   usnprintf(needle, sizeof(needle), " %s ", f);
   return strstr(flags, needle) != NULL;
 }
@@ -1485,18 +1633,6 @@ static bool release_tree(const char *variant, char *out, size_t out_size) {
 #define ST_NOEXEC 8 /* Linux: glibc hides it without _GNU_SOURCE */
 #endif
 
-static bool preflight_tool(const char *name) {
-  const char *path = getenv("PATH");
-  char work[1024], full[1100];
-  usnprintf(work, sizeof(work), "%s", path && path[0] ? path : "/usr/bin:/bin");
-  char *save = NULL;
-  for (char *d = strtok_r(work, ":", &save); d; d = strtok_r(NULL, ":", &save)) {
-    usnprintf(full, sizeof(full), "%s/%s", d, name);
-    if (access(full, X_OK) == 0) return true;
-  }
-  return false;
-}
-
 static bool preflight_dir_probe(char *reason, size_t reason_size, const char *dir) {
   const char *probe = ".upgrade.probe", *moved = ".upgrade.probe2";
   int fd = open(probe, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
@@ -1542,6 +1678,10 @@ static bool preflight_exe(const char *exe, char *reason, size_t reason_size) {
 /* Everything the swap will write, plus a margin.  A manifest row without the
  * size column gets a fixed allowance; a source build always gets one on top,
  * for its objects. */
+static unsigned long long sat_add_ull(unsigned long long a, unsigned long long b) {
+  return a > ULLONG_MAX - b ? ULLONG_MAX : a + b;
+}
+
 static bool preflight_space(const char *dir, const char *exe, const char *cfg,
                             unsigned long long size,
                             bool is_bin, const char *variant, char *reason,
@@ -1556,15 +1696,19 @@ static bool preflight_space(const char *dir, const char *exe, const char *cfg,
     usnprintf(reason, reason_size, "disk: no free inodes in %.*s", uprec(dir, 160), dir);
     return false;
   }
+  /* Saturating sums: a size column near ULLONG_MAX must read as "needs
+   * more than there is", never wrap to a small number (Rust saturating_add). */
   unsigned long long need = size;
   if (!need) need = is_bin ? UPGRADE_SPACE_BIN_DEFAULT : 0;
   if (!is_bin)
-    need += strcmp(variant, "rs") == 0 ? UPGRADE_SPACE_BUILD_RS : UPGRADE_SPACE_BUILD_C;
+    need = sat_add_ull(need, strcmp(variant, "rs") == 0 ? UPGRADE_SPACE_BUILD_RS : UPGRADE_SPACE_BUILD_C);
   struct stat st;
-  if (stat(cfg, &st) == 0 && st.st_size > 0) need += (unsigned long long)st.st_size;
-  if (stat(exe, &st) == 0 && st.st_size > 0) need += (unsigned long long)st.st_size;
-  need += UPGRADE_SPACE_MARGIN;
-  unsigned long long have = (unsigned long long)sv.f_bavail * sv.f_frsize;
+  if (stat(cfg, &st) == 0 && st.st_size > 0) need = sat_add_ull(need, (unsigned long long)st.st_size);
+  if (stat(exe, &st) == 0 && st.st_size > 0) need = sat_add_ull(need, (unsigned long long)st.st_size);
+  need = sat_add_ull(need, UPGRADE_SPACE_MARGIN);
+  unsigned long long have = (unsigned long long)sv.f_bavail;
+  unsigned long long frsize = (unsigned long long)sv.f_frsize;
+  have = (frsize && have > ULLONG_MAX / frsize) ? ULLONG_MAX : have * frsize;
   if (have < need) {
     usnprintf(reason, reason_size, "disk: needs %llu MB in %.*s, has %llu MB",
              need / (1024 * 1024) + 1, uprec(dir, 160), dir, have / (1024 * 1024));
@@ -1614,7 +1758,8 @@ static bool preflight_host(const char *exe, const char *cfg, const char *url,
     usnprintf(reason, reason_size, "tool: /bin/bash not found");
     return false;
   }
-  if (!preflight_tool("tar")) {
+  /* the stage and the selftest run /bin/tar or /usr/bin/tar only (UP-17) */
+  if (access("/bin/tar", X_OK) != 0 && access("/usr/bin/tar", X_OK) != 0) {
     usnprintf(reason, reason_size, "tool: tar not found");
     return false;
   }
@@ -1761,11 +1906,12 @@ int hub_update_list_releases(const char *root, const char *variant,
 static bool copy_file(const char *src, const char *dst, mode_t mode) {
   int in = open(src, O_RDONLY | O_CLOEXEC);
   if (in < 0) return false;
-  int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode);
+  int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, mode);
   if (out < 0) {
     close(in);
     return false;
   }
+  (void)fchmod(out, mode);   /* UP-7: a stale 0644 file must not keep its mode */
   char buf[8192];
   bool ok = true;
   ssize_t n;
@@ -1791,10 +1937,12 @@ static bool copy_file(const char *src, const char *dst, mode_t mode) {
 
 /* ---- Staging -------------------------------------------------------------
  * Get the new build ready and proven while the old one keeps running.  A child
- * does the work under STAGE_DIR and writes one status line after each phase; the
+ * works in a private directory and writes one status line after each phase; the
  * event loop reads it and tells the hub.  COMMIT then only swaps a file.  Nothing
  * here touches <exe>, and everything here is gone again if no COMMIT comes. */
 #define STAGE_DIR ".upgrade.stage"
+#define STAGE_WORK STAGE_DIR ".work."
+#define STAGE_WORK_TEMPLATE STAGE_WORK "XXXXXX"
 
 /* The process group of the command run_bounded runs now: in the stage child,
  * the build (make or cargo and every compiler under it).  stage_term takes it
@@ -1803,7 +1951,8 @@ static volatile sig_atomic_t g_build_pgid = 0;
 
 
 static pid_t g_stage_pid = 0;
-static char g_stage_id[64] = "", g_stage_ver[64] = "";
+static char g_stage_work[sizeof(STAGE_WORK_TEMPLATE)] = "";
+static char g_stage_id[64] = "", g_stage_ver[64] = "", g_stage_var[16] = "";
 static char g_stage_phase[16] = "", g_stage_code[16] = "", g_stage_note[192] = "";
 static time_t g_stage_started = 0, g_stage_said = 0, g_stage_done = 0;
 static bool g_stage_ready = false;
@@ -1832,10 +1981,13 @@ static void stage_rm_detached(const char *dir) {
   run_bounded(rm, 30, NULL, 0);
 }
 
-/* The stage directory goes at once: renamed aside (so a new stage can start in
- * a clean one straight away, and nothing still writing lands in it), then
- * removed in the background. */
+/* Remove private work in the background. Set a published stage aside first
+ * so its canonical path can be used for the next publication. */
 static void stage_rm(void) {
+  if (g_stage_work[0]) {
+    stage_rm_detached(g_stage_work);
+    g_stage_work[0] = '\0';
+  }
   if (access(STAGE_DIR, F_OK) != 0) return;
   static unsigned n = 0;
   char aside[96];
@@ -1854,10 +2006,14 @@ static void stage_say(const char *phase, const char *code, const char *note) {
   usnprintf(clean, sizeof(clean), "%s", note ? note : "");
   for (char *c = clean; *c; c++)
     if (*c == '|' || *c == '\r' || *c == '\n') *c = ' ';
-  FILE *f = fopen(STAGE_DIR "/status.tmp", "w");
+  char tmp[sizeof(g_stage_work) + sizeof("/status.tmp")];
+  char status[sizeof(g_stage_work) + sizeof("/status")];
+  usnprintf(tmp, sizeof(tmp), "%s/status.tmp", g_stage_work);
+  usnprintf(status, sizeof(status), "%s/status", g_stage_work);
+  FILE *f = fopen(tmp, "w");
   if (!f) return;
   fprintf(f, "%s|%s|%s\n", phase, code ? code : "", clean);
-  if (fclose(f) == 0) (void)rename(STAGE_DIR "/status.tmp", STAGE_DIR "/status");
+  if (fclose(f) == 0) (void)rename(tmp, status);
 }
 
 /* Files make has compiled so far: a top-level .c with its object in place. */
@@ -1932,13 +2088,17 @@ static void stage_fail(const char *code, const char *note) {
 
 /* The whole job, in the child. */
 /* One candidate, in the stage child: fetch, verify, unpack, build (source),
- * -selftest, and keep it as STAGE_DIR/new.  False with *code / why on any
+ * -selftest, and keep it as new in the worker directory.  False with *code / why on any
  * failure, after removing what it laid down, so the next candidate starts
  * clean. */
 static bool stage_one(const hub_manifest_row_t *row, const char **code, char *why, size_t why_size) {
   bool is_bin = strcasecmp(row->kind, "bin") == 0;
-  const char *archive = STAGE_DIR "/archive.tar.gz";
-  const char *bdir = STAGE_DIR "/build";
+  char archive[sizeof(g_stage_work) + sizeof("/archive.tar.gz")];
+  char bdir[sizeof(g_stage_work) + sizeof("/build")];
+  char staged[sizeof(g_stage_work) + sizeof("/new")];
+  usnprintf(archive, sizeof(archive), "%s/archive.tar.gz", g_stage_work);
+  usnprintf(bdir, sizeof(bdir), "%s/build", g_stage_work);
+  usnprintf(staged, sizeof(staged), "%s/new", g_stage_work);
   const char *rmb[] = {"/bin/rm", "-rf", bdir, archive, NULL};
   run_bounded(rmb, 60, NULL, 0);
 #define STAGE_NO(c, ...)                         \
@@ -1990,7 +2150,7 @@ static bool stage_one(const hub_manifest_row_t *row, const char **code, char *wh
   if (rc != 0)
     STAGE_NO("selftest", "new build failed its selftest: %.*s",
              uprec(out[0] ? out : (rc < 0 ? "timed out" : "it exited with an error"), 200), out[0] ? out : (rc < 0 ? "timed out" : "it exited with an error"));
-  if (rename(bin, STAGE_DIR "/new") != 0) STAGE_NO("dir", "could not keep the staged build");
+  if (rename(bin, staged) != 0) STAGE_NO("dir", "could not keep the staged build");
 #undef STAGE_NO
   run_bounded(rmb, 60, NULL, 0);
   return true;
@@ -2073,11 +2233,16 @@ void hub_update_stage_start(const char *exe, const char *id, const char *ver, co
   stage_rm();
   usnprintf(g_stage_id, sizeof(g_stage_id), "%s", id);
   usnprintf(g_stage_ver, sizeof(g_stage_ver), "%s", ver);
+  /* UP-9: the build this stage is for; a COMMIT naming another one must not use it */
+  usnprintf(g_stage_var, sizeof(g_stage_var), "%s",
+            (variant && variant[0]) ? variant : hub_update_host_variant());
   usnprintf(g_stage_phase, sizeof(g_stage_phase), "fetching");
   g_stage_code[0] = g_stage_note[0] = '\0';
   g_stage_started = time(NULL);
   g_stage_said = 0;
-  if (mkdir(STAGE_DIR, 0700) != 0) {
+  memcpy(g_stage_work, STAGE_WORK_TEMPLATE, sizeof(g_stage_work));
+  if (!mkdtemp(g_stage_work)) {
+    g_stage_work[0] = '\0';
     usnprintf(g_stage_phase, sizeof(g_stage_phase), "failed");
     usnprintf(g_stage_code, sizeof(g_stage_code), "dir");
     usnprintf(g_stage_note, sizeof(g_stage_note), "could not make %s", STAGE_DIR);
@@ -2104,12 +2269,13 @@ void hub_update_stage_start(const char *exe, const char *id, const char *ver, co
      * the closed fds and the working directory carry over the exec. */
     const char *v = variant ? variant : "";
     const char *a0 = exe && exe[0] ? exe : "irchub";
-    execl("/proc/self/exe", a0, "-stage", ver, v, (char *)NULL);
-    if (exe && exe[0]) execl(exe, a0, "-stage", ver, v, (char *)NULL);
+    execl("/proc/self/exe", a0, "-stage", ver, v, g_stage_work, (char *)NULL);
+    if (exe && exe[0]) execl(exe, a0, "-stage", ver, v, g_stage_work, (char *)NULL);
     stage_say("failed", "exec", "could not start the stage");
     _exit(1);
   }
   if (pid < 0) {
+    stage_rm();
     usnprintf(g_stage_phase, sizeof(g_stage_phase), "failed");
     usnprintf(g_stage_code, sizeof(g_stage_code), "fork");
     usnprintf(g_stage_note, sizeof(g_stage_note), "could not start the stage");
@@ -2138,9 +2304,14 @@ bool hub_update_stage_tick(char *id, size_t id_size, char *out, size_t out_size)
     /* Reap first: once the child is gone its status file is final, so a
      * stage that says "staged" and exits between the two is not lost. */
     int st = 0;
-    pid_t r = waitpid(g_stage_pid, &st, WNOHANG);
+    pid_t r;
+    do {
+      r = waitpid(g_stage_pid, &st, WNOHANG);
+    } while (r < 0 && errno == EINTR);
     char line[256];
-    FILE *f = fopen(STAGE_DIR "/status", "r");
+    char status[sizeof(g_stage_work) + sizeof("/status")];
+    usnprintf(status, sizeof(status), "%s/status", g_stage_work);
+    FILE *f = fopen(status, "r");
     if (f) {
       if (fgets(line, sizeof(line), f)) {
         line[strcspn(line, "\r\n")] = '\0';
@@ -2148,17 +2319,25 @@ bool hub_update_stage_tick(char *id, size_t id_size, char *out, size_t out_size)
         char *c2 = c1 ? strchr(c1 + 1, '|') : NULL;
         if (c1 && c2) {
           *c1 = *c2 = '\0';
-          if (strcmp(g_stage_phase, line) != 0) changed = true;
-          usnprintf(g_stage_phase, sizeof(g_stage_phase), "%.*s", uprec(line, 15), line);
-          usnprintf(g_stage_code, sizeof(g_stage_code), "%.*s", uprec(c1 + 1, 15), c1 + 1);
-          usnprintf(g_stage_note, sizeof(g_stage_note), "%.*s", uprec(c2 + 1, 191), c2 + 1);
+          /* A staged report is visible only after publication below. */
+          if (r != 0 || strcmp(line, "staged") != 0) {
+            if (strcmp(g_stage_phase, line) != 0) changed = true;
+            usnprintf(g_stage_phase, sizeof(g_stage_phase), "%.*s", uprec(line, 15), line);
+            usnprintf(g_stage_code, sizeof(g_stage_code), "%.*s", uprec(c1 + 1, 15), c1 + 1);
+            usnprintf(g_stage_note, sizeof(g_stage_note), "%.*s", uprec(c2 + 1, 191), c2 + 1);
+          }
         }
       }
       fclose(f);
     }
     if (r != 0) {
       g_stage_pid = 0;
-      if (strcmp(g_stage_phase, "staged") == 0 && access(STAGE_DIR "/new", X_OK) == 0) {
+      char staged[sizeof(g_stage_work) + sizeof("/new")];
+      usnprintf(staged, sizeof(staged), "%s/new", g_stage_work);
+      if (r > 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0 &&
+          strcmp(g_stage_phase, "staged") == 0 && access(staged, X_OK) == 0 &&
+          rename(g_stage_work, STAGE_DIR) == 0) {
+        g_stage_work[0] = '\0';
         g_stage_ready = true;
         g_stage_done = now;
       } else if (strcmp(g_stage_phase, "failed") != 0) {
@@ -2192,21 +2371,32 @@ bool hub_update_stage_tick(char *id, size_t id_size, char *out, size_t out_size)
   return true;
 }
 
-/* -stage <ver> <variant>: the stage body in a process of its own, exec'd by
+static bool stage_work_name(const char *name) {
+  size_t prefix = sizeof(STAGE_WORK) - 1;
+  return name && strlen(name) == sizeof(g_stage_work) - 1 &&
+         strncmp(name, STAGE_WORK, prefix) == 0 &&
+         strspn(name + prefix, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") == 6;
+}
+
+/* -stage <ver> <variant> <work-dir>: the stage body in a process of its own, exec'd by
  * hub_update_stage_start's child.  It runs in the instance directory the
  * daemon left it in, before any config, password or pid lock is touched, and
  * only into the empty stage directory that daemon has just made: a hand-run
  * -stage, or one beside a live stage, is refused. */
-int hub_update_stage_main(const char *ver, const char *variant) {
+int hub_update_stage_main(const char *ver, const char *variant, const char *work) {
   struct stat sb;
+  char status[sizeof(g_stage_work) + sizeof("/status")];
+  if (!stage_work_name(work)) work = "";
+  usnprintf(status, sizeof(status), "%s/status", work);
   if (!ver || !ver[0] || strlen(ver) >= sizeof(g_stage_ver) || !variant ||
-      lstat(STAGE_DIR, &sb) != 0 || !S_ISDIR(sb.st_mode) || sb.st_uid != getuid() ||
-      access(STAGE_DIR "/status", F_OK) == 0) {
+      !work[0] || lstat(work, &sb) != 0 || !S_ISDIR(sb.st_mode) || sb.st_uid != getuid() ||
+      (sb.st_mode & 0777) != 0700 || access(status, F_OK) == 0) {
     fprintf(stderr, "-stage is the updater's own: a daemon runs it for its stage\n");
     return 1;
   }
   signal(SIGTERM, stage_term);
   signal(SIGINT, stage_term);
+  memcpy(g_stage_work, work, sizeof(g_stage_work));
   stage_child(ver, variant, NULL);
   return 1; /* stage_child ends in _exit */
 }
@@ -2218,12 +2408,14 @@ void hub_update_stage_unsaid(void) { g_stage_said = 0; }
 /* A stage belongs to one process: whatever a dead one left is rubbish. */
 void hub_update_stage_boot_clean(void) {
   stage_rm();
-  /* and what an earlier process had set aside but not finished removing */
+  /* and any private work or set-aside directories an earlier daemon left */
   DIR *d = opendir(".");
   if (!d) return;
   struct dirent *e;
   while ((e = readdir(d)) != NULL)
-    if (strncmp(e->d_name, STAGE_ASIDE, sizeof(STAGE_ASIDE) - 1) == 0) stage_rm_detached(e->d_name);
+    if (strncmp(e->d_name, STAGE_ASIDE, sizeof(STAGE_ASIDE) - 1) == 0 ||
+        stage_work_name(e->d_name))
+      stage_rm_detached(e->d_name);
   closedir(d);
 }
 
@@ -2303,9 +2495,29 @@ bool hub_update_tidy_tick(const char *exe, bool busy) {
 }
 
 /* The staged build for this run, ready to swap in. */
-static bool stage_ready_for(const char *id, const char *ver) {
+static bool stage_ready_for(const char *id, const char *ver, const char *variant) {
   return g_stage_ready && strcmp(g_stage_id, id) == 0 && strcmp(g_stage_ver, ver) == 0 &&
+         strcmp(g_stage_var, variant && variant[0] ? variant : hub_update_host_variant()) == 0 &&
          access(STAGE_DIR "/new", X_OK) == 0;
+}
+
+/* Where the stage of this run stands (review UP-6): 1 staged and ready, 0
+ * still working, -1 failed or gone, with its code and note.  As ircbot. */
+int hub_update_stage_state(const char *id, const char *ver, const char *variant, char *code,
+                           size_t code_size, char *note, size_t note_size) {
+  usnprintf(code, code_size, "%s", "");
+  usnprintf(note, note_size, "%s", "");
+  if (stage_ready_for(id, ver, variant)) return 1;
+  if (!g_stage_id[0] || strcmp(g_stage_id, id) != 0 || strcmp(g_stage_ver, ver) != 0) {
+    usnprintf(code, code_size, "%s", "stopped");
+    usnprintf(note, note_size, "%s", "the stage for this commit is gone");
+    return -1;
+  }
+  if (g_stage_pid > 0) return 0;
+  usnprintf(code, code_size, "%s", g_stage_code[0] ? g_stage_code : "stopped");
+  usnprintf(note, note_size, "%s",
+            g_stage_note[0] ? g_stage_note : "the stage stopped before it finished");
+  return -1;
 }
 
 /* Write the upgrade script.  `kind` decides the middle of it: a prebuilt
@@ -2380,50 +2592,26 @@ static int run_bounded(const char *const argv[], int timeout_s, char *out,
   if (!done) {
     if (kill(-pid, SIGKILL) != 0) kill(pid, SIGKILL);
     waitpid(pid, &status, 0);
+  } else {
+    /* UP-16: what the child wrote between the last read and its exit (a
+     * fast-failing command's whole message).  The pipe is non-blocking, so a
+     * grandchild still holding the write end cannot stall this. */
+    char buf[256];
+    ssize_t n;
+    while ((n = read(pipefd[0], buf, sizeof(buf))) > 0) {
+      if (out && got + 1 < out_size) {
+        size_t take = (size_t)n < out_size - 1 - got ? (size_t)n : out_size - 1 - got;
+        memcpy(out + got, buf, take);
+        got += take;
+        out[got] = '\0';
+      }
+    }
   }
   g_build_pgid = 0;
   close(pipefd[0]);
   if (out) out[strcspn(out, "\r\n")] = '\0';
   if (!done) return -1;
   return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-}
-
-/* Unpack `archive` into a scratch directory and run the binary in it with
- * -selftest, from this directory (so it reads this config and pass file).
- * Nothing live is touched either way; the scratch directory is removed. */
-static bool staged_selftest(const char *archive, char *err, size_t err_size) {
-  static const char *dir = "./irchub_selftest_tmp";
-  const char *rm[] = {"/bin/rm", "-rf", dir, NULL};
-  run_bounded(rm, 30, NULL, 0);
-  if (mkdir(dir, 0700) != 0) {
-    usnprintf(err, err_size, "could not stage the new build for its selftest");
-    return false;
-  }
-  char out[256];
-  const char *tar[] = {"/bin/tar", "-xzf", archive, "--strip-components=1",
-                       "-C", dir, NULL};
-  if (access("/bin/tar", X_OK) != 0) tar[0] = "/usr/bin/tar";
-  if (run_bounded(tar, 60, out, sizeof(out)) != 0) {
-    run_bounded(rm, 30, NULL, 0);
-    usnprintf(err, err_size, "could not unpack the new build for its selftest");
-    return false;
-  }
-  char bin[64];
-  usnprintf(bin, sizeof(bin), "%s/irchub", dir);
-  const char *st[] = {bin, "-selftest", NULL};
-  int rc = run_bounded(st, UPGRADE_SELFTEST_SECS, out, sizeof(out));
-  run_bounded(rm, 30, NULL, 0);
-  if (rc != 0) {
-    if (out[0])
-      usnprintf(err, err_size, "new build failed its selftest: %.*s", uprec(out, 160), out);
-    else if (rc < 0)
-      usnprintf(err, err_size, "new build failed its selftest: timed out after %d s",
-               UPGRADE_SELFTEST_SECS);
-    else
-      usnprintf(err, err_size, "new build failed its selftest: exited with %d", rc);
-    return false;
-  }
-  return true;
 }
 
 /* Lay the script down and put it in cron, before anything changes.  A host with
@@ -2441,7 +2629,8 @@ static bool failback_stage(const char *exe, const char *id, bool is_bin,
   f = fopen(FAILBACK_STATE ".tmp", "w");
   if (!f) return false;
   fprintf(f, "%s|installing|%lld|%d|\n", id, (long long)time(NULL), (int)getpid());
-  if (fclose(f) != 0 || rename(FAILBACK_STATE ".tmp", FAILBACK_STATE) != 0) {
+  bool synced = fflush(f) == 0 && fsync(fileno(f)) == 0;
+  if (fclose(f) != 0 || !synced || rename(FAILBACK_STATE ".tmp", FAILBACK_STATE) != 0) {
     remove(FAILBACK_STATE ".tmp");
     return false;
   }
@@ -2453,6 +2642,9 @@ static bool failback_stage(const char *exe, const char *id, bool is_bin,
     remove(FAILBACK_STATE);
     return false;
   }
+  /* Last of the commit's files (marker, upgrade.sh, .prev copies, state,
+   * script): one sync of the instance directory makes their names durable. */
+  (void)fsync_parent(FAILBACK_FILE);
   return true;
 }
 
@@ -2464,8 +2656,7 @@ static bool failback_stage(const char *exe, const char *id, bool is_bin,
 #define SELF_RM "grep -qx \"OLD_PID=$OLD_PID\" ./" HUB_UPGRADE_SCRIPT \
                 " 2>/dev/null && rm -f ./" HUB_UPGRADE_SCRIPT
 
-static bool write_upgrade_script(const hub_state_t *state, const char *kind,
-                                 const char *archive, bool selftest) {
+static bool write_upgrade_script(const hub_state_t *state) {
   /* 0700 at creation: no umask-dependent window on a script we are about to
    * exec. */
   /* Written beside and renamed over: a reader never sees half a script. */
@@ -2477,11 +2668,10 @@ static bool write_upgrade_script(const hub_state_t *state, const char *kind,
     return false;
   }
   const char *exe = state->executable_path;
-  bool is_bin = (strcasecmp(kind, "bin") == 0);
-  bool is_staged = (strcasecmp(kind, "staged") == 0);
 
   fprintf(f, "#!/bin/bash\n");
   fprintf(f, "set -u\n");
+  failback_quoted(f, "EXE", exe);   /* UP-4: single-quoted once, never expanded */
   fprintf(f, "OLD_PID=%d\n", getpid());
   /* The hub execs this script, so OLD_PID is usually the script itself;
    * waiting on it would only burn 30 s of every restart. */
@@ -2490,15 +2680,11 @@ static bool write_upgrade_script(const hub_state_t *state, const char *kind,
   fprintf(f, "  kill -0 $OLD_PID 2>/dev/null || break\n");
   fprintf(f, "  sleep 1\n");
   fprintf(f, "done\n");
-  fprintf(f, "UPGRADE_DIR=\"./hub_build_tmp\"\n");
-  fprintf(f, "rm -rf \"$UPGRADE_DIR\"\n");
-  fprintf(f, "mkdir \"$UPGRADE_DIR\" || exit 1\n");
   /* One rollback path for every failure below: put <exe>.prev back and run
    * it, so a hub that cannot upgrade still comes back on the old build. */
   fprintf(f, "rollback() {\n");
   fprintf(f, "  echo \"[UPGRADE] FAILED: $1 — restoring previous build\"\n");
   fprintf(f, "  ./" FAILBACK_FILE " restore \"$1\"\n");
-  fprintf(f, "  rm -rf \"$UPGRADE_DIR\" \"%s\"\n", archive);
   fprintf(f, "  wait\n");
   fprintf(f, "  %s\n", SELF_RM);
   fprintf(f, "  exit 0\n");
@@ -2509,62 +2695,29 @@ static bool write_upgrade_script(const hub_state_t *state, const char *kind,
   /* The loop names this upgrade, so it stops once a later one owns the script. */
   fprintf(f, "FB_ID=$(cut -d'|' -f1 <\"" FAILBACK_STATE "\" 2>/dev/null)\n");
   fprintf(f, "( while ./" FAILBACK_FILE " tick \"$FB_ID\"; do sleep 10; done ) </dev/null >/dev/null 2>&1 &\n");
-  if (!is_staged)
-  fprintf(f,
-          "tar -xzf \"%s\" --strip-components=1 -C \"$UPGRADE_DIR\" "
-          "2>/dev/null || rollback \"could not extract artifact\"\n",
-          archive);
+  /* Fetched, built and selftested by the stage child while the old build
+   * ran: only the swap is left.  Nothing else is installed (review UP-6). */
+  fprintf(f, "NEW_BIN=\"" STAGE_DIR "/new\"\n");
+  fprintf(f, "[ -x \"$NEW_BIN\" ] || rollback \"the staged build is gone\"\n");
 
-  if (is_staged) {
-    /* Fetched, built and selftested while the old build ran: only the swap is left. */
-    fprintf(f, "NEW_BIN=\"" STAGE_DIR "/new\"\n");
-    fprintf(f, "[ -x \"$NEW_BIN\" ] || rollback \"the staged build is gone\"\n");
-  } else if (is_bin) {
-    /* Prebuilt: the tarball holds the binary itself, no toolchain needed.
-     * No "run it once" probe — irchub has no --version flag and starting a
-     * second instance would fight the one we are replacing for the pid lock.
-     * The driving hub is the health monitor: it waits for this node to
-     * reappear on the target version and aborts if it never does. */
-    fprintf(f, "NEW_BIN=\"$UPGRADE_DIR/irchub\"\n");
-    fprintf(f, "chmod 700 \"$NEW_BIN\" 2>/dev/null\n");
-    fprintf(f, "[ -x \"$NEW_BIN\" ] || rollback \"artifact binary is not executable\"\n");
-  } else {
-    fprintf(f, "cd \"$UPGRADE_DIR\" || rollback \"build directory vanished\"\n");
-    fprintf(f, "if [ -f Cargo.toml ]; then\n");
-    fprintf(f, "  cargo build --release >build.log 2>&1\n");
-    fprintf(f, "  BUILT=target/release/irchub\n");
-    fprintf(f, "else\n");
-    fprintf(f, "  make clean >/dev/null 2>&1\n");
-    fprintf(f, "  make >make.log 2>&1\n");
-    fprintf(f, "  BUILT=bin/irchub\n");
-    fprintf(f, "  [ -f \"$BUILT\" ] || BUILT=irchub\n");
-    fprintf(f, "fi\n");
-    fprintf(f, "cd ..\n");
-    fprintf(f, "NEW_BIN=\"$UPGRADE_DIR/$BUILT\"\n");
-    fprintf(f, "[ -f \"$NEW_BIN\" ] || rollback \"build failed (see $UPGRADE_DIR)\"\n");
-    /* A prebuilt binary was selftested before the swap; a source build can
-     * only be checked here, once it exists. */
-    if (selftest)
-      fprintf(f, "\"$NEW_BIN\" -selftest >/dev/null 2>&1 || rollback \"new build failed its selftest\"\n");
-  }
-
-  /* Atomic same-directory rename into place; <exe> was already renamed to
-   * <exe>.prev, which we keep for the run's rollback window. */
-  fprintf(f, "mv -f \"$NEW_BIN\" \"%s\" || rollback \"could not install new binary\"\n", exe);
-  fprintf(f, "chmod 700 \"%s\"\n", exe);
+  /* Atomic same-directory rename into place; <exe> was copied to <exe>.prev
+   * by the commit (and stays in place until this mv), kept for the run's
+   * rollback window. */
+  fprintf(f, "mv -f \"$NEW_BIN\" \"$EXE\" || rollback \"could not install new binary\"\n");
+  fprintf(f, "chmod 700 \"$EXE\"\n");
   fprintf(f, "rm -f \"%s\"\n", HUB_PID_FILE);
-  fprintf(f, "rm -rf \"$UPGRADE_DIR\" \"%s\" 2>/dev/null\n", archive);
   /* From here the failback decides.  The marker stays either way, so a restored
    * build reports why on its first link. */
   fprintf(f, "rm -rf " STAGE_DIR " 2>/dev/null\n");
   fprintf(f, "./" FAILBACK_FILE " phase started $$\n");
-  fprintf(f, "\"%s\" </dev/null >/dev/null 2>&1\n", exe);
+  fprintf(f, "\"$EXE\" </dev/null >/dev/null 2>&1\n");
   fprintf(f, "wait\n");
   fprintf(f, "%s\n", SELF_RM);
   fprintf(f, "exit 0\n");
 
   (void)fchmod(fileno(f), 0700);
-  if (fclose(f) != 0 || rename(HUB_UPGRADE_SCRIPT ".tmp", HUB_UPGRADE_SCRIPT) != 0) {
+  bool synced = fflush(f) == 0 && fsync(fileno(f)) == 0;
+  if (fclose(f) != 0 || !synced || rename(HUB_UPGRADE_SCRIPT ".tmp", HUB_UPGRADE_SCRIPT) != 0) {
     remove(HUB_UPGRADE_SCRIPT ".tmp");
     return false;
   }
@@ -2599,107 +2752,16 @@ bool hub_update_commit(hub_state_t *state, const char *upgrade_id,
     *err = why[0] ? why : "cannot take this version";
     return false;
   }
-  /* The driving hub names the release tree ROOT; the variant picks the
-   * subtree.  That is what lets one run leave each node on its own kind of
-   * build — and lets an admin move a hub from the C build to the Rust one. */
-  const char *root = effective_root(NULL);
-  if (strlen(root) >= 512 || strpbrk(root, ";|&`$ \t\r\n")) {
-    *err = "rejected malformed manifest base";
-    return false;
-  }
-  char tree[600];
-  if (usnprintf(tree, sizeof(tree), "%s/%s", root, want_variant) >=
-      (int)sizeof(tree)) {
-    *err = "manifest base too long";
-    return false;
-  }
-
   hub_log_info("[UPGRADE] Commit %s: %s -> %s (variant %s)\n", upgrade_id,
           HUB_VERSION, target_ver, want_variant);
 
-  hub_manifest_row_t row;
-  memset(&row, 0, sizeof(row));
-  char archive[256] = "";
-  bool staged = stage_ready_for(upgrade_id, target_ver);
-  if (staged) {
-    usnprintf(row.kind, sizeof(row.kind), "staged");
-    hub_log_info("[UPGRADE] Using the build staged for %s\n", target_ver);
-  } else {
-  hub_update_stage_clear();
-  const char *verr = NULL;
-  char *manifest = fetch_verified_manifest(tree, &verr);
-  if (!manifest) {
-    *err = verr ? verr : "manifest fetch failed";
+  /* Only a staged build goes in (review UP-6): the caller has the stage
+   * child get one ready first, so the event loop never downloads or tests. */
+  if (!stage_ready_for(upgrade_id, target_ver, want_variant)) {
+    *err = "no build is staged for this commit";
     return false;
   }
-
-  static char pick_why[320];
-  hub_manifest_row_t cands[MANIFEST_CANDIDATES_MAX];
-  g_select_variant = want_variant;
-  int nc = manifest_candidates(manifest, target_ver, cands, MANIFEST_CANDIDATES_MAX, pick_why,
-                               sizeof(pick_why));
-  g_select_variant = NULL;
-  free(manifest);
-  if (nc <= 0) {
-    *err = pick_why[0] ? pick_why : "no usable artifact";
-    return false;
-  }
-  /* A target older than MESH_MIN_VERSION would be refused by every peer and bot. */
-  if (hub_update_version_cmp(target_ver, MESH_MIN_VERSION) < 0) {
-    *err = "target predates " MESH_MIN_VERSION ", the oldest the mesh links with";
-    return false;
-  }
-
-  /* Every candidate in turn, best first (gnu, static, src: plan
-   * docs/plans/2026-11-20_artifact_choice_plan.md §2): the first whose
-   * download, hash and -selftest pass is the one.  A source build is checked
-   * by the script. */
-  static char last_err[400];
-  bool have = false;
-  for (int ci = 0; ci < nc && !have; ci++) {
-    row = cands[ci];
-    const char *slash = strrchr(row.url, '/');
-    if (!sanitize_filename(slash ? slash + 1 : "irchub.tar.gz", archive,
-                           sizeof(archive))) {
-      *err = "artifact filename in manifest is not acceptable";
-      return false;
-    }
-    /* Every release artifact is named "<product>-…tar.gz" (see the releases
-     * repo README).  A base override that names the OTHER product's tree would
-     * otherwise hand this daemon the wrong binary and install it over itself —
-     * fail closed here instead, where nothing has been downloaded yet. */
-    if (strncmp(archive, "irchub-", 7) != 0) {
-      *err = "manifest artifact is not a irchub release";
-      return false;
-    }
-    hub_log_info("[UPGRADE] Fetching the %s artifact %s\n", row_label(&row), archive);
-    const char *no = NULL;
-    static char st_err[320];
-    if (!download_file(row.url, archive)) {
-      no = "artifact download failed";
-    } else if (!verify_sha256(archive, row.hash)) {
-      no = "artifact SHA-256 mismatch";
-    } else if (strcasecmp(row.kind, "bin") == 0) {
-      /* Run the NEW binary's -selftest before anything is swapped: CPU,
-       * libraries and this very config, checked by the build that would have
-       * to run on them. */
-      if (!staged_selftest(archive, st_err, sizeof(st_err))) no = st_err;
-      else hub_log_info("[UPGRADE] Staged %s (%s) passed its selftest\n", target_ver, row_label(&row));
-    }
-    if (!no) {
-      have = true;
-      break;
-    }
-    remove(archive);
-    usnprintf(last_err, sizeof(last_err), "the %s build: %s", row_label(&row), no);
-    if (ci + 1 < nc)
-      hub_log_warning("[UPGRADE] %s; trying the %s build\n", last_err, row_label(&cands[ci + 1]));
-  }
-  if (!have) {
-    *err = last_err;
-    return false;
-  }
-  }
+  hub_log_info("[UPGRADE] Using the build staged for %s\n", target_ver);
 
   /* End the previous upgrade's failback before laying down anything of this
    * one.  Its loop may be inside finish(), which edits cron for a second or
@@ -2714,7 +2776,6 @@ bool hub_update_commit(hub_state_t *state, const char *upgrade_id,
   unsigned long saves = hub_config_saves();
   hub_config_write(state);
   if (hub_config_saves() == saves) {
-    if (archive[0]) remove(archive);
     *err = "could not save the config before the swap";
     return false;
   }
@@ -2724,12 +2785,10 @@ bool hub_update_commit(hub_state_t *state, const char *upgrade_id,
                HUB_UPGRADE_PREV_SUFFIX) >= (int)sizeof(prev_cfg) ||
       usnprintf(prev_exe, sizeof(prev_exe), "%s%s", state->executable_path,
                HUB_UPGRADE_PREV_SUFFIX) >= (int)sizeof(prev_exe)) {
-    remove(archive);
     *err = "path too long for rollback snapshot";
     return false;
   }
   if (!copy_file(HUB_CONFIG_FILE, prev_cfg, 0600)) {
-    remove(archive);
     *err = "could not snapshot config for rollback";
     return false;
   }
@@ -2739,22 +2798,20 @@ bool hub_update_commit(hub_state_t *state, const char *upgrade_id,
       rename(prev_tmp, prev_exe) != 0) {
     remove(prev_tmp);
     remove(prev_cfg);
-    remove(archive);
     *err = "could not retain previous binary";
     return false;
   }
   /* From here a failure is the script's to handle: it restores <exe>.prev and
    * restarts the old build rather than leaving this hub with no binary. */
   if (!hub_upgrade_marker_write(upgrade_id, target_ver, want_variant) ||
-      !write_upgrade_script(state, row.kind, archive, true) ||
+      !write_upgrade_script(state) ||
       !failback_stage(state->executable_path, upgrade_id,
-                      strcasecmp(row.kind, "src") != 0, HUB_CONFIG_FILE,
+                      true, HUB_CONFIG_FILE,
                       HUB_PID_FILE, HUB_UPGRADE_SCRIPT, "no peer link")) {
     failback_clear();
     remove(HUB_UPGRADE_MARKER_FILE);
     remove(prev_exe);
     remove(prev_cfg);
-    remove(archive);
     *err = "could not stage the upgrade script";
     return false;
   }
@@ -2770,9 +2827,11 @@ bool hub_update_commit(hub_state_t *state, const char *upgrade_id,
   execl("./" HUB_UPGRADE_SCRIPT, "./" HUB_UPGRADE_SCRIPT, (char *)NULL);
   /* exec failed: <exe> was never moved.  The sockets are already gone, so
    * exiting is all that is left. */
-  hub_log_info("[UPGRADE] Could not run " HUB_UPGRADE_SCRIPT ": %s\n", strerror(errno));
+  /* The log fd is closed by now: stderr is what is left (UP-13). */
+  fprintf(stderr, "[UPGRADE] Could not run " HUB_UPGRADE_SCRIPT ": %s\n", strerror(errno));
   failback_clear();
   remove(prev_exe);
+  remove(prev_cfg); /* holds the hub key: no leftover snapshot */
   remove(HUB_UPGRADE_MARKER_FILE);
   exit(1);
 }
@@ -2786,15 +2845,23 @@ bool hub_update_commit(hub_state_t *state, const char *upgrade_id,
  * the node itself picks the artifact when it commits.  Returns the highest
  * version `cur_ver` may take right now on the way to `target_ver`. */
 /* Does this release have something this host can install: a build for its arch and
- * libc, or source?  An unreadable manifest says nothing either way, so it passes. */
+ * libc, or source?  An unreadable manifest says nothing either way, so it passes.
+ * UP-18: the variant comes from a bot or peer report, so as in
+ * hub_update_next_step only the two build names are a path segment (anything
+ * else is the host's own); a root that could split a URL or a shell word, as
+ * release_tree refuses it, has no build.  arch/libc match case-blind, as
+ * row_fits_host does. */
 bool hub_update_has_build(const char *root, const char *variant, const char *ver, const char *arch,
                           const char *libc) {
-  char base[512], tree[600];
-  usnprintf(base, sizeof(base), "%s", root && root[0] ? root : effective_root(NULL));
-  if (usnprintf(tree, sizeof(tree), "%s/%s", base, variant) >= (int)sizeof(tree)) return true;
+  char tree[600];
+  const char *base = effective_root(root);
+  if (strlen(base) >= 512 || strpbrk(base, ";|&`$ \t\r\n")) return false;
+  const char *var = (variant && (strcmp(variant, "c") == 0 || strcmp(variant, "rs") == 0))
+                        ? variant : hub_update_host_variant();
+  if (usnprintf(tree, sizeof(tree), "%s/%s", base, var) >= (int)sizeof(tree)) return true;
   const char *verr = NULL;
   g_fetch_quick = HUB_UPDATE_QUICK_TIMEOUT;
-  char *manifest = fetch_verified_manifest(tree, &verr);
+  char *manifest = fetch_manifest_cached(tree, &verr);
   g_fetch_quick = 0;
   if (!manifest) return true;
   bool found = false;
@@ -2807,7 +2874,8 @@ bool hub_update_has_build(const char *root, const char *variant, const char *ver
                                  hash, deps, kind, a, l) < 5)
       continue;
     if (!version_eq(v, ver)) continue;
-    if ((!strcmp(a, "any") || !strcmp(a, arch)) && (!strcmp(l, "any") || !strcmp(l, libc))) found = true;
+    if ((!strcmp(a, "any") || !strcasecmp(a, arch)) && (!strcmp(l, "any") || !strcasecmp(l, libc)))
+      found = true;
   }
   free(manifest);
   return found;
@@ -2826,14 +2894,19 @@ bool hub_update_next_step(const char *root, const char *variant,
 
   char tree[600];
   root = effective_root(root);
-  const char *var = (variant && variant[0]) ? variant : hub_update_host_variant();
+  /* HL4-4: the variant may come from a peer or bot announcement: only the two
+   * build names are ever a path segment. */
+  const char *var = (variant && (strcmp(variant, "c") == 0 || strcmp(variant, "rs") == 0))
+                        ? variant : hub_update_host_variant();
   if (usnprintf(tree, sizeof(tree), "%s/%s", root, var) >= (int)sizeof(tree)) {
     usnprintf(reason, reason_size, "release base URL too long");
     return false;
   }
 
   const char *verr = NULL;
-  char *manifest = fetch_verified_manifest(tree, &verr);
+  g_fetch_quick = HUB_UPDATE_QUICK_TIMEOUT;
+  char *manifest = fetch_manifest_cached(tree, &verr);
+  g_fetch_quick = 0;
   if (!manifest) {
     usnprintf(reason, reason_size, "%s", verr ? verr : "manifest fetch failed");
     return false;
@@ -2970,8 +3043,16 @@ void hub_update_stage_start(const char *exe, const char *id, const char *ver, co
   (void)exe; (void)id; (void)ver; (void)variant;
 }
 void hub_update_stage_clear(void) {}
+int hub_update_stage_state(const char *id, const char *ver, const char *variant, char *code,
+                           size_t code_size, char *note, size_t note_size) {
+  (void)id; (void)ver; (void)variant;
+  usnprintf(code, code_size, "%s", "build");
+  usnprintf(note, note_size, "%s", "hub built without curl support");
+  return -1;
+}
 void hub_update_stage_unsaid(void) {}
-int hub_update_stage_main(const char *ver, const char *variant) {
+int hub_update_stage_main(const char *ver, const char *variant, const char *work) {
+  (void)work;
   (void)ver; (void)variant;
   return 1;
 }

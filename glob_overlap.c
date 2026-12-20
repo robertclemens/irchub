@@ -73,19 +73,35 @@ static bool hm_split(const char *m, char nick[], char user[], char host[]) {
   return true;
 }
 
-/* Host pattern kind: 'i' address, 'n' name, 'a' wildcards only (either). */
+/* Host pattern kind: 'i' address, 'n' name, 'a' unknown (either).  Digits and
+ * wildcards alone make an address only in dotted shape -- a digit first and a
+ * dot somewhere ("149.76.*.*") and no label mixes a wildcard with digits
+ * ("1*.*", "12*" match "123-45-67-89.dyn.isp.net", so they stay 'a'); "*1*",
+ * "*.5*" or "2?" also match names ("host1.example.com"), so they stay 'a' and
+ * overlap both. */
 static char host_kind(const char *h) {
-  bool digit = false, other = false;
+  bool digit = false, other = false, dot = false, mixed = false;
+  bool ldigit = false, lwild = false; /* this label holds a digit / a wildcard */
+  const char *h0 = h;
   for (; *h; h++) {
     unsigned char c = (unsigned char)*h;
     if (c == ':')
       return 'i';
-    if (c >= '0' && c <= '9')
-      digit = true;
-    else if (c != '.' && c != '*' && c != '?')
+    if (c >= '0' && c <= '9') {
+      digit = ldigit = true;
+    } else if (c == '.') {
+      dot = true;
+      ldigit = lwild = false;
+    } else if (c == '*' || c == '?') {
+      lwild = true;
+    } else {
       other = true;
+    }
+    if (ldigit && lwild)
+      mixed = true;
   }
-  return other ? 'n' : digit ? 'i' : 'a';
+  return other ? 'n'
+         : (digit && dot && !mixed && h0[0] >= '0' && h0[0] <= '9') ? 'i' : 'a';
 }
 
 bool hostmask_overlap(const char *a, const char *b) {

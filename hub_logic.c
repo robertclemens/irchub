@@ -52,7 +52,7 @@ typedef struct {
 } rebalance_t;
 static rebalance_t g_rebal;
 static bool rebalance_off_first(const hub_state_t *state, const char *uuid, char *cur, size_t ccap,
-                                char *first, size_t fcap);
+                                char *first, size_t fcap, bool *up_out);
 static int cfg_resync_flood(hub_state_t *state, hub_client_t *skip, const char *payload);
 static void process_peer_cfg_resync(hub_state_t *state, hub_client_t *peer, const char *payload);
 static void process_sync_digest(hub_state_t *state, hub_client_t *peer, const char *payload);
@@ -86,15 +86,24 @@ static void cfg_push_lost(hub_client_t *c, const queued_msg_t *m) {
   g_cfg_owed = true;
 }
 
+/* Owe one bot a config push on the next flush (its text changed for a
+ * reason only it sees: 2.5.7 I| -- a new IRC source, an FCrDNS answer).
+ * Unchanged text is still skipped by the hash check. */
+void hub_bot_config_owe(hub_client_t *c) {
+  if (!c || c->type != CLIENT_BOT || !c->authenticated) return;
+  c->cfg_owed = true;
+  g_cfg_owed = true;
+}
+
 /* The queued config frame went to the socket: the bot will hold its text. */
 static void cfg_frame_written(hub_client_t *c) {
-  if (!c->cfg_queued || !c->cfg_next) return;
+  if (!c->cfg_writing) return;
   if (c->cfg_base) {
     secure_wipe(c->cfg_base, c->cfg_base_len);
     free(c->cfg_base);
   }
-  c->cfg_base = c->cfg_next;
-  c->cfg_base_len = c->cfg_next_len;
+  c->cfg_base = c->cfg_writing;
+  c->cfg_base_len = c->cfg_writing_len;
   unsigned int olen = 0;
   if (EVP_Digest(c->cfg_base, c->cfg_base_len, c->cfg_base_hash, &olen, EVP_sha256(), NULL) != 1 ||
       olen != 32) {
@@ -104,9 +113,9 @@ static void cfg_frame_written(hub_client_t *c) {
     c->cfg_base = NULL;
     c->cfg_base_len = 0;
   }
-  c->cfg_next = NULL;
-  c->cfg_next_len = 0;
-  c->cfg_queued = false;
+  c->cfg_writing = NULL;
+  c->cfg_writing_len = 0;
+
 }
 
 void hub_cfg_delta_release(hub_client_t *c) {
@@ -118,6 +127,12 @@ void hub_cfg_delta_release(hub_client_t *c) {
   if (c->cfg_next) {
     secure_wipe(c->cfg_next, c->cfg_next_len);
     free(c->cfg_next);
+  }
+  if (c->cfg_writing) {
+    secure_wipe(c->cfg_writing, c->cfg_writing_len);
+    free(c->cfg_writing);
+    c->cfg_writing = NULL;
+    c->cfg_writing_len = 0;
   }
   c->cfg_base = c->cfg_next = NULL;
   c->cfg_base_len = c->cfg_next_len = 0;
@@ -238,6 +253,40 @@ static void queued_msg_replace_payload(queued_msg_t *dst, queued_msg_t *src) {
   free(src);
 }
 
+/* Drop the oldest queued message of lane `vl` (HL1-4).  `li` is the lane the
+ * overflow came from, for the log line.  false = that lane was empty. */
+static bool peer_drop_oldest(hub_client_t *peer, int vl, int li, queued_msg_t *keep) {
+  queue_lane_t *lane = &peer->out_lanes[vl];
+  queued_msg_t *prev = keep && lane->head == keep ? keep : NULL;
+  queued_msg_t *old = prev ? prev->next : lane->head;
+  if (!old) return false;
+  if (prev) prev->next = old->next;
+  else lane->head = old->next;
+  if (old == lane->tail) lane->tail = prev;
+  lane->count--;
+  lane->bytes        -= old->payload_len;
+  peer->out_total_bytes -= old->payload_len;
+  time_t now = time(NULL);
+  peer->overflow_at = now; /* 2.5.7: OVERFLOW_STALL_TIMEOUT */
+  if (now - peer->drop_logged >= QUEUE_DROP_LOG_EVERY) {
+    if (peer->drop_unlogged > 0)
+      hub_log_warning("[MESH] queue %s lane full — dropping oldest (peer fd=%d); "
+                      "%d more dropped in the last %ds\n",
+                      li == LANE_DELTA ? "DELTA" : "BULK", peer->fd,
+                      peer->drop_unlogged, (int)(now - peer->drop_logged));
+    else
+      hub_log_warning("[MESH] queue %s lane full — dropping oldest (peer fd=%d)\n",
+                      li == LANE_DELTA ? "DELTA" : "BULK", peer->fd);
+    peer->drop_logged = now;
+    peer->drop_unlogged = 0;
+  } else {
+    peer->drop_unlogged++;
+  }
+  cfg_push_lost(peer, old);
+  queued_msg_free(old);
+  return true;
+}
+
 bool peer_enqueue(hub_client_t *peer, queued_msg_t *m) {
   if (!peer || !m) return false;
   if (peer->fd < 0) { queued_msg_free(m); return false; }
@@ -256,6 +305,15 @@ bool peer_enqueue(hub_client_t *peer, queued_msg_t *m) {
           strcmp(cur->coalesce_key, m->coalesce_key) == 0) {
         int old_bytes = cur->payload_len;
         int new_bytes = m->payload_len;
+        if (li != LANE_URGENT && new_bytes + peer->out_lanes[LANE_URGENT].bytes <= MAX_QUEUED_BYTES_PER_PEER) {
+          int victims[] = { li, LANE_BULK, LANE_DELTA };
+          for (int v = 0; v < 3 && peer->out_total_bytes - old_bytes + new_bytes > MAX_QUEUED_BYTES_PER_PEER; )
+            if (!peer_drop_oldest(peer, victims[v], li, cur)) v++;
+        }
+        if (peer->out_total_bytes - old_bytes + new_bytes > MAX_QUEUED_BYTES_PER_PEER) {
+          queued_msg_free(m);
+          return false;
+        }
         queued_msg_replace_payload(cur, m);
         lane->bytes        += (new_bytes - old_bytes);
         peer->out_total_bytes += (new_bytes - old_bytes);
@@ -274,36 +332,25 @@ bool peer_enqueue(hub_client_t *peer, queued_msg_t *m) {
       queued_msg_free(m);
       return false;
     }
-    /* Drop oldest in this lane to make room.  For DELTA we lose one update
+    /* Drop oldest messages to make room.  For DELTA we lose one update
      * (the next anti-entropy will reconcile); for BULK we lose a full sync
-     * (next anti-entropy fires within MESH_ANTI_ENTROPY_INTERVAL). */
-    queued_msg_t *old = lane->head;
-    if (old) {
-      lane->head = old->next;
-      if (!lane->head) lane->tail = NULL;
-      lane->count--;
-      lane->bytes        -= old->payload_len;
-      peer->out_total_bytes -= old->payload_len;
-      time_t now = time(NULL);
-      if (now - peer->drop_logged >= QUEUE_DROP_LOG_EVERY) {
-        if (peer->drop_unlogged > 0)
-          hub_log_warning("[MESH] queue %s lane full — dropping oldest (peer fd=%d); "
-                          "%d more dropped in the last %ds\n",
-                          li == LANE_DELTA ? "DELTA" : "BULK", peer->fd,
-                          peer->drop_unlogged, (int)(now - peer->drop_logged));
-        else
-          hub_log_warning("[MESH] queue %s lane full — dropping oldest (peer fd=%d)\n",
-                          li == LANE_DELTA ? "DELTA" : "BULK", peer->fd);
-        peer->drop_logged = now;
-        peer->drop_unlogged = 0;
-      } else {
-        peer->drop_unlogged++;
-      }
-      cfg_push_lost(peer, old);
-      queued_msg_free(old);
+     * (next anti-entropy fires within MESH_ANTI_ENTROPY_INTERVAL).  The
+     * lane's own entry count is bounded first; the byte cap is a hard bound
+     * on the peer total: this lane, then BULK, then DELTA give way (never
+     * URGENT) until the new message fits.  A lone message with nothing
+     * left to drop is still queued (it is bounded by the frame size). */
+    if (lane->count >= MAX_QUEUE_PER_LANE) peer_drop_oldest(peer, li, li, NULL);
+    static const int victims[] = { -1, LANE_BULK, LANE_DELTA };
+    for (int v = 0; peer->out_total_bytes + m->payload_len > MAX_QUEUED_BYTES_PER_PEER && v < 3; ) {
+      int vl = victims[v] < 0 ? li : victims[v];
+      if (vl == LANE_URGENT || !peer_drop_oldest(peer, vl, li, NULL)) v++;
     }
   }
 
+  if (peer->out_total_bytes + m->payload_len > MAX_QUEUED_BYTES_PER_PEER) {
+    queued_msg_free(m);
+    return false;
+  }
   /* Append.  Output waiting where none was: the write-stall clock starts. */
   if (!peer_has_pending_writes(peer)) peer->write_wait_since = time(NULL);
   m->next = NULL;
@@ -326,7 +373,7 @@ bool peer_has_pending_writes(hub_client_t *peer) {
 }
 
 bool hub_client_has_buffered_frame(const hub_client_t *c) {
-  if (!c || c->fd <= 0 || !c->recv_buf || c->recv_len - c->recv_off < 4) return false;
+  if (!c || c->fd < 0 || !c->recv_buf || c->recv_len - c->recv_off < 4) return false;
   uint32_t net_len;
   memcpy(&net_len, c->recv_buf + c->recv_off, 4);
   int packet_len = (int)ntohl(net_len);
@@ -472,9 +519,11 @@ void peer_drain_writable(hub_state_t *state, hub_client_t *peer) {
     /* Clear the in-flight buffer so next iteration of main loop will see
      * peer_has_pending_writes()==false and the recv side will reap on EOF. */
     peer->writing_len = peer->writing_offset = 0;
+    peer->send_dead = true;  /* HL1-3: a part-sent frame breaks the stream; reap */
     return;
   }
   /* In-flight buffer fully sent; reset for reuse. */
+  cfg_frame_written(peer);
   peer->writing_len = peer->writing_offset = 0;
 
   /* Step 2: drain lanes in priority order until we run out of messages or
@@ -514,7 +563,13 @@ void peer_drain_writable(hub_state_t *state, hub_client_t *peer) {
       }
       g_hub_stats.tx_frames[m->cmd]++;
       g_hub_stats.tx_bytes[m->cmd] += (uint64_t)wire_len;
-      if (m->cfg_frame) cfg_frame_written(peer);
+      if (m->cfg_frame) {
+        peer->cfg_writing = peer->cfg_next;
+        peer->cfg_writing_len = peer->cfg_next_len;
+        peer->cfg_next = NULL;
+        peer->cfg_next_len = 0;
+        peer->cfg_queued = false;
+      }
       queued_msg_free(m);
       peer->writing_len    = wire_len;
       peer->writing_offset = 0;
@@ -535,8 +590,10 @@ void peer_drain_writable(hub_state_t *state, hub_client_t *peer) {
         hub_log_warning("[MESH] send error to %s (fd=%d): %s\n", peer->ip, peer->fd,
                 strerror(errno));
         peer->writing_len = peer->writing_offset = 0;
+        peer->send_dead = true;
         return;
       }
+      cfg_frame_written(peer);
       peer->writing_len = peer->writing_offset = 0;
     }
   }
@@ -588,7 +645,24 @@ void hub_link_offer(hub_state_t *state, hub_client_t *c, const char *peer_uuid) 
     c->link_dir_tx = 'H';
     c->link_dir_rx = 'B';
   }
-  peer_send_urgent(state, c, CMD_LINK_SEQ, "offer");
+  c->auth_at = time(NULL); /* 2.5.7 (HC-5): LINK_SEQ_DEADLINE runs from here */
+  if (!peer_send_urgent(state, c, CMD_LINK_SEQ, "offer")) c->send_dead = true;
+}
+
+/* 2.5.7 (HC-5): a bot or peer link LINK_SEQ_DEADLINE after authentication
+ * that has not both seen the other side's "offer" and its "go" for ours is
+ * overdue: logged here, dropped by the caller (a stripped offer or go would
+ * leave it unsequenced).  Frames before that stay legal. */
+bool hub_link_seq_overdue(hub_state_t *state, hub_client_t *c, time_t now) {
+  if (!c->authenticated || c->internal || c->auth_at <= 0) return false;
+  if (c->type != CLIENT_BOT && c->type != CLIENT_HUB) return false;
+  if (c->link_offered && c->link_rx_seq) return false;
+  if (now - c->auth_at < LINK_SEQ_DEADLINE) return false;
+  hub_log_warning("[HUB] %s did not finish the sequenced link framing in %d s (its offer "
+                  "%s, its go %s): dropping the link\n", hub_who_client(state, c),
+                  LINK_SEQ_DEADLINE, c->link_offered ? "seen" : "missing",
+                  c->link_rx_seq ? "seen" : "missing");
+  return true;
 }
 
 /* Review 6: CMD_LINK_SEQ from the other end.  Its "offer" is answered with
@@ -598,8 +672,8 @@ static void link_seq_recv(hub_state_t *state, hub_client_t *c, const char *what)
   if (strcmp(what, "offer") == 0 && !c->link_offered) {
     c->link_offered = true;
     if (!c->link_go_queued) {
-      c->link_go_queued = true;
-      peer_send_urgent(state, c, CMD_LINK_SEQ, "go");
+      if (peer_send_urgent(state, c, CMD_LINK_SEQ, "go")) c->link_go_queued = true;
+      else c->send_dead = true;  /* HL1-2: URGENT full: drop the link */
     }
   } else if (strcmp(what, "go") == 0 && c->link_offered && !c->link_rx_seq) {
     c->link_rx_seq = true;
@@ -706,6 +780,7 @@ static void process_peer_upgrade_commit(hub_state_t *state, hub_client_t *peer,
                                         const char *payload);
 static void process_peer_upgrade_abort(hub_state_t *state, hub_client_t *peer,
                                        const char *payload);
+static void hub_upgrade_commit_wait_tick(hub_state_t *state);
 static void hub_upgrade_note_presence(hub_state_t *state, const char *uuid,
                                       const char *version,
                                       const char *variant);
@@ -727,10 +802,17 @@ static void hub_request_sync_from_peers(hub_state_t *state);
 static void process_peer_upgrade_forget(hub_state_t *state, hub_client_t *peer,
                                         const char *payload);
 static bool hub_config_frozen(const hub_state_t *state);
+static chan_elect_t *ce_find(hub_state_t *state, const char *id);
 static bool hub_admin_cmd_mutates_config(int cmd);
 
 // OP Request Forwarding Forward Decls
 static void generate_request_id(char *out_id, size_t len);
+/* bot-wide floods (BF-3), defined with CMD_CFG_RESYNC */
+static bool flood_src_ok(const char *s);
+static int flood_fields(const char *p);
+static void flood_sweep(hub_state_t *state, time_t now);
+static int flood_relay(hub_state_t *state, hub_client_t *skip, uint8_t cmd, const char *payload);
+static int flood_clear_local(hub_state_t *state, const char *uuid, const char *src);
 static bool op_forward_seen_check_and_add(hub_state_t *state,
                                            const char *request_id);
 
@@ -824,18 +906,22 @@ bool hub_broadcast_purge(hub_state_t *state, time_t cutoff) {
   return true;
 }
 
-// Check if this hub should initiate scheduled purges (leader election)
-// Strategy: The hub with the lexicographically smallest UUID leads
+/* Whether this hub runs the scheduled purge: the smallest uuid of the hubs
+ * it can reach leads.  HL1-9 (review 2026-12-13): every hub the mesh map
+ * holds (presence v2, dropped once unreachable), not only the direct peers,
+ * so on a chain or ring one hub leads, not each local minimum.  A linked
+ * peer not yet in the map counts too.  A hub that still elects by its
+ * direct peers can only add a duplicate purge, which is idempotent. */
 bool hub_should_initiate_scheduled_purge(hub_state_t *state) {
+  for (int i = 0; i < state->mesh_hub_count; i++)
+    if (state->mesh_hubs[i].uuid[0] && strcmp(state->mesh_hubs[i].uuid, state->hub_uuid) < 0)
+      return false;
   for (int i = 0; i < state->client_count; i++) {
-    if (state->clients[i]->type == CLIENT_HUB && state->clients[i]->authenticated) {
-      // If any peer has a UUID less than ours, they should lead
-      if (strcmp(state->clients[i]->id, state->hub_uuid) < 0) {
-        return false;
-      }
-    }
+    const hub_client_t *c = state->clients[i];
+    if (c->type != CLIENT_HUB || !c->authenticated) continue;
+    const char *cu = upgrade_peer_uuid(state, c);
+    if (cu[0] && strcmp(cu, state->hub_uuid) < 0) return false;
   }
-  // Either no peers, or we have the smallest UUID
   return true;
 }
 
@@ -1450,7 +1536,7 @@ static bool load_revoked_pub(hub_state_t *state, const char *uuid, unsigned char
 static void retire_ack_apply(hub_state_t *state, hub_client_t *client, const char *payload) {
   bool wiped = payload && payload[0] == '1';
   char line[RV_LINE_MAX];
-  if (hub_revoke_mark_wiped(state, client->id, time(NULL), line, sizeof(line)))
+  if (wiped && hub_revoke_mark_wiped(state, client->id, time(NULL), line, sizeof(line)))
     hub_broadcast_sync_to_peers(state, line, -1);
   if (wiped)
     hub_log_info("[REVOKE] Revoked %s wiped its config and is exiting\n",
@@ -1478,6 +1564,7 @@ int hub_retire_revoked_bots(hub_state_t *state) {
     }
     c->retiring = true;
     c->retire_sent = now;
+    hub_pool_order_touch();
     hub_log_info("[REVOKE] Deleted %s is connected here: told to wipe its config\n",
                  hub_who_client(state, c));
     n++;
@@ -1487,6 +1574,7 @@ int hub_retire_revoked_bots(hub_state_t *state) {
   for (int i = 0; i < state->roster_count;) {
     if (hub_revoke_find(state, state->roster[i].bot_uuid)) {
       state->roster[i] = state->roster[--state->roster_count];
+      hub_pool_order_touch(); /* HP-3 */
       state->tree_dirty = true;
       continue;
     }
@@ -1591,12 +1679,30 @@ bool handle_bot_authentication(hub_state_t *state, hub_client_t *client,
     return false;
   }
 
-  // PHASE 1: Receive UUID (plaintext)
+  // PHASE 1: Receive UUID (plaintext): the legacy uuid frame, or 2.5.7
+  // (HC-1) uuid(36) || nonce(32), whose first 36 bytes must be uuid-shaped.
   if (!client->authenticated && client->bot_auth_state == BOT_AUTH_IDLE) {
-    if (packet_len < 1 || packet_len > 63) return false;
+    secure_wipe(client->bot_nonce, sizeof(client->bot_nonce));
+    client->bot_auth_v2 = false;
     char uuid[64];
-    memcpy(uuid, data, (size_t)packet_len);
-    uuid[packet_len] = '\0';
+    if (packet_len == BOT_AUTH_V2_FRAME_LEN) {
+      for (int i = 0; i < BOT_UUID_TEXT_LEN; i++) {
+        char ch = (char)data[i];
+        if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') ||
+              (ch >= 'A' && ch <= 'F') || ch == '-')) {
+          hub_log_warning("[HUB] Malformed v2 bot hello from %s — dropping\n", client->ip);
+          return false;
+        }
+      }
+      memcpy(uuid, data, BOT_UUID_TEXT_LEN);
+      uuid[BOT_UUID_TEXT_LEN] = '\0';
+      memcpy(client->bot_nonce, data + BOT_UUID_TEXT_LEN, BOT_AUTH_NONCE_LEN);
+      client->bot_auth_v2 = true;
+    } else {
+      if (packet_len < 1 || packet_len > 63) return false;
+      memcpy(uuid, data, (size_t)packet_len);
+      uuid[packet_len] = '\0';
+    }
 
     /* The claimed UUID is raw pre-authentication input: logged as the bytes
      * that arrived (the log sanitizer escapes them), never through hub_who,
@@ -1650,20 +1756,29 @@ bool handle_bot_authentication(hub_state_t *state, hub_client_t *client,
      * Signature commits to the bot UUID, challenge, and ephemeral pubkey so
      * a MITM cannot substitute its own eph_pub (the bot would derive a
      * usable session key against the MITM, but the signature wouldn't
-     * verify under the legitimate hub's pubkey). */
+     * verify under the legitimate hub's pubkey).  2.5.7 (HC-1): to a bot
+     * that sent a nonce, the transcript is "irchub-hub-auth-v3|" and ends
+     * with that nonce, so a recorded hub answer never replays to the bot;
+     * the legacy frame gets "irchub-hub-auth-v2|" without one. */
     size_t uuid_len = strlen(uuid);
-    size_t tlen = strlen("irchub-hub-auth-v2|") + uuid_len + 1 + 32 + 32;
+    size_t tlen = 19 + uuid_len + 1 + 32 + 32 + (client->bot_auth_v2 ? BOT_AUTH_NONCE_LEN : 0);
     unsigned char *transcript = malloc(tlen);
     if (!transcript) {
       hub_log_error("[HUB] transcript alloc failed\n");
       return false;
     }
     size_t off = 0;
-    memcpy(transcript + off, "irchub-hub-auth-v2|", 19); off += 19;
+    memcpy(transcript + off,
+           client->bot_auth_v2 ? "irchub-hub-auth-v3|" : "irchub-hub-auth-v2|", 19);
+    off += 19;
     memcpy(transcript + off, uuid, uuid_len);            off += uuid_len;
     transcript[off++] = '|';
     memcpy(transcript + off, client->challenge, 32);     off += 32;
     memcpy(transcript + off, eph_pub, 32);               off += 32;
+    if (client->bot_auth_v2) {
+      memcpy(transcript + off, client->bot_nonce, BOT_AUTH_NONCE_LEN);
+      off += BOT_AUTH_NONCE_LEN;
+    }
 
     unsigned char hub_sig[ED25519_SIG_LEN];
     if (!hub_crypto_ed25519_sign(state->hub_ed25519_priv,
@@ -1694,7 +1809,8 @@ bool handle_bot_authentication(hub_state_t *state, hub_client_t *client,
     client->bot_auth_state = BOT_AUTH_CHALLENGE_SENT;
     client->last_seen = time(NULL);
 
-    hub_log_debug("[HUB] Sent v2 signed Curve25519 challenge to %s\n", hub_who(state, 'b', uuid));
+    hub_log_debug("[HUB] Sent v2 signed Curve25519 challenge to %s (%s)\n",
+                  hub_who(state, 'b', uuid), client->bot_auth_v2 ? "bot nonce" : "legacy frame");
     return true;
   }
 
@@ -1718,12 +1834,14 @@ bool handle_bot_authentication(hub_state_t *state, hub_client_t *client,
     hub_crypto_split_combined(bot_combined, bot_ed_pub, bot_x_pub);
 
     /* Domain-separated transcript: "irchub-bot-challenge-v1|UUID|" + eph_pub(32)
-     * + challenge(32).  Mirrors ed25519_sign_challenge() in hub_client.c. */
+     * + challenge(32); 2.5.7 (HC-1) to a bot that sent a nonce
+     * "irchub-bot-challenge-v2|UUID|" + eph_pub(32) + challenge(32) + nonce(32).
+     * Mirrors ed25519_sign_challenge() in hub_client.c. */
     {
       size_t uuid_len = strlen(client->id);
-      /* prefix = "irchub-bot-challenge-v1|" + uuid + "|" */
+      /* prefix = "irchub-bot-challenge-vN|" + uuid + "|" */
       size_t prefix_len = 24 + uuid_len + 1;
-      size_t msg_len = prefix_len + 32 + 32;
+      size_t msg_len = prefix_len + 32 + 32 + (client->bot_auth_v2 ? BOT_AUTH_NONCE_LEN : 0);
       unsigned char *msg = malloc(msg_len);
       if (!msg) {
         hub_log_error("[HUB] OOM building challenge transcript for %s\n",
@@ -1732,11 +1850,14 @@ bool handle_bot_authentication(hub_state_t *state, hub_client_t *client,
         return false;
       }
       size_t off = 0;
-      memcpy(msg + off, "irchub-bot-challenge-v1|", 24); off += 24;
+      memcpy(msg + off, client->bot_auth_v2 ? "irchub-bot-challenge-v2|"
+                                            : "irchub-bot-challenge-v1|", 24);
+      off += 24;
       memcpy(msg + off, client->id, uuid_len);           off += uuid_len;
       msg[off++] = '|';
       memcpy(msg + off, client->bot_eph_x25519_pub, 32); off += 32;
-      memcpy(msg + off, client->challenge, 32);
+      memcpy(msg + off, client->challenge, 32);          off += 32;
+      if (client->bot_auth_v2) memcpy(msg + off, client->bot_nonce, BOT_AUTH_NONCE_LEN);
 
       bool sig_ok = hub_crypto_ed25519_verify(bot_ed_pub, msg, msg_len, data);
       secure_wipe(msg, msg_len);
@@ -1757,14 +1878,25 @@ bool handle_bot_authentication(hub_state_t *state, hub_client_t *client,
       return false;
     }
 
+    /* v1: salt = challenge, info "irchub-bot-session-v1|UUID"; 2.5.7 (HC-1)
+     * v2: salt = challenge || nonce, info "irchub-bot-session-v2|UUID". */
     unsigned char info[96];
-    int info_len = usnprintf((char *)info, sizeof(info),
-                            "irchub-bot-session-v1|%s", client->id);
-    bool ok = hub_crypto_hkdf_sha256(shared, 32,
-                                     client->challenge, 32,
+    int info_len = usnprintf((char *)info, sizeof(info), "irchub-bot-session-v%d|%s",
+                             client->bot_auth_v2 ? 2 : 1, client->id);
+    unsigned char salt[32 + BOT_AUTH_NONCE_LEN];
+    size_t salt_len = 32;
+    memcpy(salt, client->challenge, 32);
+    if (client->bot_auth_v2) {
+      memcpy(salt + 32, client->bot_nonce, BOT_AUTH_NONCE_LEN);
+      salt_len += BOT_AUTH_NONCE_LEN;
+    }
+    bool ok = info_len > 0 && info_len < (int)sizeof(info) &&
+              hub_crypto_hkdf_sha256(shared, 32, salt, salt_len,
                                      info, (size_t)info_len,
                                      client->session_key, 32);
     secure_wipe(shared, 32);
+    secure_wipe(salt, sizeof(salt));
+    secure_wipe(client->bot_nonce, sizeof(client->bot_nonce)); /* key derived */
     secure_wipe(client->bot_eph_x25519_priv, 32);
     client->bot_eph_priv_set = false;
     secure_wipe(bot_combined, 64);
@@ -1810,9 +1942,19 @@ bool handle_bot_authentication(hub_state_t *state, hub_client_t *client,
       return true;
     }
 
+    /* D2: grow buffers to full size now that the bot is authenticated.
+     * HL1-6: before the old session is superseded, so an OOM here costs the
+     * new session only, not both. */
+    if (!hub_client_promote_buffers(client)) {
+      hub_log_error("[HUB] Buffer promotion OOM for %s — disconnecting\n",
+              hub_who_client(state, client));
+      return false;
+    }
+
     client->type = CLIENT_BOT;
     client->authenticated = true;
     client->bot_auth_state = BOT_AUTH_COMPLETE;
+    hub_pool_order_touch();
     client->last_seen = time(NULL);
     supersede_bot_sessions(state, client);
     hub_known_ip_note(state, client->ip);
@@ -1826,13 +1968,6 @@ bool handle_bot_authentication(hub_state_t *state, hub_client_t *client,
       if (hl) hub_bot_foreign_check(state, client, hl->value);
     }
 
-    /* D2: grow buffers to full size now that the bot is authenticated. */
-    if (!hub_client_promote_buffers(client)) {
-      hub_log_error("[HUB] Buffer promotion OOM for %s — disconnecting\n",
-              hub_who_client(state, client));
-      return false;
-    }
-
     hub_storage_update_entry(state, client->id, "seen", "", "", "", client->last_seen);
 
     /* A new bot joins the tree: gossip and push on the next tick instead of
@@ -1840,7 +1975,8 @@ bool handle_bot_authentication(hub_state_t *state, hub_client_t *client,
     hub_roster_mark_dirty(state, true);
     roster_evict_moved(state, client->id, state->hub_uuid, 0, 0);
 
-    hub_log_info("[HUB] %s authenticated (Curve25519)\n", hub_who_client(state, client));
+    hub_log_info("[HUB] %s authenticated (Curve25519, %s)\n", hub_who_client(state, client),
+                 client->bot_auth_v2 ? "bot nonce" : "legacy handshake");
     return true;
   }
 
@@ -1913,17 +2049,15 @@ static void hub_state_add_bot_memory(hub_state_t *state, const char *uuid,
   }
 }
 
-// FIXED: Added comprehensive bounds checking for CMD_ADMIN_LIST_PEERS
+/* The peer-topology snapshot every hub gossips:
+ * <connected>:<total>:<bots>:<bot_uuid_list>|<self>|<peer>,<peer>,...;
+ * Receivers read the counts and our own block only, so no block a peer
+ * reported is relayed on (review HL1-7: re-relayed blocks of dead hubs
+ * circulated between peers).  Every field goes whole or not at all. */
 void hub_broadcast_mesh_state(hub_state_t *state) {
   char *payload = malloc(MAX_BUFFER);
-  char *work_buf = malloc(MAX_BUFFER);
+  if (!payload) return;
 
-  if (!payload || !work_buf) {
-      free(payload);
-      free(work_buf);
-      return;
-  }
-  
   memset(payload, 0, MAX_BUFFER);
   int offset = 0;
   int written;
@@ -1937,7 +2071,7 @@ void hub_broadcast_mesh_state(hub_state_t *state) {
                      state->hub_uuid[0] ? state->hub_uuid : "-",
                      state->hub_friendly_name[0] ? state->hub_friendly_name : "-");
   if (written < 0 || written >= MAX_BUFFER - offset) {
-    free(payload); free(work_buf);
+    free(payload);
     return;
   }
   offset += written;
@@ -1948,7 +2082,7 @@ void hub_broadcast_mesh_state(hub_state_t *state) {
       if (state->clients[c]->type == CLIENT_HUB &&
           state->clients[c]->authenticated) {
         if (state->peers[i].fd == state->clients[c]->fd &&
-            state->peers[i].fd > 0) {
+            state->peers[i].fd >= 0) {
           is_up = 1;
           break;
         }
@@ -1972,47 +2106,6 @@ void hub_broadcast_mesh_state(hub_state_t *state) {
     payload[offset] = 0;
   }
 
-  // Aggregate gossip from peers
-  for (int i = 0; i < state->peer_count; i++) {
-    if (state->peers[i].connected && strlen(state->peers[i].last_gossip) > 0) {
-      char *body = strchr(state->peers[i].last_gossip, '|');
-      if (!body)
-        continue;
-
-      memset(work_buf, 0, MAX_BUFFER);
-      usnprintf(work_buf, MAX_BUFFER, "%.*s", MAX_BUFFER - 1, body + 1);
-
-      char *saveptr;
-      char *block = strtok_r(work_buf, ";", &saveptr);
-
-      while (block) {
-        char owner_chk[256];
-        if (usscanf(block, "%255[^|]", owner_chk) == 1) {
-          char my_sig[128];
-          hub_hostport_format(my_sig, sizeof(my_sig), state->bind_ip, state->port);
-
-          if (strcmp(owner_chk, my_sig) != 0) {
-            char search_sig[260];
-            usnprintf(search_sig, sizeof(search_sig), "%s|", owner_chk);
-
-            if (strstr(payload, search_sig) == NULL) {
-              int blk_len = (int)strlen(block);
-              if (offset + blk_len + 2 < MAX_BUFFER) {
-                // SECURITY FIX: Use memcpy instead of strcpy for bounded copy
-                memcpy(payload + offset, block, (size_t)blk_len);
-                payload[offset + blk_len] = '\0';
-                offset += blk_len;
-                payload[offset++] = ';';
-                payload[offset] = 0;
-              }
-            }
-          }
-        }
-        block = strtok_r(NULL, ";", &saveptr);
-      }
-    }
-  }
-
   int connected_peers = 0;
   for (int i = 0; i < state->peer_count; i++) {
     if (state->peers[i].connected)
@@ -2023,17 +2116,20 @@ void hub_broadcast_mesh_state(hub_state_t *state) {
   char bot_uuid_list[MAX_BUFFER];
   int uuid_offset = 0;
   bot_uuid_list[0] = '\0';
+  /* room for the list: the frame cap less our blocks and "<n>:<n>:<n>:|" */
+  int list_budget = (MAX_BUFFER - 100) - offset - 40;
+  if (list_budget > MAX_BUFFER - 1) list_budget = MAX_BUFFER - 1;
 
   for (int i = 0; i < state->client_count; i++) {
     if (state->clients[i]->type == CLIENT_BOT &&
         state->clients[i]->authenticated) {
       active_bots++;
-      // Add bot UUID to list
-      if (uuid_offset > 0 && uuid_offset < MAX_BUFFER - 2) {
-        bot_uuid_list[uuid_offset++] = ',';
-      }
+      /* a whole uuid (and its comma) or none: the packet stays under
+       * MAX_BUFFER - 100 with nothing cut */
       int uuid_len = (int)strlen(state->clients[i]->id);
-      if (uuid_offset + uuid_len < MAX_BUFFER - 1) {
+      int need = uuid_len + (uuid_offset > 0 ? 1 : 0);
+      if (uuid_offset + need <= list_budget) {
+        if (uuid_offset > 0) bot_uuid_list[uuid_offset++] = ',';
         memcpy(bot_uuid_list + uuid_offset, state->clients[i]->id, (size_t)uuid_len);
         uuid_offset += uuid_len;
         bot_uuid_list[uuid_offset] = '\0';
@@ -2046,15 +2142,9 @@ void hub_broadcast_mesh_state(hub_state_t *state) {
   written = usnprintf(final_packet, sizeof(final_packet), "%d:%d:%d:%s|%s",
                      connected_peers, state->peer_count, active_bots,
                      bot_uuid_list[0] ? bot_uuid_list : "-", payload);
-  if (written < 0 || written >= (int)sizeof(final_packet)) {
-    free(payload); free(work_buf);
-    return;
-  }
-
-  int payload_len = (int)strlen(final_packet);
-  if (payload_len > MAX_BUFFER - 100) {
-    payload_len = MAX_BUFFER - 100;
-  }
+  free(payload);
+  if (written < 0 || written > MAX_BUFFER - 100) return; /* never sent cut */
+  int payload_len = written;
 
   /* Mesh-state gossip is best-effort and goes through the BULK lane.  A
    * single coalesce key per (origin_hub_uuid, "mesh") collapses repeated
@@ -2075,8 +2165,6 @@ void hub_broadcast_mesh_state(hub_state_t *state) {
       peer_enqueue(c, m);
     }
   }
-  free(payload);
-  free(work_buf);
 }
 
 static void process_mesh_state(hub_state_t *state, hub_client_t *c,
@@ -2088,14 +2176,6 @@ static void process_mesh_state(hub_state_t *state, hub_client_t *c,
     for (int i = 0; i < state->peer_count; i++) {
       if (state->peers[i].connected && state->peers[i].fd == c->fd) {
         state->peers[i].last_mesh_report = time(NULL);
-
-        // Safe truncating copy with explicit length calculation
-        size_t payload_len = strlen(payload);
-        size_t max_len = sizeof(state->peers[i].last_gossip) - 1;
-        size_t copy_len = (payload_len < max_len) ? payload_len : max_len;
-
-        memcpy(state->peers[i].last_gossip, payload, copy_len);
-        state->peers[i].last_gossip[copy_len] = '\0';
 
         // Extract remote hub's friendly_name and UUID from gossip and update peer record
         // Gossip format: connected:total:bots:bot_list|ip:port:uuid:friendly_name|...
@@ -2203,6 +2283,7 @@ void hub_roster_expire(hub_state_t *state, time_t now) {
               hub_who(state, 'b', state->roster[i].bot_uuid),
               hub_who(state, 'h', state->roster[i].hub_uuid));
       state->roster[i] = state->roster[--state->roster_count];
+      hub_pool_order_touch(); /* HP-3 */
       state->tree_dirty = true;
       continue; /* the swapped-in entry still needs checking */
     }
@@ -2258,7 +2339,7 @@ static bool mesh_links_equal(const mesh_link_t *a, int old_n,
 
 /* True when our link to configured peer `p` is up right now. */
 static bool peer_is_linked(const hub_state_t *state, const hub_peer_config_t *p) {
-  if (p->fd <= 0) return false;
+  if (p->fd < 0) return false;
   for (int c = 0; c < state->client_count; c++)
     if (state->clients[c]->type == CLIENT_HUB &&
         state->clients[c]->authenticated && state->clients[c]->fd == p->fd)
@@ -2306,6 +2387,7 @@ static void roster_evict_moved(hub_state_t *state, const char *bot_uuid,
     hub_log_debug("[PRESENCE] %s moved off %s\n", hub_who(state, 'b', e->bot_uuid),
                   hub_who(state, 'h', e->hub_uuid));
     state->roster[i] = state->roster[--state->roster_count];
+    hub_pool_order_touch(); /* HP-3 */
     state->tree_dirty = true;
   }
 }
@@ -2337,6 +2419,10 @@ static void roster_upsert(hub_state_t *state, const bot_roster_t *in) {
                    strcmp(e->variant, in->variant) != 0 ||
                    strcmp(e->server, in->server) != 0 ||
                    e->connected_at != in->connected_at;
+    /* what the server orders read of a row (ord_src, hub_pool_bot_link) */
+    if (strcmp(e->ip, in->ip) != 0 || strcmp(e->src, in->src) != 0 ||
+        strcmp(e->irc_link, in->irc_link) != 0 || strcmp(e->irc_entry, in->irc_entry) != 0)
+      hub_pool_order_touch();
     *e = *in;
     e->p2_stamp = state->p2 ? ++state->p2->stamp_ctr : 0;
     hub_p2_roster_touched(state, in->hub_uuid);
@@ -2350,6 +2436,7 @@ static void roster_upsert(hub_state_t *state, const bot_roster_t *in) {
   }
   state->roster[state->roster_count] = *in;
   state->roster[state->roster_count++].p2_stamp = state->p2 ? ++state->p2->stamp_ctr : 0;
+  hub_pool_order_touch();
   hub_p2_roster_touched(state, in->hub_uuid);
   state->tree_dirty = true;
 }
@@ -2365,6 +2452,7 @@ int hub_roster_p2_drop_hub(hub_state_t *state, const char *hub_uuid) {
   for (int i = 0; i < state->roster_count;) {
     if (strcmp(state->roster[i].hub_uuid, hub_uuid) == 0) {
       state->roster[i] = state->roster[--state->roster_count];
+      hub_pool_order_touch(); /* HP-3 */
       n++;
       continue;
     }
@@ -2396,6 +2484,7 @@ int hub_roster_p2_reconcile(hub_state_t *state, const p2_rec_t *rec) {
         hub_log_debug("[PRESENCE] %s left %s (record)\n", hub_who(state, 'b', e->bot_uuid),
                       hub_who(state, 'h', e->hub_uuid));
         state->roster[i] = state->roster[--state->roster_count];
+        hub_pool_order_touch(); /* HP-3 */
         state->tree_dirty = true;
         n++;
         continue;
@@ -2458,10 +2547,23 @@ static void p2_body_num(char *body, size_t cap, size_t *o, long long v) {
 }
 
 /* Our own items, from the same live state roster_round reads. */
-bool hub_roster_p2_own(hub_state_t *state, p2_items_t *out) {
-  char *body = malloc(P2_BODY_MAX + 1);
-  if (!body) return false;
-  const size_t cap = P2_BODY_MAX + 1;
+/* P2-3: one own item, into `out` and/or the digest of every item. */
+static int p2_own_put(p2_items_t *out, uint64_t *dg, char op, const char *id, const char *body) {
+  if (dg) {
+    const char *parts[3] = {id, "|", body};
+    uint64_t h = *dg ^ (unsigned char)op;
+    h *= 1099511628211ULL;
+    for (int k = 0; k < 3; k++)
+      for (const char *c = parts[k]; *c; c++) h = (h ^ (unsigned char)*c) * 1099511628211ULL;
+    *dg = (h ^ '\n') * 1099511628211ULL;
+  }
+  return out ? hub_p2_items_set(out, op, id, body) : 0;
+}
+
+bool hub_roster_p2_own(hub_state_t *state, p2_items_t *out, uint64_t *dg) {
+  char body[P2_BODY_MAX + 1];
+  const size_t cap = sizeof(body);
+  if (dg) *dg = 14695981039346656037ULL;
   size_t o = 0;
   body[0] = '\0';
   p2_body_add(body, cap, &o, state->hub_friendly_name);
@@ -2473,7 +2575,7 @@ bool hub_roster_p2_own(hub_state_t *state, p2_items_t *out) {
   for (int i = 0; i < ED25519_KEY_LEN; i++)
     usnprintf(kh + 2 * i, sizeof(kh) - (size_t)(2 * i), "%02x", state->hub_ed25519_pub[i]);
   p2_body_add(body, cap, &o, kh);
-  bool ok = hub_p2_items_set(out, 'h', state->hub_uuid, body) >= 0;
+  bool ok = p2_own_put(out, dg, 'h', state->hub_uuid, body) >= 0;
   for (int p = 0; ok && p < state->peer_count; p++) {
     const hub_peer_config_t *peer = &state->peers[p];
     if (!peer->uuid[0]) continue;
@@ -2486,7 +2588,7 @@ bool hub_roster_p2_own(hub_state_t *state, p2_items_t *out) {
     p2_body_add(body, cap, &o, label);
     p2_body_num(body, cap, &o, peer_is_linked(state, peer) ? 1 : 0);
     p2_body_num(body, cap, &o, p);
-    hub_p2_items_set(out, 'l', peer->uuid, body); /* a uuid no id passes: not carried */
+    p2_own_put(out, dg, 'l', peer->uuid, body); /* a uuid no id passes: not carried */
   }
   for (int i = 0; ok && i < state->client_count; i++) {
     const hub_client_t *c = state->clients[i];
@@ -2507,7 +2609,7 @@ bool hub_roster_p2_own(hub_state_t *state, p2_items_t *out) {
     usnprintf(ord, sizeof(ord), "%llu", (unsigned long long)c->bot_link_ord);
     p2_body_add(body, cap, &o, ord);
     p2_body_add(body, cap, &o, c->bot_irc_src); /* 2.5.5: maxperhost source */
-    if (hub_p2_items_set(out, 'b', c->id, body) < 0) continue;
+    if (p2_own_put(out, dg, 'b', c->id, body) < 0) continue;
     if (c->bot_irc_link[0]) {
       o = 0;
       body[0] = '\0';
@@ -2516,16 +2618,15 @@ bool hub_roster_p2_own(hub_state_t *state, p2_items_t *out) {
       p2_body_add(body, cap, &o, c->bot_irc_link);
       p2_body_add(body, cap, &o, c->bot_irc_network);
       p2_body_add(body, cap, &o, c->bot_irc_why); /* 2.5.5: off its first, why */
-      hub_p2_items_set(out, 'i', c->id, body);
+      p2_own_put(out, dg, 'i', c->id, body);
     }
     if (c->bot_chan_state[0]) {
       o = 0;
       body[0] = '\0';
       p2_body_add(body, cap, &o, c->bot_chan_state);
-      hub_p2_items_set(out, 'j', c->id, body);
+      p2_own_put(out, dg, 'j', c->id, body);
     }
   }
-  free(body);
   return ok;
 }
 
@@ -2794,7 +2895,13 @@ static void process_bot_presence(hub_state_t *state, hub_client_t *client,
         }
         roster_clean(variant, sizeof(variant), p3 + 1);
       }
-      started = atoll(p2 + 1);
+      {
+        /* strtoll with errno: an out-of-range value reads as "unknown" (0). */
+        char *se = NULL;
+        errno = 0;
+        long long sv = strtoll(p2 + 1, &se, 10);
+        started = (errno || se == p2 + 1) ? 0 : sv;
+      }
     }
     roster_clean(server, sizeof(server), p1 + 1);
   }
@@ -3130,7 +3237,8 @@ static int hub_build_tree(hub_state_t *state, char *buf, int max_len) {
           strcmp(state->clients[c]->id, b->uuid) == 0)
         live = true;
     for (int r = 0; r < state->roster_count && !live; r++)
-      if (strcmp(state->roster[r].bot_uuid, b->uuid) == 0) live = true;
+      if (strcmp(state->roster[r].bot_uuid, b->uuid) == 0 &&
+          !hub_p2_hub_gone(state, state->roster[r].hub_uuid)) live = true;  /* HL1-5: B rows hide it too */
     if (live) continue;
 
     time_t last_seen = b->last_sync_time;
@@ -3316,7 +3424,7 @@ void hub_bot_ping_payload(const hub_state_t *state, const hub_client_t *c, char 
     }
     at = (size_t)n;
   }
-  if (c->cfg_base && !c->cfg_queued && !c->cfg_owed) {
+  if (c->cfg_base && !c->cfg_writing && !c->cfg_queued && !c->cfg_owed) {
     char hex[CFGD_HASH_HEX + 1];
     cfg_hex(c->cfg_base_hash, hex);
     int n = usnprintf(out + at, cap - at, "%sc|%s", at ? "\n" : "", hex);
@@ -3373,6 +3481,10 @@ static void hub_push_tree_to_bots(hub_state_t *state) {
     return;
   }
   if (!state->tree_last) state->tree_last = malloc(MAX_TREE_PAYLOAD);
+  if (!state->tree_last) { /* OOM: keep the seq, push nothing (retry next tick) */
+    free(payload);
+    return;
+  }
   uint64_t fnv = tree_fnv64(payload, len);
   bool changed = state->tree_last_len != len || fnv != state->tree_last_fnv ||
                  !state->tree_last || memcmp(payload, state->tree_last, (size_t)len) != 0;
@@ -3562,14 +3674,16 @@ static const char *peer_version_str(hub_state_t *state, const hub_client_t *c);
 
 /* One sync payload onto peer c's queue.  Held, not sent, while c's version
  * is not known: hub_peer_sync_release sends the full state once it is. */
-void hub_peer_enqueue_sync(hub_state_t *state, hub_client_t *c, uint8_t op, lane_t lane,
-                              const char *payload, const char *coalesce, uint64_t seq) {
+/* HL1-8: `len` is strlen(payload), worked out once by a caller that sends
+ * the same payload to every peer. */
+static void peer_enqueue_sync_len(hub_state_t *state, hub_client_t *c, uint8_t op, lane_t lane,
+                                  const char *payload, int len, const char *coalesce,
+                                  uint64_t seq) {
   int level = peer_version_level(state, c);
   if (level < 2) {
     if (level == 0) c->sync_held = true;
     return;
   }
-  int len = (int)strlen(payload);
   if (len > 0) {
     queued_msg_t *m = queued_msg_new(op, lane, (const unsigned char *)payload, len);
     if (m) {
@@ -3581,6 +3695,11 @@ void hub_peer_enqueue_sync(hub_state_t *state, hub_client_t *c, uint8_t op, lane
       }
     }
   }
+}
+
+void hub_peer_enqueue_sync(hub_state_t *state, hub_client_t *c, uint8_t op, lane_t lane,
+                           const char *payload, const char *coalesce, uint64_t seq) {
+  peer_enqueue_sync_len(state, c, op, lane, payload, (int)strlen(payload), coalesce, seq);
 }
 
 /* Peer c's roster just named a current version: everything held while it
@@ -3598,6 +3717,7 @@ static void hub_peer_sync_release(hub_state_t *state, hub_client_t *c) {
   hub_generate_sync_packet(state, full, MAX_SYNC_PAYLOAD);
   hub_peer_enqueue_sync(state, c, CMD_PEER_SYNC, LANE_BULK, full, "handshake_sync",
                         hub_next_lamport_seq(state));
+  secure_wipe(full, strlen(full));
   free(full);
   peer_send_urgent(state, c, CMD_SYNC_REQUEST, "");
   hub_uhist_send_digest(state, c);
@@ -3611,11 +3731,17 @@ static void hub_peer_sync_release(hub_state_t *state, hub_client_t *c) {
 #define SYNC_TRACE_MAX_LINES 16
 #define SYNC_TRACE_LINE 120
 
-static int sync_trace_lines(const char *payload) {
+/* The payload's line count, or SYNC_TRACE_MAX_LINES + 1 once it is past
+ * the trace limit (HL1-8: a full sync is not walked to its end). */
+static int sync_trace_lines(const char *payload, size_t len) {
   int n = 0;
-  for (const char *p = payload; *p; p++)
-    if (*p == '\n') n++;
-  return n + (payload[0] && payload[strlen(payload) - 1] != '\n');
+  for (const char *p = payload, *end = payload + len; p < end && n <= SYNC_TRACE_MAX_LINES; p++) {
+    const char *nl = memchr(p, '\n', (size_t)(end - p));
+    if (!nl) return n + 1;
+    n++;
+    p = nl;
+  }
+  return n;
 }
 
 /* The payload's first line, cut at SYNC_TRACE_LINE - 1 bytes. */
@@ -3637,10 +3763,10 @@ static void sync_trace_name(char *list, size_t size, const hub_client_t *c) {
  * `split`: the payload is a forward of a CMD_PEER_BCAST the peer on
  * `exclude_fd` sent us, so the split horizon may apply (see CMD_PEER_BCAST).
  * `coalesce`/`seq`: queue coalescing for a single-key delta, or NULL. */
-static void sync_send_to_peers(hub_state_t *state, const char *payload,
+static void sync_send_to_peers(hub_state_t *state, const char *payload, size_t len,
                                int exclude_fd, bool split, lane_t lane,
                                const char *coalesce, uint64_t seq) {
-  int payload_len = (int)strlen(payload);
+  int payload_len = len > (size_t)INT_MAX ? INT_MAX : (int)len;
   /* Change 5: a full-state anti-entropy sync can exceed MAX_BUFFER; bound by
    * the sync-payload ceiling so it is never silently dropped here. */
   if (payload_len > (MAX_SYNC_PAYLOAD - 10))
@@ -3670,13 +3796,13 @@ static void sync_send_to_peers(hub_state_t *state, const char *payload,
       sync_trace_name(to, sizeof(to), c);
     else
       sync_trace_name(held, sizeof(held), c);
-    hub_peer_enqueue_sync(state, c, CMD_PEER_BCAST, lane, payload, coalesce, seq);
+    peer_enqueue_sync_len(state, c, CMD_PEER_BCAST, lane, payload, payload_len, coalesce, seq);
   }
   if (skipped)
     hub_log_debug("[MESH] Forward skipped %d peer(s) the sender reaches itself\n",
             skipped);
   /* Where a delta went (a full-state sync is too big and too routine). */
-  int lines = sync_trace_lines(payload);
+  int lines = sync_trace_lines(payload, len);
   if (lines <= SYNC_TRACE_MAX_LINES) {
     char first[SYNC_TRACE_LINE];
     sync_trace_first(first, sizeof(first), payload);
@@ -3693,8 +3819,9 @@ void hub_broadcast_sync_to_peers(hub_state_t *state, const char *payload,
    *    (typical: one trailing newline) are short — < 1 KB — and time-
    *    sensitive; treat as DELTA so they're not throttled by the BULK budget.
    *  - Larger payloads (multi-line, e.g. anti-entropy full sync) ride BULK. */
-  lane_t lane = (strlen(payload) > 1024) ? LANE_BULK : LANE_DELTA;
-  sync_send_to_peers(state, payload, exclude_fd, false, lane, NULL, 0);
+  size_t len = strlen(payload);
+  lane_t lane = len > 1024 ? LANE_BULK : LANE_DELTA;
+  sync_send_to_peers(state, payload, len, exclude_fd, false, lane, NULL, 0);
 }
 
 /* ---- Hash-first anti-entropy (CMD_SYNC_DIGEST, 2.5.4) ----------------------
@@ -3729,6 +3856,7 @@ static void sd_push(hub_state_t *state, hub_client_t *c, const char *packet,
   long n = sdg_select(packet, strlen(packet), kinds, nk, all, sel, MAX_SYNC_PAYLOAD);
   if (n > 0)
     hub_peer_enqueue_sync(state, c, CMD_PEER_SYNC, n > 1024 ? LANE_BULK : LANE_DELTA, sel, NULL, 0);
+  secure_wipe(sel, MAX_SYNC_PAYLOAD);
   free(sel);
 }
 
@@ -3775,15 +3903,15 @@ void hub_anti_entropy_round(hub_state_t *state, const char *full) {
     bool digest = dl > 0 && peer_version_level(state, c) == 2 &&
                   ++c->sd_rounds % SYNC_DIGEST_FULL_EVERY != 0;
     const char *d = dg;
+    if (!c->p2_g && dl_old == -2) {
+      char *owned;
+      const char *v = sync_view_for(c, full, &owned);
+      dl_old = -1;
+      if (owned && (dg_old = malloc(SYNC_DIGEST_MAX)))
+        dl_old = sdg_digest(v, strlen(v), dg_old, SYNC_DIGEST_MAX);
+      old_text = owned;
+    }
     if (digest && !c->p2_g) {
-      if (dl_old == -2) {
-        char *owned;
-        const char *v = sync_view_for(c, full, &owned);
-        dl_old = -1;
-        if (owned && (dg_old = malloc(SYNC_DIGEST_MAX)))
-          dl_old = sdg_digest(v, strlen(v), dg_old, SYNC_DIGEST_MAX);
-        old_text = owned;
-      }
       if (old_text) d = dl_old > 0 ? dg_old : NULL;
       if (!d) digest = false;
     }
@@ -3791,7 +3919,9 @@ void hub_anti_entropy_round(hub_state_t *state, const char *full) {
       sd_send(c, d);
       g_hub_stats.sd_tx++;
     } else {
-      hub_peer_enqueue_sync(state, c, CMD_PEER_BCAST, lane, full, NULL, 0);
+      /* HL1-10: a peer before 2.5.7 gets the same gx|-free view as its digest */
+      hub_peer_enqueue_sync(state, c, CMD_PEER_BCAST, lane,
+                            (!c->p2_g && old_text) ? old_text : full, NULL, 0);
     }
   }
   free(dg);
@@ -3808,10 +3938,16 @@ static bool sd_note_stuck(hub_state_t *state, hub_client_t *c, char bad[][SDG_KI
   int keep = 0;
   bool stuck = false;
   const char *which = NULL;
+  /* Count against a copy of last round's list: rewriting it in place let a
+   * new kind sorting first overwrite an old one before it was read. */
+  int prev_n = c->sd_stuck_n;
+  int *prev_cnt = calloc((size_t)(nb > 0 ? nb : 1), sizeof(*prev_cnt));
+  if (!prev_cnt) return false;
+  for (int b = 0; b < nb; b++)
+    for (int i = 0; i < prev_n; i++)
+      if (strcmp(c->sd_stuck[i].kind, bad[b]) == 0) prev_cnt[b] = c->sd_stuck[i].n;
   for (int b = 0; b < nb; b++) {
-    int n = 1;
-    for (int i = 0; i < c->sd_stuck_n; i++)
-      if (strcmp(c->sd_stuck[i].kind, bad[b]) == 0) n = c->sd_stuck[i].n + 1;
+    int n = prev_cnt[b] + 1;
     if (keep >= SYNC_DIGEST_KINDS_MAX) break;
     usnprintf(c->sd_stuck[keep].kind, sizeof(c->sd_stuck[keep].kind), "%s", bad[b]);
     c->sd_stuck[keep].n = n;
@@ -3821,6 +3957,7 @@ static bool sd_note_stuck(hub_state_t *state, hub_client_t *c, char bad[][SDG_KI
       which = bad[b];
     }
   }
+  free(prev_cnt);
   /* bad[] is ascending and so is what we keep: the next round compares. */
   c->sd_stuck_n = keep;
   if (stuck) {
@@ -3837,35 +3974,41 @@ static bool sd_note_stuck(hub_state_t *state, hub_client_t *c, char bad[][SDG_KI
 }
 
 /* CMD_SYNC_DIGEST from a peer: a digest to compare, or a pull to answer. */
+/* Our sync text as peer c compares against it (sync_view_for), on the
+ * heap; NULL when out of memory. */
+static char *sd_full_for(hub_state_t *state, const hub_client_t *c) {
+  char *full = malloc(MAX_SYNC_PAYLOAD);
+  if (!full) return NULL;
+  hub_generate_sync_packet(state, full, MAX_SYNC_PAYLOAD);
+  char *owned;
+  sync_view_for(c, full, &owned);   /* 2.5.7: no gx| for a peer before it */
+  if (owned) {
+    secure_wipe(full, strlen(full)); /* the old tail past the new end too */
+    usnprintf(full, MAX_SYNC_PAYLOAD, "%s", owned);
+    secure_wipe(owned, strlen(owned));
+    free(owned);
+  }
+  return full;
+}
+
 static void process_sync_digest(hub_state_t *state, hub_client_t *peer, const char *payload) {
   size_t len = strlen(payload);
-  char *full = malloc(MAX_SYNC_PAYLOAD);
-  if (!full) return;
-  hub_generate_sync_packet(state, full, MAX_SYNC_PAYLOAD);
-  {
-    char *owned;
-    sync_view_for(peer, full, &owned);   /* 2.5.7: no gx| for a peer before it */
-    if (owned) {
-      secure_wipe(full, strlen(full));   /* the old tail past the new end too */
-      usnprintf(full, MAX_SYNC_PAYLOAD, "%s", owned);
-      secure_wipe(owned, strlen(owned));
-      free(owned);
-    }
-  }
   char (*kinds)[SDG_KIND_MAX + 1] = calloc(SDG_KINDS_MAX, sizeof(*kinds));
-  if (!kinds) {
-    free(full);
-    return;
-  }
+  if (!kinds) return;
+  char *full = NULL;
+  /* HL2-9 (review 2026-12-13): a pull is read before our whole sync text is
+   * built, so a malformed one costs nothing but its parse. */
   if (len >= 2 && payload[0] == 'r' && payload[1] == '|') {
     bool all = false;
     int nk = sdg_parse_pull(payload, len, kinds, SDG_KINDS_MAX, &all);
     if (nk < 0)
       hub_log_warning("[MESH] Malformed sync pull from %s\n", hub_who_client(state, peer));
-    else
+    else if ((full = sd_full_for(state, peer)) != NULL)
       sd_push(state, peer, full, kinds, nk, all);
     goto out;
   }
+  full = sd_full_for(state, peer);
+  if (!full) goto out;
   g_hub_stats.sd_rx++;
   sdg_entry_t *theirs = calloc(SDG_KINDS_MAX, sizeof(*theirs));
   sdg_entry_t *mine = calloc(SDG_KINDS_MAX, sizeof(*mine));
@@ -3907,20 +4050,22 @@ static void process_sync_digest(hub_state_t *state, hub_client_t *peer, const ch
   free(dg);
 out:
   free(kinds);
-  secure_wipe(full, strlen(full));
-  free(full);
+  if (full) {
+    secure_wipe(full, strlen(full));
+    free(full);
+  }
 }
 
 /* A forward of what we accepted from a peer's frame.  `bcast`: that frame
  * was a CMD_PEER_BCAST, so the split horizon applies. */
 static void sync_forward_to_peers(hub_state_t *state, const char *payload,
                                   int origin_fd, bool bcast) {
-  lane_t lane = (strlen(payload) > 1024) ? LANE_BULK : LANE_DELTA;
-  sync_send_to_peers(state, payload, origin_fd, bcast, lane, NULL, 0);
+  size_t len = strlen(payload);
+  lane_t lane = len > 1024 ? LANE_BULK : LANE_DELTA;
+  sync_send_to_peers(state, payload, len, origin_fd, bcast, lane, NULL, 0);
 }
 
-// NEW FUNCTION: Broadcast full config to all connected bots to ensure
-// consistency
+/* Ask every authenticated peer hub for its full sync (CMD_SYNC_REQUEST). */
 static void hub_request_sync_from_peers(hub_state_t *state) {
   int sent = 0;
   for (int i = 0; i < state->client_count; i++) {
@@ -4115,6 +4260,8 @@ void hub_bot_foreign_recheck(hub_state_t *state) {
   }
 }
 
+static bool chan_name_valid(const char *s);
+
 static void process_bot_config_push(hub_state_t *state, hub_client_t *client,
                                     char *payload) {
   if (client->type != CLIENT_BOT || !client->authenticated) {
@@ -4286,44 +4433,43 @@ static void process_bot_config_push(hub_state_t *state, hub_client_t *client,
 
     // Special handling for different types
     if (type == 'c') {
-      // Channel: c|#chan|key|modes|add|timestamp (new) or c|#chan|key|add|timestamp (old)
+      /* Channel: c|#chan|key|modes|op|ts, the only form a bot the mesh
+       * admits writes (hub_client_push_config).  HL2-3: the old 4-field
+       * fallbacks are gone (one matched 3 fields and stored the stamp as
+       * the op), and a line is taken only with op add|del, a stamp, a
+       * channel name the bots can JOIN and a key without blank, comma or
+       * control byte. */
       char chan[MAX_CHAN], key[MAX_KEY], op[8];
-      long long ts = 0;  /* the 4-field fallback can match 3 fields, no ts */
+      long long ts = 0;
       int modes_val = 0;
-      int parsed;
-
-      /* Try new 5-field: chan|key|modes|op|ts */
-      parsed = usscanf(data, "%64[^|]|%30[^|]|%d|%7[^|]|%lld",
-                      chan, key, &modes_val, op, &ts);
+      int parsed = usscanf(data, "%64[^|]|%30[^|]|%d|%7[^|]|%lld",
+                           chan, key, &modes_val, op, &ts);
       if (parsed < 5) {
-        /* Try new 5-field without key: chan||modes|op|ts */
+        /* keyless: chan||modes|op|ts */
+        key[0] = '\0';
         modes_val = 0;
-        parsed = usscanf(data, "%64[^|]||%d|%7[^|]|%lld",
-                        chan, &modes_val, op, &ts);
-        if (parsed >= 4) {
-          key[0] = '\0';
-        } else {
-          /* Old 4-field: chan|key|op|ts */
-          modes_val = 0;
-          parsed = usscanf(data, "%64[^|]|%30[^|]|%7[^|]|%lld",
-                          chan, key, op, &ts);
-          if (parsed < 3) {
-            parsed = usscanf(data, "%64[^|]||%7[^|]|%lld", chan, op, &ts);
-            key[0] = '\0';
-          }
-        }
+        parsed = usscanf(data, "%64[^|]||%d|%7[^|]|%lld", chan, &modes_val, op, &ts) == 4 ? 5 : 0;
+      }
+      bool key_ok = true;
+      for (const char *k = key; parsed == 5 && *k; k++)
+        if ((unsigned char)*k <= 0x20 || *k == 0x7f || *k == ',') key_ok = false;
+      if (parsed != 5 || (strcmp(op, "add") != 0 && strcmp(op, "del") != 0) || ts <= 0 ||
+          !chan_name_valid(chan) || !key_ok) {
+        hub_log_warning("[HUB] REJECTED a malformed bot-pushed 'c' line from %s\n",
+                        hub_who_client(state, client));
+        parsed = 0;
       }
 
       /* Opt 'h': a bot may only report the key / modes of a channel the
        * admins already manage; it may not add or remove one (D43). */
-      if (parsed >= 3 && hub_only_mutations &&
+      if (parsed == 5 && hub_only_mutations &&
           (strcmp(op, "add") != 0 || !hub_chan_live(state, chan, NULL, 0))) {
         hub_log_warning("[HUB] opt 'h' active: REJECTED bot-pushed 'c' %s for %s "
                 "from %s (hub-authoritative)\n", op, chan, hub_who_client(state, client));
         parsed = 0;
       }
 
-      if (parsed >= 3) {
+      if (parsed == 5) {
         /* Build extra as "key|modes" so storage value = "chan|key|modes|op" */
         char extra[80];
         if (key[0])
@@ -4405,16 +4551,22 @@ static void process_bot_config_push(hub_state_t *state, hub_client_t *client,
           usnprintf(act,    sizeof(act),    "%.*s",(int)(p3-p2-1),p2+1);
           last_used = atoll(p3+1);
           ts        = atoll(p4+1);
-          bool is_active = (strncmp(act,"add",3)==0);
+          bool is_active = (strcmp(act,"add")==0);
+          /* HL2-1: as on the peer path, no mask for an unknown user uuid;
+           * HL2-4: and no record for an act that is neither add nor del */
+          bool uuid_known = false;
+          for (int ui=0; ui<state->user_record_count; ui++)
+            if (strcmp(state->user_records[ui].uuid,uuid)==0) { uuid_known=true; break; }
+          if (!is_active && strcmp(act,"del") != 0) uuid_known = false;
           /* Find or create mask record */
           hub_mask_record_t *found_m = NULL;
-          for (int mi=0; mi<state->mask_record_count; mi++) {
+          for (int mi=0; uuid_known && mi<state->mask_record_count; mi++) {
             if (strcmp(state->mask_records[mi].uuid,uuid)==0 &&
                 strcasecmp(state->mask_records[mi].mask,mask_s)==0) {
               found_m = &state->mask_records[mi]; break;
             }
           }
-          if (!found_m && state->mask_record_count < MAX_HUB_USER_MASKS &&
+          if (uuid_known && !found_m && state->mask_record_count < MAX_HUB_USER_MASKS &&
               !hub_ts_ahead((time_t)ts) &&
               (is_active || !hub_purge_floor_blocks(state, (time_t)ts))) {
             found_m = &state->mask_records[state->mask_record_count++];
@@ -4689,8 +4841,8 @@ static bool store_global_entry_raw(hub_state_t *state, const char *key,
         memcpy(norm + sl, bar, strlen(bar) + 1);
       }
     }
-    if (hub_lww_accepts(ts, hub_global_value_active(norm), g->timestamp,
-                        hub_global_value_active(g->value))) {
+    if (hub_lww_accepts_val(key, ts, hub_global_value_active(norm), norm, g->timestamp,
+                            hub_global_value_active(g->value), g->value)) {
       usnprintf(g->value, sizeof(g->value), "%s", norm);
       g->timestamp = ts;
       if (strcmp(key, "c") == 0 && !hub_global_value_active(norm)) {
@@ -4788,12 +4940,6 @@ static bool parse_global_channel_value(const char *value,
   return true;
 }
 
-/* Modes currently recorded for a channel, or 0 when unknown.  The admin add path
- * has no modes of its own — they only ever arrive from a bot reporting a live
- * MODE change — so a re-add must carry forward what is already stored.  Global
- * entries are overwritten wholesale once the timestamp wins
- * (hub_storage_update_global_entry), so not carrying them forward erases them.
- * Matched ASCII case-insensitively on the channel name (D39), same as the storage layer. */
 /* The +k/+i the bots last saw (K|), 0 when no bot has reported the channel. */
 static int global_channel_modes(hub_state_t *state, const char *chan) {
   const hub_chan_learned_t *l = hub_learned_find(state, chan);
@@ -4852,7 +4998,7 @@ static void process_peer_sync(hub_state_t *state, char *payload,
   /* Sync tracing: every record applied is logged, and in a delta (not a
    * full-state sync) every record refused too. */
   const char *frame = bcast ? "PEER_BCAST" : "PEER_SYNC";
-  bool trace = sync_trace_lines(payload) <= SYNC_TRACE_MAX_LINES;
+  bool trace = sync_trace_lines(payload, plen) <= SYNC_TRACE_MAX_LINES;
   char from[HUB_WHO_MAX] = "?";
   for (int i = 0; i < state->client_count; i++)
     if (state->clients[i]->fd == origin_fd)
@@ -5044,7 +5190,8 @@ static void process_peer_sync(hub_state_t *state, char *payload,
               if (is_new_fmt && is_user_key) {
                 /* hub_parse_user_record: uuid|name|pubkey|act|seen|ts| */
                 hub_user_record_t in;
-                if (hub_parse_user_record(vstart, key[0], &in)) {
+                if (hub_parse_user_record(vstart, key[0], &in) &&
+                    !hub_ts_ahead(in.timestamp)) {
                   const char *uuid = in.uuid, *uname = in.name;
                   long long last_seen = (long long)in.last_seen;
                   long long ts = (long long)in.timestamp;
@@ -5053,6 +5200,7 @@ static void process_peer_sync(hub_state_t *state, char *payload,
                     if (strcmp(state->user_records[ui].uuid,uuid)==0)
                       { found_u=&state->user_records[ui]; break; }
                   bool discard_incoming = false;
+                  bool collision_winner = false;
                   if (!found_u && in.is_active) {
                     /* No UUID match — two LIVE records of one name are the
                      * same user created on two hubs at once: merge them.  A
@@ -5077,11 +5225,8 @@ static void process_peer_sync(hub_state_t *state, char *payload,
                           for (int mi=0; mi<state->mask_record_count; mi++)
                             if (strcmp(state->mask_records[mi].uuid, ex->uuid) == 0)
                               usnprintf(state->mask_records[mi].uuid, 37, "%s", uuid);
-                          /* Update the user record's own UUID so the next sync
-                           * finds it by UUID lookup and skips the name collision path */
-                          usnprintf(ex->uuid, sizeof(ex->uuid), "%s", uuid);
-                          state->config_dirty = true;
                           found_u = ex;
+                          collision_winner = true;
                         } else {
                           discard_incoming = true;
                         }
@@ -5091,24 +5236,27 @@ static void process_peer_sync(hub_state_t *state, char *payload,
                   }
                   if (!found_u && !discard_incoming &&
                       state->user_record_count < MAX_HUB_USER_RECORDS &&
-                      !hub_ts_ahead(in.timestamp) &&
                       (in.is_active || !hub_purge_floor_blocks(state, in.timestamp))) {
                     found_u=&state->user_records[state->user_record_count++];
                     memset(found_u,0,sizeof(*found_u));
                     usnprintf(found_u->uuid,sizeof(found_u->uuid),"%s",uuid);
                   }
                   if (!discard_incoming && found_u &&
-                      hub_lww_accepts((time_t)ts, in.is_active,
-                                      found_u->timestamp, found_u->is_active)) {
-                    usnprintf(found_u->name, sizeof(found_u->name), "%s", uname);
-                    found_u->type      = key[0];
-                    found_u->is_active = in.is_active;
-                    if (last_seen > found_u->last_seen) found_u->last_seen = last_seen;
-                    found_u->timestamp = ts;
-                    if (in.has_pubkey) {
-                      usnprintf(found_u->pubkey_b64, sizeof(found_u->pubkey_b64),
-                               "%s", in.pubkey_b64);
-                      found_u->has_pubkey = true;
+                      (collision_winner || hub_lww_accepts((time_t)ts, in.is_active,
+                                      found_u->timestamp, found_u->is_active))) {
+                    if (collision_winner) {
+                      *found_u = in;
+                    } else {
+                      usnprintf(found_u->name, sizeof(found_u->name), "%s", uname);
+                      found_u->type      = key[0];
+                      found_u->is_active = in.is_active;
+                      if (last_seen > found_u->last_seen) found_u->last_seen = last_seen;
+                      found_u->timestamp = ts;
+                      if (in.has_pubkey) {
+                        usnprintf(found_u->pubkey_b64, sizeof(found_u->pubkey_b64),
+                                 "%s", in.pubkey_b64);
+                        found_u->has_pubkey = true;
+                      }
                     }
                     state->config_dirty = true;
                     updates++;
@@ -5143,13 +5291,14 @@ static void process_peer_sync(hub_state_t *state, char *payload,
                   usnprintf(mask_s, sizeof(mask_s), "%.*s",(int)(pp2-pp1-1),pp1+1);
                   usnprintf(act,    sizeof(act),    "%.*s",(int)(pp3-pp2-1),pp2+1);
                   last_used = atoll(pp3+1); ts = atoll(pp4+1);
-                  bool is_active = (strncmp(act,"add",3)==0);
-                  /* Reject masks for unknown user UUIDs */
+                  bool is_active = (strcmp(act,"add")==0);
+                  /* Reject masks for unknown user UUIDs, and acts that are
+                   * neither add nor del (HL2-4) */
                   bool uuid_known = false;
                   for (int ui=0; ui<state->user_record_count; ui++)
                     if (strcmp(state->user_records[ui].uuid,uuid)==0)
                       { uuid_known=true; break; }
-                  if (!uuid_known) {
+                  if (!uuid_known || (!is_active && strcmp(act,"del") != 0)) {
                     line = strtok_r(NULL, "\n", &saveptr);
                     continue;
                   }
@@ -5575,6 +5724,12 @@ int hub_execute_purge(hub_state_t *state, time_t cutoff, reply_t *tombs) {
     if (found_d1 && (cutoff == 0 || (del_ts > 0 && del_ts < cutoff))) {
       purge_bot = true;
     }
+    /* ST-1: a record of a revoked uuid that is inactive but holds no d=1 (a
+     * zombie a stale peer's lines once made) goes at once, whatever its d. */
+    if (!found_d1 && !b->is_active && hub_revoke_find(state, b->uuid)) {
+      purge_bot = true;
+      del_ts = 0;
+    }
 
     if (purge_bot) {
       purged_count++;
@@ -5607,6 +5762,9 @@ write_and_notify:
   for (int i = 0; purge_len > 0 && i < state->client_count; i++) {
     hub_client_t *c = state->clients[i];
     if (c->type != CLIENT_BOT || !c->authenticated) continue;
+    /* a bot held for another network or an unknown hub is sent nothing of
+     * ours, as in send_config_to_bot (review HL2-10) */
+    if (c->foreign_hold || c->net_mismatch) continue;
     queued_msg_t *m = queued_msg_new(CMD_CONFIG_DATA, LANE_BULK,
                                      (const unsigned char *)purge_msg,
                                      purge_len);
@@ -5701,6 +5859,15 @@ static char *who_slot(void) {
 static char *who_clean(char *out) {
   for (char *q = out; *q; q++)
     if ((unsigned char)*q < 0x20 || *q == 0x7f) *q = '_';
+  /* UTF-8 C1 controls (U+0080-U+009F = C2 80..C2 9F, e.g. CSI C2 9B) are read
+   * as escapes by some terminals: both bytes become '_'. */
+  for (char *q = out; q[0] && q[1]; q++)
+    if ((unsigned char)q[0] == 0xC2 && (unsigned char)q[1] >= 0x80 &&
+        (unsigned char)q[1] <= 0x9F) {
+      q[0] = '_';
+      q[1] = '_';
+      q++;
+    }
   return out;
 }
 
@@ -5791,14 +5958,16 @@ static bool caps_has(const char *caps, char cap) {
 }
 
 /* 2.5.7: the hubs whose presence record lacks capability `cap` (g = global
- * ACL), names comma-separated into out.  Their count. */
+ * ACL), names comma-separated into out.  Their count.  A record already
+ * dropped from the mesh view (unreachable past its grace) is no hub of the
+ * network now: a deleted or vanished peer's record must not be named. */
 int hub_p2_hubs_without(hub_state_t *state, char cap, char *out, size_t outcap) {
   int n = 0;
   size_t at = 0;
   if (outcap) out[0] = '\0';
   p2_state_t *p = state->p2;
   for (int i = 0; p && i < p->nrecs; i++) {
-    if (caps_has(p->recs[i].caps, cap)) continue;
+    if (p->recs[i].purged || caps_has(p->recs[i].caps, cap)) continue;
     const mesh_hub_t *mh = mesh_hub_find(state, p->recs[i].origin);
     const char *nm = mh && mh->name[0] ? mh->name : p->recs[i].origin;
     if (at < outcap) {
@@ -5936,7 +6105,7 @@ static int peer_find(const hub_state_t *state, const char *sel) {
 }
 
 static hub_client_t *peer_client(hub_state_t *state, const hub_peer_config_t *p) {
-  if (p->fd <= 0) return NULL;
+  if (p->fd < 0) return NULL;
   for (int c = 0; c < state->client_count; c++)
     if (state->clients[c]->type == CLIENT_HUB && state->clients[c]->authenticated &&
         state->clients[c]->fd == p->fd)
@@ -6004,9 +6173,10 @@ static void reply_peer(hub_state_t *state, reply_t *r, int i, bool detail) {
     const bot_roster_t *e = &state->roster[k];
     if (strcmp(e->hub_uuid, p->uuid) != 0) continue;
     bots++;
-    if (detail && lo + strlen(e->nick) + 2 < sizeof(list))
-      lo += (size_t)usnprintf(list + lo, sizeof(list) - lo, "%s%s", lo ? "," : "",
-                             e->nick[0] ? e->nick : e->bot_uuid);
+    /* HL2-8: measure the string that is written (the uuid when unnamed) */
+    const char *shown = e->nick[0] ? e->nick : e->bot_uuid;
+    if (detail && lo + strlen(shown) + 2 < sizeof(list))
+      lo += (size_t)usnprintf(list + lo, sizeof(list) - lo, "%s%s", lo ? "," : "", shown);
   }
   if (c) reply_kvi(r, "bots", bots);
   if (p->has_pubkey) {
@@ -6364,7 +6534,13 @@ static bool admin_bot_move(hub_state_t *state, hub_client_t *client, const char 
   int slot = -1;
   for (int i = 0; i < BOT_MOVE_SLOTS && slot < 0; i++)
     if (!state->bot_move_wait[i].active) slot = i;
-  if (!me || slot < 0) {
+  /* HL2-7: say why -- a console whose admin record is gone is not "busy" */
+  if (!me) {
+    reply_free(&r);
+    return admin_err(state, client, "bot.not_admin", "this console's admin record is gone",
+                     "log in again as a current admin");
+  }
+  if (slot < 0) {
     reply_free(&r);
     return admin_err(state, client, "bot.busy", "too many bot moves in flight",
                      "try again in a few seconds");
@@ -6854,21 +7030,38 @@ static bool reply_chan(const hub_state_t *state, reply_t *r, const config_entry_
   return true;
 }
 
-/* A channel name the bots can JOIN: # or & first, no blank, comma, BEL or
- * control character, at most MAX_CHAN - 1 bytes. */
+/* A channel name the bots can JOIN: # or & first, no blank, comma, ':'
+ * (RFC 2812, AC-4), BEL or control character, at most MAX_CHAN - 1 bytes. */
 static bool chan_name_valid(const char *s) {
   size_t n = strlen(s);
   if (n < 2 || n >= MAX_CHAN || (s[0] != '#' && s[0] != '&')) return false;
   for (size_t i = 0; i < n; i++) {
     unsigned char c = (unsigned char)s[i];
-    if (c <= 0x20 || c == ',' || c == 0x7f) return false;
+    if (c <= 0x20 || c == ',' || c == 0x7f || c == ':') return false;
+  }
+  return true;
+}
+
+/* HL3-6: an IRC nick (RFC 2812 characters, '|' left out: it is the wire
+ * separator), 1..MAX_NICK-1 bytes, not starting with a digit or '-'. */
+static bool bot_nick_valid(const char *s) {
+  size_t n = strlen(s);
+  if (n < 1 || n >= MAX_NICK) return false;
+  for (size_t i = 0; i < n; i++) {
+    unsigned char c = (unsigned char)s[i];
+    bool alpha = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+    bool special = c == '[' || c == ']' || c == '\\' || c == '`' || c == '_' ||
+                   c == '^' || c == '{' || c == '}';
+    bool dd = (c >= '0' && c <= '9') || c == '-';
+    if (!(alpha || special || (i > 0 && dd))) return false;
   }
   return true;
 }
 
 /* Write a channel's key (add, re-add or channel set key): the same stored
- * line and sync both ways.  Returns the stamp written. */
-static void chan_store(hub_state_t *state, const char *chan, const char *key) {
+ * line and sync both ways.  false = the table refused it (full): nothing
+ * stored and nothing sent (HL2-2). */
+static bool chan_store(hub_state_t *state, const char *chan, const char *key) {
   /* Past the stored stamp: a remove in this same second would tie, and the
    * newest command must be the one that sticks. */
   time_t now = hub_lww_next_ts(hub_storage_global_ts(state, "c", chan));
@@ -6878,13 +7071,14 @@ static void chan_store(hub_state_t *state, const char *chan, const char *key) {
   int modes = global_channel_modes(state, chan);
   char extra[80];
   usnprintf(extra, sizeof(extra), "%s|%d", key, modes);
-  hub_storage_update_global_entry(state, "c", chan, extra, "add", now);
+  if (!hub_storage_update_global_entry(state, "c", chan, extra, "add", now)) return false;
   state->config_dirty = true;
   char sync_msg[256];
   usnprintf(sync_msg, sizeof(sync_msg), "c|%s|%s|%d|add|%ld\n", chan, key, modes,
            (long)now);
   hub_broadcast_config_to_bots(state, sync_msg);
   hub_broadcast_sync_to_peers(state, sync_msg, -1);
+  return true;
 }
 
 /* The active key of a channel ("" = none); false when it is not managed. */
@@ -7083,6 +7277,14 @@ static bool admin_gacl_change(hub_state_t *state, hub_client_t *client, bool add
     if (hub_gacl_live_count(state) >= MAX_GLOBAL_ACL_LIVE) {
       usnprintf(msg, sizeof(msg), "the global deny list is full (%d entries)", MAX_GLOBAL_ACL_LIVE);
       return admin_err(state, client, "acl.full", msg, "acl del deny <ip[/n]> global to make room");
+    }
+    if (!cur && !hub_gacl_has_room(state)) {
+      /* GA-3: deleted entries hold the rest of the table until they are
+       * past the purge age; none is dropped younger */
+      int live = hub_gacl_live_count(state);
+      usnprintf(msg, sizeof(msg), "the global deny list table is full (%d live, %d deleted "
+                "entries younger than the purge age)", live, state->gacl_count - live);
+      return admin_err(state, client, "acl.full", msg, "hub purge now");
     }
     /* never your own address, in either scope (loopback is never matched) */
     if (hub_ip_acl_covers(e, client->ip) && !hub_gacl_trusted_lo(client->ip)) {
@@ -7743,8 +7945,10 @@ static bool admin_chan_mode(hub_state_t *state, hub_client_t *client, const char
     return admin_err(state, client, "channel.bad_mode", "the mode string is too long", NULL);
   int nargs = nf - 2, key_op = 0;
   for (int i = 0; i < nargs; i++)
-    if (!wire_field(payload, 2 + i, args[i], sizeof(args[i])))
+    if (!wire_field(payload, 2 + i, args[i], sizeof(args[i]))) {
+      secure_wipe(args, sizeof(args));
       return admin_err(state, client, "channel.bad_mode", "an argument is too long", NULL);
+    }
   if (strcmp(modes, "-") == 0 && nargs == 0) {
     stored[0] = '\0';
   } else {
@@ -7760,16 +7964,21 @@ static bool admin_chan_mode(hub_state_t *state, hub_client_t *client, const char
   hub_chanset_t cs;
   hub_chanset_get(state, cname, &cs);
   hub_modes_status_t st = hub_chanset_put(state, cname, stored, cs.settings);
+  bool key_full = false;
   if (st == HUB_MODES_OK && key_op) {
     char cur[64];
     chan_effective_key(state, cname, cur, sizeof(cur));
     const char *want = key_op > 0 ? key : "";
-    if (strcmp(cur, want) != 0) chan_store(state, cname, want);
+    if (strcmp(cur, want) != 0 && !chan_store(state, cname, want)) key_full = true;
     secure_wipe(cur, sizeof(cur));
   }
   secure_wipe(key, sizeof(key));
   secure_wipe(args, sizeof(args));
   if (st != HUB_MODES_OK) return mf_status_err(state, client, st, cname);
+  if (key_full)
+    return admin_err(state, client, "channel.full",
+                     "the channel table is full, so the key was not stored",
+                     "channel del / purge");
   /* Apply once: the answer (channel.mode with who did it, or channel.nobody)
    * comes when the election ends. */
   if (!hub_chan_mode_apply(state, cname, client))
@@ -7785,7 +7994,7 @@ static bool admin_chan_mode(hub_state_t *state, hub_client_t *client, const char
 static int mf_eff(const hub_state_t *state, const char *work, bool net_target,
                   const char *name, char *out, size_t cap) {
   if (hub_settings_get(work, name, out, cap)) return net_target ? 'n' : 'c';
-  return hub_setting_effective(state, NULL, name, out, cap);
+  return hub_setting_effective(net_target ? NULL : state, NULL, name, out, cap);
 }
 
 static const char *mf_src_word(int s) { return s == 'c' ? "chan" : s == 'n' ? "net" : "built-in"; }
@@ -8664,7 +8873,7 @@ static bool admin_pool(hub_state_t *state, hub_client_t *client, const char *pay
     int n = hub_pool_order_bots(ids, MAX_BOTS), off = 0, leave = 0;
     for (int i = 0; i < n; i++) {
       char cur[POOL_UUID_LEN + 1], first[POOL_UUID_LEN + 1];
-      bool o = rebalance_off_first(state, ids[i], cur, sizeof(cur), first, sizeof(first));
+      bool o = rebalance_off_first(state, ids[i], cur, sizeof(cur), first, sizeof(first), NULL);
       off += o;
       leave += o && !first[0];
     }
@@ -8990,6 +9199,14 @@ static bool mf_payload_mutates(int cmd, const char *payload) {
     return payload && payload[0];
   case CMD_ADMIN_NETWORK:
     return payload && strncmp(payload, "join|", 5) == 0;
+  case CMD_ADMIN_ADD_DENYLIST:
+  case CMD_ADMIN_DEL_DENYLIST: {
+    /* HL4-1: only the global form ("<pattern>|<scope>|global|...") is
+     * replicated; local acl entries are host-local. */
+    const char *b1 = payload ? strchr(payload, '|') : NULL;
+    const char *b2 = b1 ? strchr(b1 + 1, '|') : NULL;
+    return b2 && b2[1] && b2[1] != '|';
+  }
   default:
     return true;
   }
@@ -9046,6 +9263,9 @@ static char admin_flag_needed(hub_state_t *state, const hub_user_record_t *me, i
   case CMD_ADMIN_SET_SSH:
     /* "" and "conn" show the tables; a name and a value change one */
     return payload && payload[0] && mf_field_count(payload) > 1 ? 'h' : 0;
+  case CMD_ADMIN_FLOOD:
+    /* list is a view; clear needs a full admin (BF-3) */
+    return payload && strncmp(payload, "clear|", 6) == 0 ? 'a' : 0;
   case CMD_ADMIN_SET_OPT_FLAGS:
     return 'a';                    /* R5: opt h / F decide the security model */
   case CMD_ADMIN_ADD_CHANNEL:     case CMD_ADMIN_DEL_CHANNEL:
@@ -9062,8 +9282,8 @@ static char admin_flag_needed(hub_state_t *state, const hub_user_record_t *me, i
   case CMD_ADMIN_UPGRADE_NET:
     return 'u';
   case CMD_ADMIN_UPGRADE_STATUS:
-    return payload && (strcmp(payload, "abort") == 0 || strcmp(payload, "forget") == 0 ||
-                       strcmp(payload, "continue") == 0 ||
+    return payload && (strcasecmp(payload, "abort") == 0 || strcasecmp(payload, "forget") == 0 ||
+                       strcasecmp(payload, "continue") == 0 ||
                        strncmp(payload, "keep|", 5) == 0)
                ? 'u' : 0;
   case CMD_ADMIN_ADD_ADMIN:
@@ -9401,7 +9621,8 @@ bool hub_addr_wait_answer(hub_state_t *state, const hub_resolve_result_t *res) {
   if (res->err != HUB_RESOLVE_OK) {
     hub_log_info("[PEER] %s: %s: %s\n",
                  state->addr_wait[slot].cmd == CMD_ADMIN_SET_PEER_ADDR ? "hub set address"
-                                                                     : "hub add",
+                 : state->addr_wait[slot].cmd == CMD_ADMIN_NETWORK     ? "network join"
+                                                                       : "hub add",
                  res->name, hub_resolve_err_text(res->err));
     addr_wait_refuse(state, slot, res);
     return true;
@@ -9491,6 +9712,8 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
   switch (cmd) {
 
   case CMD_ADMIN_UPGRADE_NET:
+    /* an admin's start/preview reads the releases as they are now */
+    hub_update_manifest_cache_clear();
     return admin_upgrade_start(state, client, payload ? payload : "", false);
 
   case CMD_ADMIN_UPGRADE_STATUS: {
@@ -9501,6 +9724,7 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
      * a run. */
     if (payload && strncasecmp(payload, "releases", 8) == 0 &&
         (payload[8] == '\0' || payload[8] == '|')) {
+      hub_update_manifest_cache_clear();
       reply_t r;
       reply_init(&r);
       hub_upgrade_releases(state, payload, &r);
@@ -9521,6 +9745,11 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
       int rc = hub_uhist_reply_one(state, payload + 8, &r);
       if (rc == 0) return send_reply(state, client, &r);
       reply_free(&r);
+      if (rc == -3) {
+        hub_log_warning("[UPGRADE] kept history run %s does not read back\n", payload + 8);
+        return admin_err(state, client, "upg.run.unreadable",
+                         "that run is kept, but its record does not read back", "upgrade history");
+      }
       return admin_err(state, client, rc == -2 ? "upg.run.ambiguous" : "upg.run.unknown",
                        rc == -2 ? "more than one run starts with that" : "no such run kept",
                        "upgrade history");
@@ -9719,6 +9948,101 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
   case CMD_ADMIN_BOT_MOVE:
     return admin_bot_move(state, client, payload);
 
+  case CMD_ADMIN_FLOOD: {
+    /* 2.5.7 (BF-3): "list|[bot]" and "clear|<bot>|<source|all>" */
+    char verb[8] = "", who[64] = "", src[FLOOD_SRC_MAX + 1] = "";
+    if (!payload || !wire_field(payload, 0, verb, sizeof(verb)))
+      return admin_err(state, client, "flood.usage", "say list [bot] or clear <bot> <source|all>",
+                       "flood list [bot]");
+    bool clear = !strcmp(verb, "clear");
+    int nf = flood_fields(payload);
+    if ((!clear && strcmp(verb, "list") != 0) || (!clear && nf > 2) || (clear && nf != 3))
+      return admin_err(state, client, "flood.usage", "say list [bot] or clear <bot> <source|all>",
+                       "flood list [bot]");
+    if (nf >= 2 && !wire_field(payload, 1, who, sizeof(who)))
+      return admin_err(state, client, "flood.usage", "that bot name is too long", "bot list");
+    const bot_config_t *hit = NULL;
+    if (who[0]) {
+      hit = bot_by_uuid(state, who);
+      if (hit && !hit->is_active) hit = NULL;
+      int matches = hit ? 1 : 0;
+      if (!hit)
+        for (int i = 0; i < state->bot_count; i++) {
+          const config_entry_t *n = bot_entry_rec(&state->bots[i], "n");
+          if (state->bots[i].is_active && n && strcasecmp(n->value, who) == 0) {
+            if (!hit) hit = &state->bots[i];
+            matches++;
+          }
+        }
+      if (!hit)
+        return admin_err(state, client, "bot.not_found", "no registered bot has that nick or uuid",
+                         "bot list");
+      if (matches > 1)
+        return admin_err(state, client, "bot.ambiguous", "more than one bot has that nick",
+                         clear ? "flood clear <uuid> <source|all>" : "flood list <uuid>");
+    }
+    reply_t r;
+    reply_init(&r);
+    if (!clear) {
+      flood_sweep(state, time(NULL));
+      reply_ok(&r, "flood.list");
+      if (hit) reply_kv(&r, "bot", hit->uuid);
+      for (int i = 0; i < state->flood_count; i++) {
+        const hub_flood_t *f = &state->floods[i];
+        if (hit && strcmp(f->bot, hit->uuid) != 0) continue;
+        char nick[MAX_NICK] = "";
+        bot_nick_from_config(state, f->bot, nick, sizeof(nick));
+        reply_rec(&r, "flood");
+        reply_kv(&r, "uuid", f->bot);
+        if (nick[0]) reply_kv(&r, "nick", nick);
+        reply_kv(&r, "kind", f->kind);
+        reply_kv(&r, "source", f->source);
+        reply_kvi(&r, "n", f->n);
+        reply_kvi(&r, "s", f->s);
+        reply_kvi(&r, "since", (long long)f->since);
+        reply_kvi(&r, "until", (long long)f->until);
+      }
+      return send_reply(state, client, &r);
+    }
+    if (!hit) {
+      reply_free(&r);
+      return admin_err(state, client, "flood.usage", "say which bot", "flood clear <bot> <source|all>");
+    }
+    if (!wire_field(payload, 2, src, sizeof(src)) || !src[0] ||
+        (strcasecmp(src, "all") != 0 && !flood_src_ok(src))) {
+      reply_free(&r);
+      return admin_err(state, client, "flood.usage", "say a host, a user name or all",
+                       "flood clear <bot> <source|all>");
+    }
+    const char *what = strcasecmp(src, "all") == 0 ? "*" : src;
+    char nick[MAX_NICK] = "";
+    bot_nick_from_config(state, hit->uuid, nick, sizeof(nick));
+    int here = flood_clear_local(state, hit->uuid, what);
+    if (here < 0) {
+      reply_free(&r);
+      return admin_err(state, client, "flood.busy", "could not queue flood clear", NULL);
+    }
+    int told = 0;
+    if (!here) {
+      char id[64], fwd[64 + 24 + 64 + FLOOD_SRC_MAX + 8];
+      generate_request_id(id, sizeof(id));
+      op_forward_seen_check_and_add(state, id);
+      int w = usnprintf(fwd, sizeof(fwd), "%s|%lld|%s|%s", id, (long long)time(NULL), hit->uuid,
+                        what);
+      if (w > 0 && w < (int)sizeof(fwd)) told = flood_relay(state, NULL, CMD_FLOOD_CLEAR, fwd);
+    }
+    hub_log_info("[ADMIN] %s: flood clear %s for %s (%s)\n", hub_who_client(state, client),
+                 *what == '*' ? "all" : what, hub_who(state, 'b', hit->uuid),
+                 here ? "linked here" : "asked the other hubs");
+    reply_ok(&r, "flood.clear");
+    reply_kv(&r, "uuid", hit->uuid);
+    if (nick[0]) reply_kv(&r, "nick", nick);
+    reply_kv(&r, "source", *what == '*' ? "all" : what);
+    reply_kvb(&r, "here", here);
+    reply_kvi(&r, "hubs", told);
+    return send_reply(state, client, &r);
+  }
+
   case CMD_ADMIN_BOT_RESYNC: {
     /* bot resync <nick|uuid|all>: a full config push, here and on every hub. */
     if (!payload || !payload[0])
@@ -9908,6 +10232,11 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
       return admin_err(state, client, "bot.usage",
                        "bot add needs a nick, a uuid and a key",
                        "bot add <nick> <uuid> <key>");
+    if (!bot_nick_valid(nick))
+      return admin_err(state, client, "bot.bad_nick",
+                       "a nick is 1 to 31 letters, digits or []\\`_^{}-, and does not start "
+                       "with a digit or -",
+                       "bot add <nick> <uuid> <key>");
     if (!hub_uuid_valid(uuid_in))
       return admin_err(state, client, "bot.bad_uuid", "that is not a valid uuid",
                        "8-4-4-4-12 hex digits");
@@ -10021,10 +10350,17 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
     if (t) strftime(f, sizeof(f), "%Y%m%d%H%M_pub.b64", t);
     bool written = false;
     if (f[0]) {
-      FILE *fp_out = fopen(f, "w");
+      /* HL3-3: a stale file or planted symlink of that name is unlinked (the
+       * link itself, never its target), then a fresh 0600 file is created
+       * with O_EXCL | O_NOFOLLOW; the write and the close are both checked. */
+      (void)unlink(f);
+      int ofd = open(f, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+      FILE *fp_out = ofd >= 0 ? fdopen(ofd, "w") : NULL;
+      if (ofd >= 0 && !fp_out) close(ofd);
       if (fp_out) {
-        written = fprintf(fp_out, "%s", pub_b64) > 0;
-        fclose(fp_out);
+        written = fprintf(fp_out, "%s", pub_b64) > 0 &&
+                  fflush(fp_out) == 0 && fsync(fileno(fp_out)) == 0;
+        written = fclose(fp_out) == 0 && written;
       }
     }
     reply_t r;
@@ -10404,25 +10740,48 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
     char chan[128] = "", key[64] = "";
     wire_field(payload, 0, chan, sizeof(chan));
     wire_tail(payload, 1, key, sizeof(key));
-    if (!chan_name_valid(chan))
+    if (!chan_name_valid(chan)) {
+      secure_wipe(key, sizeof(key));
       return admin_err(state, client, "channel.bad_name",
                        "a channel name starts with # or & and has no spaces, "
                        "commas or control characters",
                        "channel add #name [key]");
+    }
+    {
+      /* HL3-4: refuse a key wire_tail would have cut, and the characters the
+       * stored c| line cannot carry. */
+      const char *kt = strchr(payload, '|');
+      if (kt && strcspn(kt + 1, "\r\n") >= sizeof(key)) {
+        secure_wipe(key, sizeof(key));
+        return admin_err(state, client, "channel.bad_key",
+                         "a channel key is at most 63 characters", NULL);
+      }
+    }
     for (const char *k = key; *k; k++)
-      if ((unsigned char)*k <= 0x20 || *k == ',')
+      if ((unsigned char)*k <= 0x20 || *k == ',' || *k == '|' || *k == '%' ||
+          *k == 0x7f) {
+        secure_wipe(key, sizeof(key));
         return admin_err(state, client, "channel.bad_key",
                          "a channel key has no spaces, commas or control characters",
                          NULL);
+      }
     char old_key[64] = "";
     bool existed = chan_active_key(state, chan, old_key, sizeof(old_key));
-    chan_store(state, chan, key);
+    if (!chan_store(state, chan, key)) {
+      secure_wipe(key, sizeof(key));
+      secure_wipe(old_key, sizeof(old_key));
+      return admin_err(state, client, "channel.full",
+                       "the channel table is full, so the channel was not added",
+                       "channel del / purge");
+    }
     reply_t r;
     reply_init(&r);
     reply_ok(&r, "channel.added");
     reply_kv(&r, "name", chan);
     if (key[0]) reply_kv(&r, "key", key);
     if (old_key[0]) reply_kv(&r, "old_key", old_key);
+    secure_wipe(key, sizeof(key));
+    secure_wipe(old_key, sizeof(old_key));
     reply_kvb(&r, "existed", existed);
     {
       char ml[4];
@@ -10438,6 +10797,11 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
     if (!payload || !payload[0])
       return admin_err(state, client, "channel.usage", "say which channel",
                        "channel del <#chan>");
+    if (!chan_name_valid(payload))   /* HL3-5: no junk tombstone */
+      return admin_err(state, client, "channel.bad_name",
+                       "a channel name starts with # or & and has no spaces, "
+                       "commas or control characters",
+                       "channel del #name");
     char old_key[64];
     bool existed = chan_active_key(state, payload, old_key, sizeof(old_key));
     secure_wipe(old_key, sizeof(old_key));
@@ -10445,6 +10809,8 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
      * beats all of them: the settings and bans go with the channel. */
     time_t now = hub_chan_del_stamp(state, payload);
     hub_chan_cascade_del(state, payload, now, true);
+    /* Always a tombstone, also for a channel this hub has not learned yet:
+     * peers that hold it must drop it (the name is validated above, HL3-5). */
     hub_storage_update_global_entry(state, "c", payload, "", "del", now);
     state->config_dirty = true;
     char sync_msg[256];
@@ -10646,12 +11012,9 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
     usnprintf(old, sizeof(old), "%s", state->bind_ip[0] ? state->bind_ip : "0.0.0.0");
     usnprintf(state->bind_ip, sizeof(state->bind_ip), "%s", canon);
     state->config_dirty = true;
-    time_t now = time(NULL);
-    char sync_msg[256];
-    usnprintf(sync_msg, sizeof(sync_msg), "bind_ip|%s|%ld\n", canon, (long)now);
-    hub_broadcast_sync_to_peers(state, sync_msg, -1);
-    return hub_set_reply(state, client, "bindip", old, state->bind_ip, true,
-                         linked_peer_count(state));
+    /* hub-local: no sync line (no peer reads one, and it told every peer our
+     * bind address), so no "synced to" either (review HL3-7) */
+    return hub_set_reply(state, client, "bindip", old, state->bind_ip, true, -1);
   }
 
   case CMD_ADMIN_SET_HUB_NAME: {
@@ -10680,12 +11043,9 @@ static bool handle_admin_command(hub_state_t *state, hub_client_t *client,
     usnprintf(old, sizeof(old), "%d", state->port);
     state->port = (int)uport;
     state->config_dirty = true;
-    time_t now = time(NULL);
-    char sync_msg[256];
-    usnprintf(sync_msg, sizeof(sync_msg), "port|%d|%ld\n", state->port, (long)now);
-    hub_broadcast_sync_to_peers(state, sync_msg, -1);
+    /* hub-local: no sync line, no "synced to" (review HL3-7) */
     usnprintf(val, sizeof(val), "%d", state->port);
-    return hub_set_reply(state, client, "port", old, val, true, linked_peer_count(state));
+    return hub_set_reply(state, client, "port", old, val, true, -1);
   }
 
   case CMD_ADMIN_LIST_ALLOWLIST:
@@ -11379,12 +11739,14 @@ static void generate_request_id(char *out_id, size_t len) {
  * Thread-safety: single-threaded event loop, no lock needed. */
 static bool op_forward_seen_check_and_add(hub_state_t *state,
                                            const char *request_id) {
-  /* Scan for existing entry. */
+  /* HL3-9 (review 2026-12-13): a 64-bit hash of the id beside each entry,
+   * so the scan compares integers and runs strcmp only on a hash match. */
+  uint64_t h = 14695981039346656037ULL;
+  for (const char *c = request_id; *c; c++) h = (h ^ (unsigned char)*c) * 1099511628211ULL;
   for (int i = 0; i < MAX_SEEN_FORWARD_IDS; i++) {
-    if (state->seen_forwards[i].request_id[0] != '\0' &&
-        strcmp(state->seen_forwards[i].request_id, request_id) == 0) {
+    const seen_forward_t *e = &state->seen_forwards[i];
+    if (e->id_hash == h && e->request_id[0] != '\0' && strcmp(e->request_id, request_id) == 0)
       return true; /* already seen */
-    }
   }
   /* Not found — insert at ring head position and advance. */
   int slot = state->seen_forward_head;
@@ -11395,6 +11757,7 @@ static bool op_forward_seen_check_and_add(hub_state_t *state,
   memmove(dst, request_id, n);
   dst[n] = '\0';
   state->seen_forwards[slot].seen_at = time(NULL);
+  state->seen_forwards[slot].id_hash = h;
   state->seen_forward_head = (slot + 1) % MAX_SEEN_FORWARD_IDS;
   return false; /* first time seeing this */
 }
@@ -11430,8 +11793,9 @@ static bool send_cmd_to_bot_after_config(hub_state_t *state, hub_client_t *bot,
                                          uint8_t cmd, const char *payload) {
   if (state->bot_config_pending) send_owed_bot_config(state, time(NULL));
   if (!peer_has_pending_writes(bot)) return send_cmd_to_bot(state, bot, cmd, payload);
-  queued_msg_t *m = queued_msg_new(cmd, LANE_BULK, (const unsigned char *)payload,
-                                   payload ? (int)strlen(payload) : 0);
+  int pay_len = payload ? (int)strlen(payload) : 0;
+  if (pay_len + 5 > MAX_BUFFER) return false; /* as send_cmd_to_bot */
+  queued_msg_t *m = queued_msg_new(cmd, LANE_BULK, (const unsigned char *)payload, pay_len);
   return m && peer_enqueue(bot, m);
 }
 
@@ -11471,6 +11835,7 @@ static pending_chan_request_t *find_pending_chan_request(hub_state_t *state,
                                                         const char *request_id) {
   for (int i = 0; i < MAX_PENDING_CHAN_REQUESTS; i++) {
     if (state->pending_chan_requests[i].active &&
+        time(NULL) - state->pending_chan_requests[i].timestamp <= CHAN_REQUEST_TIMEOUT &&
         strcmp(state->pending_chan_requests[i].request_id, request_id) == 0)
       return &state->pending_chan_requests[i];
   }
@@ -11503,6 +11868,7 @@ static void chan_own_answer(hub_state_t *state, hub_client_t *client, const char
   char res[256];
   usnprintf(res, sizeof(res), "%s|%s|%s", rid, status, detail);
   send_cmd_to_bot(state, client, CMD_USER_CHAN_RESULT, res);
+  secure_wipe(res, sizeof(res));
 }
 
 static void process_chan_request(hub_state_t *state, hub_client_t *client,
@@ -11535,6 +11901,14 @@ static void process_chan_request(hub_state_t *state, hub_client_t *client,
                     hub_who_client(state, client),
             channel);
     chan_own_answer(state, client, rid, "denied", "not a channel");
+    return;
+  }
+  /* As process_user_chan_request: a channel the network does not manage has
+   * no bot to serve it, so no election is flooded for it (review HL4-7). */
+  if (!hub_chan_live(state, channel, NULL, 0)) {
+    hub_log_warning("[HUB] CHAN_REQUEST %s from %s for unmanaged channel %s\n", kind,
+                    hub_who_client(state, client), channel);
+    chan_own_answer(state, client, rid, "denied", "not a managed channel");
     return;
   }
 
@@ -11581,30 +11955,46 @@ static void process_chan_request(hub_state_t *state, hub_client_t *client,
   usnprintf(e->reply_rid, sizeof(e->reply_rid), "%s", rid);
 }
 
+/* HL4-2: a `key` answer must come from the party the election handed the
+ * action to.  An election that is gone (expired) binds nothing: the pending
+ * request is then the only gate, as before. */
+static bool chan_reply_bound(hub_state_t *state, const hub_client_t *client, const char *id) {
+  chan_elect_t *e = ce_find(state, id);
+  if (!e) return true;
+  if (client->type == CLIENT_BOT)
+    return e->phase == CE_LOCAL_DO && strcmp(e->doing, client->id) == 0;
+  if (client->type != CLIENT_HUB) return false;
+  if (!e->origin)  /* a relay: never the link the question came down */
+    return !(client->fd == e->from_fd && client->conn_serial == e->from_serial);
+  if (e->phase != CE_MESH_DO) return false;
+  for (int i = 0; i < e->hub_n; i++)
+    if (strcmp(e->hubs[i].uuid, e->doing) == 0 && e->hubs[i].fd == client->fd &&
+        e->hubs[i].serial == client->conn_serial)
+      return true;
+  return false;
+}
+
+/* Keep the data tail intact, including any pipes in a channel key. */
+static bool chan_reply_fields(const char *payload, char id[64], char kind[8],
+                              char channel[MAX_CHAN]) {
+  char status[16];
+  if (strlen(payload) >= MAX_BUFFER ||
+      usscanf(payload, "%63[^|]|%7[^|]|%64[^|]|%15[^|]", id, kind, channel, status) != 4)
+    return false;
+  size_t pos = strlen(id) + strlen(kind) + strlen(channel) + strlen(status) + 3;
+  if (payload[pos] != '|') return false;
+  return strcmp(kind, "key") || strcmp(status, "ok") || payload[pos + 1];
+}
+
 /* A bot answering a request (today only `key`).  Route it to the requester if
  * it is ours, otherwise back down the peer fd the request arrived on. */
 static void process_chan_reply(hub_state_t *state, hub_client_t *client,
                                char *payload) {
-  char request_id[64], kind[8], channel[MAX_CHAN], status[16];
-  const char *data = "";
-
-  /* Parsed straight out of `payload`: the %[^|] conversions do not write to
-   * their source, so there is no second copy of the key to wipe afterwards. */
-  if (usscanf(payload, "%63[^|]|%7[^|]|%64[^|]|%15[^|]", request_id, kind,
-             channel, status) != 4) {
+  char request_id[64], kind[8], channel[MAX_CHAN];
+  if (!chan_reply_fields(payload, request_id, kind, channel)) {
     hub_log_warning("[HUB] Invalid CHAN_REPLY payload from %s\n", hub_who_client(state, client));
     return;
   }
-  /* The data field is the remainder after the 4th '|' — a channel key may
-   * contain anything but whitespace, so it is never re-split. */
-  int bars = 0;
-  for (const char *p = payload; *p; p++) {
-    if (*p == '|' && ++bars == 4) {
-      data = p + 1;
-      break;
-    }
-  }
-
   pending_chan_request_t *req = find_pending_chan_request(state, request_id);
   if (!req) {
     /* Late or duplicate answer — the first one already went home. */
@@ -11623,10 +12013,11 @@ static void process_chan_reply(hub_state_t *state, hub_client_t *client,
   /* A bot answering its own request tells us nothing. */
   if (strcmp(client->id, req->requester_uuid) == 0)
     return;
-
-  char out[MAX_BUFFER];
-  usnprintf(out, sizeof(out), "%s|%s|%s|%s|%s", request_id, kind, channel,
-           status, data);
+  if (!chan_reply_bound(state, client, request_id)) {
+    hub_log_warning("[HUB] CHAN_REPLY (id:%s) from %s is not the elected answerer — dropped\n",
+                    request_id, hub_who_client(state, client));
+    return;
+  }
 
   if (req->origin_fd == -1) {
     hub_client_t *target = NULL;
@@ -11638,7 +12029,7 @@ static void process_chan_reply(hub_state_t *state, hub_client_t *client,
         break;
       }
     }
-    if (target && send_cmd_to_bot(state, target, CMD_CHAN_REPLY, out))
+    if (target && send_cmd_to_bot(state, target, CMD_CHAN_REPLY, payload))
       hub_log_info("[HUB] CHAN_REPLY %s for %s delivered to %s\n", kind, channel,
               hub_who(state, 'b', req->requester_uuid));
     else
@@ -11649,7 +12040,7 @@ static void process_chan_reply(hub_state_t *state, hub_client_t *client,
       hub_client_t *c = state->clients[i];
       if (c->type == CLIENT_HUB && c->authenticated &&
           c->fd == req->origin_fd && c->conn_serial == req->origin_serial) {
-        if (!peer_send_urgent(state, c, CMD_CHAN_FWD_REPLY, out))
+        if (!peer_send_urgent(state, c, CMD_CHAN_FWD_REPLY, payload))
           hub_log_warning("[HUB] URGENT queue full routing CHAN_REPLY to peer fd=%d\n",
                   c->fd);
         else
@@ -11661,19 +12052,18 @@ static void process_chan_reply(hub_state_t *state, hub_client_t *client,
   }
 
   req->active = false;
-  secure_wipe(out, sizeof(out));
 }
 
 static void process_forward_chan_reply(hub_state_t *state, hub_client_t *client,
                                        char *payload) {
-  char request_id[64];
-  if (usscanf(payload, "%63[^|]", request_id) != 1) {
+  char request_id[64], kind[8], channel[MAX_CHAN];
+  if (!chan_reply_fields(payload, request_id, kind, channel)) {
     hub_log_warning("[HUB] Invalid CHAN_FWD_REPLY from peer fd=%d\n", client->fd);
     return;
   }
   pending_chan_request_t *req = find_pending_chan_request(state, request_id);
-  if (!req)
-    return; /* not ours, or already answered */
+  if (!req || strcmp(kind, req->kind) || strcasecmp(channel, req->channel)) return;
+  if (!chan_reply_bound(state, client, request_id)) return;
 
   if (req->origin_fd == -1) {
     for (int i = 0; i < state->client_count; i++) {
@@ -11957,6 +12347,7 @@ static bool ce_try_local_batch(hub_state_t *state, chan_elect_t *e) {
       continue;
     }
     usnprintf(e->doing, sizeof(e->doing), "%s", b->uuid);
+    chanwho_reset(&e->who);
     e->phase = CE_LOCAL_DO;
     e->phase_at = time(NULL);
     return true;
@@ -11991,7 +12382,7 @@ static void ce_probe_local(hub_state_t *state, chan_elect_t *e) {
   e->bot_n = 0;
   for (int i = 0; i < state->client_count && e->bot_n < MAX_CLIENTS; i++) {
     hub_client_t *c = state->clients[i];
-    if (c->type != CLIENT_BOT || !c->authenticated) continue;
+    if (c->type != CLIENT_BOT || !c->authenticated || c->superseded) continue;
     if (strcmp(c->id, e->requester) == 0) continue; /* it cannot help itself */
     if (ce_target(e, c->id)) continue;               /* nor can a batch's bots */
     chan_elect_bot_t *b = &e->bots[e->bot_n++];
@@ -12034,6 +12425,7 @@ static bool ce_try_local(hub_state_t *state, chan_elect_t *e) {
       continue;
     }
     usnprintf(e->doing, sizeof(e->doing), "%s", b->uuid);
+    chanwho_reset(&e->who);
     e->phase = CE_LOCAL_DO;
     e->phase_at = time(NULL);
     return true;
@@ -12433,11 +12825,27 @@ static void ce_done_up(hub_state_t *state, chan_elect_t *e, const char *bot_uuid
   ce_done_up_id(state, e, e->id, bot_uuid, bot_nick, status, detail);
 }
 
-/* ELECT_DO for election e to peer p.  A `mode` job reads the C| modes and c|
- * key the console stored just before the election started, and those travel
- * as CMD_PEER_BCAST on LANE_DELTA: the DO goes on the same lane so it stays
- * behind them on every link (URGENT jumped them, and the bot set the previous
- * key -- nightly ring 2026-12-12).  Every other kind stays URGENT. */
+/* The mode election follows the C| and c| broadcasts on the delta lane. Its
+ * first FWD sets the route for DO, so a relay also follows the broadcast's
+ * split horizon. A shortcut past the broadcast can apply stale settings. */
+static void ce_fwd_send(hub_state_t *state, int from_fd, bool mode, const char *payload) {
+  const mesh_hub_t *sender = mode && from_fd >= 0 ? split_horizon_sender(state, from_fd) : NULL;
+  for (int i = 0; i < state->client_count; i++) {
+    hub_client_t *c = state->clients[i];
+    if (c->type != CLIENT_HUB || !c->authenticated || c->fd == from_fd ||
+        (sender && split_horizon_has(state, sender, c)))
+      continue;
+    if (!mode) {
+      peer_send_urgent(state, c, CMD_CHAN_ELECT_FWD, payload);
+      continue;
+    }
+    queued_msg_t *m = queued_msg_new(CMD_CHAN_ELECT_FWD, LANE_DELTA,
+                                     (const unsigned char *)payload, (int)strlen(payload));
+    if (m) peer_enqueue(c, m);
+  }
+}
+
+/* ELECT_DO follows the same mode broadcasts as ELECT_FWD on each hop. */
 static bool ce_do_send(hub_state_t *state, const chan_elect_t *e, hub_client_t *p,
                        const char *payload) {
   if (strcmp(e->kind, "mode") != 0) return peer_send_urgent(state, p, CMD_CHAN_ELECT_DO, payload);
@@ -12483,6 +12891,7 @@ static void ce_try_hub(hub_state_t *state, chan_elect_t *e) {
       for (int j = 0; j < e->tg_n; j++)
         if (e->tg[j].st == 'p') e->tg[j].st = 'd';
       usnprintf(e->doing, sizeof(e->doing), "%s", h->uuid);
+      chanwho_reset(&e->who);
       e->phase = CE_MESH_DO;
       e->phase_at = time(NULL);
       return;
@@ -12522,8 +12931,8 @@ static bool ce_mesh_settling(const hub_state_t *state, time_t now) {
 static bool ce_new_local_bot(const hub_state_t *state, const chan_elect_t *e) {
   for (int i = 0; i < state->client_count; i++) {
     const hub_client_t *c = state->clients[i];
-    if (c->type != CLIENT_BOT || !c->authenticated || strcmp(c->id, e->requester) == 0 ||
-        ce_target(e, c->id))
+    if (c->type != CLIENT_BOT || !c->authenticated || c->superseded ||
+        strcmp(c->id, e->requester) == 0 || ce_target(e, c->id))
       continue;
     bool asked = false;
     for (int j = 0; j < e->bot_n && !asked; j++) asked = strcmp(e->bots[j].uuid, c->id) == 0;
@@ -12561,11 +12970,7 @@ static void ce_local_exhausted(hub_state_t *state, chan_elect_t *e) {
   char fwd[MAX_MASK_LEN + 320];
   usnprintf(fwd, sizeof(fwd), "%s|%s|%s|%s|%s|%s|%s|%lld", e->id, state->hub_uuid,
            e->kind, e->channel, e->requester, e->nick, e->hostmask, (long long)time(NULL));
-  for (int i = 0; i < state->client_count; i++) {
-    hub_client_t *c = state->clients[i];
-    if (c->type == CLIENT_HUB && c->authenticated)
-      peer_send_urgent(state, c, CMD_CHAN_ELECT_FWD, fwd);
-  }
+  ce_fwd_send(state, -1, strcmp(e->kind, "mode") == 0, fwd);
   e->flooded = true;
   e->phase = CE_MESH_WAIT;
   e->phase_at = time(NULL);
@@ -12581,7 +12986,11 @@ static chan_elect_t *ce_start_x(hub_state_t *state, const char *kind, const char
   if (strcmp(kind, "key") == 0) {
     char rid[64];
     generate_request_id(rid, sizeof(rid));
-    if (add_pending_chan_request(state, rid, requester, kind, channel, -1) < 0) return NULL;
+    if (add_pending_chan_request(state, rid, requester, kind, channel, -1) < 0) {
+      /* ce_alloc counted it; the election never ran (HL4-12) */
+      if (g_hub_stats.el_started) g_hub_stats.el_started--;
+      return NULL;
+    }
     usnprintf(e->id, sizeof(e->id), "%s", rid);
   } else {
     generate_request_id(e->id, sizeof(e->id));
@@ -12857,18 +13266,18 @@ static void process_chan_elect_fwd(hub_state_t *state, hub_client_t *client,
 
   chan_elect_t *e = ce_alloc(state, ce_own_requester(state, requester), kind, channel);
   if (!e) {
+    if (strcmp(kind, "key") == 0) return;
     /* logged; the origin hears no answer from us, but the hubs behind us
      * still get the question */
-    for (int i = 0; i < state->client_count; i++) {
-      hub_client_t *c = state->clients[i];
-      if (c->type == CLIENT_HUB && c->authenticated && c != client)
-        peer_send_urgent(state, c, CMD_CHAN_ELECT_FWD, payload);
-    }
+    ce_fwd_send(state, client->fd, strcmp(kind, "mode") == 0, payload);
     return;
   }
   /* A key travels home as CHAN_REPLY through the pending table, hop by hop. */
-  if (strcmp(kind, "key") == 0)
-    add_pending_chan_request(state, id, requester, kind, channel, client->fd);
+  if (strcmp(kind, "key") == 0 &&
+      add_pending_chan_request(state, id, requester, kind, channel, client->fd) < 0) {
+    if (g_hub_stats.el_started) g_hub_stats.el_started--;
+    return;
+  }
   e->active = true;
   e->from_fd = client->fd;
   e->from_serial = client->conn_serial;
@@ -12878,11 +13287,7 @@ static void process_chan_elect_fwd(hub_state_t *state, hub_client_t *client,
   usnprintf(e->requester, sizeof(e->requester), "%s", requester);
   usnprintf(e->nick, sizeof(e->nick), "%s", nick);
   usnprintf(e->hostmask, sizeof(e->hostmask), "%s", hostmask);
-  for (int i = 0; i < state->client_count; i++) {
-    hub_client_t *c = state->clients[i];
-    if (c->type == CLIENT_HUB && c->authenticated && c != client)
-      peer_send_urgent(state, c, CMD_CHAN_ELECT_FWD, payload);
-  }
+  ce_fwd_send(state, client->fd, strcmp(kind, "mode") == 0, payload);
   ce_probe_local(state, e);
   hub_log_debug("[CHANREQ] Election %s from peer fd=%d: %s %s on %s, %d local bot(s) asked\n",
                 e->id, client->fd, kind, nick[0] ? nick : requester, channel, e->bot_n);
@@ -13094,6 +13499,7 @@ void hub_chan_elect_tick(hub_state_t *state, time_t now) {
       break;
     case CE_LOCAL_DO:
       if (now - e->phase_at < CHAN_ELECT_DO_WAIT) break;
+      chanwho_reset(&e->who);
       for (int j = 0; j < e->bot_n; j++)
         if (strcmp(e->bots[j].uuid, e->doing) == 0)
           usnprintf(e->bots[j].reason, sizeof(e->bots[j].reason), "no answer");
@@ -13236,7 +13642,7 @@ static bool console_admin_op(int cmd) {
   case CMD_ADMIN_POOL:          case CMD_ADMIN_NETWORK:
   case CMD_ADMIN_SET_SSH:
   case CMD_ADMIN_UPGRADE_NET:     case CMD_ADMIN_UPGRADE_STATUS:
-  case CMD_ADMIN_BOT_RESYNC:
+  case CMD_ADMIN_BOT_RESYNC:     case CMD_ADMIN_FLOOD:
   case CMD_CHAN_WHO:
     return true;
   default:
@@ -13260,10 +13666,6 @@ static bool hub_admin_cmd_mutates_config(int cmd) {
   case CMD_ADMIN_CREATE_BOT:
   case CMD_ADMIN_ADD_CHANNEL:
   case CMD_ADMIN_DEL_CHANNEL:
-  case CMD_ADMIN_ADD_MASK:
-  case CMD_ADMIN_DEL_MASK:
-  case CMD_ADMIN_ADD_OPER:
-  case CMD_ADMIN_DEL_OPER:
   case CMD_ADMIN_PURGE_TOMBSTONES:
   case CMD_ADMIN_SET_PURGE_DAYS:
   case CMD_ADMIN_ADD_ADMIN:
@@ -13281,6 +13683,8 @@ static bool hub_admin_cmd_mutates_config(int cmd) {
   case CMD_ADMIN_BAN:
   case CMD_ADMIN_NET_SET:
   case CMD_ADMIN_POOL:
+  case CMD_ADMIN_ADD_DENYLIST:  /* the global form only: mf_payload_mutates */
+  case CMD_ADMIN_DEL_DENYLIST:
     return true;
   default:
     return false;
@@ -13442,7 +13846,7 @@ static const char *upgrade_history_result(const pending_upgrade_t *u) {
   return !moved ? "noop" : missed ? "partial" : "done";
 }
 
-static void upgrade_history_note(hub_state_t *state) {
+static bool upgrade_history_note(hub_state_t *state) {
   const pending_upgrade_t *u = &state->upgrade;
   uhist_view_t *v = calloc(1, sizeof(*v));
   uhist_node_t *nodes = u->node_count ? calloc((size_t)u->node_count, sizeof(*nodes)) : NULL;
@@ -13450,7 +13854,7 @@ static void upgrade_history_note(hub_state_t *state) {
     hub_log_error("[UPGRADE] OOM recording upgrade %s\n", u->id);
     free(v);
     free(nodes);
-    return;
+    return false;
   }
   usnprintf(v->id, sizeof(v->id), "%s", u->id);
   usnprintf(v->driver_uuid, sizeof(v->driver_uuid), "%s", state->hub_uuid);
@@ -13498,14 +13902,15 @@ static void upgrade_history_note(hub_state_t *state) {
     usnprintf(o->build, sizeof(o->build), "%s", n->is_src ? "src" : n->staged ? "bin" : "");
     o->stage_s = n->staged_at && n->stage_sent ? (long long)(n->staged_at - n->stage_sent) : 0;
   }
-  hub_uhist_put_own(state, v);
+  bool saved = hub_uhist_put_own(state, v);
   free(nodes);
   free(v);
+  return saved;
 }
 
 /* End the run: lift the freeze and record why it stopped.  The table stays
  * behind so CMD_ADMIN_UPGRADE_STATUS can still explain what happened. */
-static void upgrade_finish(hub_state_t *state, upgrade_phase_t phase,
+static bool upgrade_finish(hub_state_t *state, upgrade_phase_t phase,
                            const char *summary) {
   pending_upgrade_t *u = &state->upgrade;
   /* Keep the plan of a run that actually got somewhere: a node that was down
@@ -13539,7 +13944,7 @@ static void upgrade_finish(hub_state_t *state, upgrade_phase_t phase,
   u->active = false;
   u->phase = phase;
   upgrade_clean(u->summary, sizeof(u->summary), summary);
-  upgrade_history_note(state); /* before this hub can replace itself */
+  bool saved = upgrade_history_note(state); /* before this hub can replace itself */
   hub_opt_flag_set(state, OPT_CONFIG_FROZEN, false);
   hub_log_info("[UPGRADE] Run %s %s: %s\n", u->id, upgrade_phase_name(phase),
           u->summary);
@@ -13548,6 +13953,7 @@ static void upgrade_finish(hub_state_t *state, upgrade_phase_t phase,
    * Before this hub restarts onto the step itself, so the decision is on
    * disk when the new build boots. */
   plan_note_run_end(state, phase);
+  return saved;
 }
 
 /* Tell every node that already moved (or is moving) to go back, then end the
@@ -13647,7 +14053,7 @@ static upgrade_cand_t *upgrade_candidates(hub_state_t *state, int *count) {
                      state->mesh_hubs[i].name, 'h');
   for (int i = 0; i < state->client_count; i++) {
     hub_client_t *cl = state->clients[i];
-    if (cl->type != CLIENT_BOT || !cl->authenticated) continue;
+    if (cl->type != CLIENT_BOT || !cl->authenticated || cl->superseded) continue;
     char nick[64] = "";
     hub_bot_entry(state, cl->id, "n", nick, sizeof(nick));
     upgrade_cand_add(c, &n, UPGRADE_CAND_MAX, cl->id, nick, 'b');
@@ -13742,6 +14148,52 @@ static const char *upgrade_node_variant(const pending_upgrade_t *u,
   return n->want_variant[0] ? n->want_variant : u->variant;
 }
 
+/* A COMMIT of this hub with no build staged for it (review UP-6): start the
+ * stage child on it and wait (hub_upgrade_commit_wait_tick), so the event
+ * loop never downloads or tests a build itself.  True = waiting; false = the
+ * build is staged, commit now.  peer: the hub the COMMIT came from, "" =
+ * this hub drives the run. */
+static bool upgrade_commit_defer(hub_state_t *state, const char *id, const char *ver,
+                                 const char *variant, const char *peer) {
+  char code[16], note[192];
+  if (hub_update_stage_state(id, ver, variant, code, sizeof(code), note, sizeof(note)) == 1)
+    return false;
+  if (strcmp(state->commit_wait_id, id) == 0) return true; /* a repeat: the stage is on it */
+  hub_update_stage_start(state->executable_path, id, ver, variant);
+  usnprintf(state->commit_wait_id, sizeof(state->commit_wait_id), "%s", id);
+  usnprintf(state->commit_wait_ver, sizeof(state->commit_wait_ver), "%s", ver);
+  usnprintf(state->commit_wait_var, sizeof(state->commit_wait_var), "%s", variant ? variant : "");
+  usnprintf(state->commit_wait_peer, sizeof(state->commit_wait_peer), "%s", peer);
+  hub_log_info("[UPGRADE] Commit %s: no build staged yet; staging %s first\n", id, ver);
+  return true;
+}
+
+/* This hub, the last node of the run it drove, could not take its build.
+ * The other nodes are already on the target and the freeze is lifted; only
+ * this hub stayed behind.  Say so in the summary rather than leaving the run
+ * reading "done" with no explanation. */
+static void upgrade_self_failed(hub_state_t *state, upgrade_node_t *n, const char *ver,
+                                const char *err) {
+  pending_upgrade_t *u = &state->upgrade;
+  n->state = UPG_NODE_FAILED;
+  usnprintf(n->reason, sizeof(n->reason), "%s", err ? err : "failed");
+  char why[192];
+  usnprintf(why, sizeof(why),
+           "%d node(s) upgraded, but this hub stayed on %s: %s",
+           upgrade_count(u, UPG_NODE_DONE, 0), HUB_VERSION,
+           err ? err : "unknown error");
+  upgrade_clean(u->summary, sizeof(u->summary), why);
+  u->phase = UPG_FAILED;
+  n->done_at = time(NULL);
+  upgrade_history_note(state);
+  hub_log_warning("[UPGRADE] This hub could not take %s: %s\n", ver,
+          err ? err : "unknown error");
+  if (state->plan.active) {
+    state->plan.self_target[0] = '\0';
+    plan_hold(state, why, true, "", "");
+  }
+}
+
 /* Send one node its CMD_UPGRADE_COMMIT.  A node that dropped off in the
  * meantime is marked unable rather than failing the run — Task 7 rolls it up
  * when it reconnects. */
@@ -13788,30 +14240,17 @@ static bool upgrade_commit_node(hub_state_t *state, upgrade_node_t *n) {
     /* The step is not over until this hub is seen on it: the next boot decides. */
     if (state->plan.active)
       usnprintf(state->plan.self_target, sizeof(state->plan.self_target), "%s", ver);
-    upgrade_finish(state, UPG_DONE, done_msg);
+    if (!upgrade_finish(state, UPG_DONE, done_msg)) {
+      upgrade_self_failed(state, n, ver, "could not save upgrade history");
+      return false;
+    }
 
+    /* No staged build yet: the stage child gets it ready (review UP-6) and
+     * hub_upgrade_commit_wait_tick commits then. */
+    if (upgrade_commit_defer(state, u->id, ver, variant, "")) return true;
     const char *err = NULL;
     if (!hub_update_commit(state, u->id, ver, variant, &err)) {
-      /* The other nodes are already on the target and the freeze is lifted;
-       * only this hub stayed behind.  Say so in the summary rather than
-       * leaving the run reading "done" with no explanation. */
-      n->state = UPG_NODE_FAILED;
-      usnprintf(n->reason, sizeof(n->reason), "%s", err ? err : "failed");
-      char why[192];
-      usnprintf(why, sizeof(why),
-               "%d node(s) upgraded, but this hub stayed on %s: %s",
-               upgrade_count(u, UPG_NODE_DONE, 0), HUB_VERSION,
-               err ? err : "unknown error");
-      upgrade_clean(u->summary, sizeof(u->summary), why);
-      u->phase = UPG_FAILED;
-      n->done_at = time(NULL);
-      upgrade_history_note(state);
-      hub_log_warning("[UPGRADE] This hub could not take %s: %s\n", ver,
-              err ? err : "unknown error");
-      if (state->plan.active) {
-        state->plan.self_target[0] = '\0';
-        plan_hold(state, why, true, "", "");
-      }
+      upgrade_self_failed(state, n, ver, err);
       return false;
     }
     return true; /* unreachable: hub_update_commit() exec'd */
@@ -14033,6 +14472,7 @@ static bool hub_upgrade_start(hub_state_t *state, hub_client_t *admin,
     hub_client_t *c = state->clients[i];
     if (!c->authenticated) continue;
     if (c->type == CLIENT_BOT) {
+      if (c->superseded) continue;   /* HL4-5: the old session of a reconnect */
       const char *want = "";
       if (!upgrade_selected(u, c->id, &want)) continue;
       upgrade_node_t *n =
@@ -14465,6 +14905,7 @@ static void hub_rollup_end(hub_state_t *state, const char *why, bool charge) {
   r->active = false;
   r->committed = false;
   r->staging = false;
+  r->commit_swap = false;
   r->ready_at = 0;
   r->id[0] = r->uuid[0] = r->step[0] = '\0';
 }
@@ -14508,6 +14949,241 @@ static int cfg_resync_flood(hub_state_t *state, hub_client_t *skip, const char *
       told++;
   }
   return told;
+}
+
+/* ---- bot-wide floods (CMD_BOT_FLOOD / CMD_FLOOD_CLEAR, 2.5.7 review BF-3) -- */
+
+static bool flood_kind_ok(const char *k) {
+  return !strcmp(k, "cmd") || !strcmp(k, "msg") || !strcmp(k, "ctcp") || !strcmp(k, "quiet") ||
+         !strcmp(k, "reset");
+}
+
+/* A host, a user name or "*": printable, no space, no '|', 1..FLOOD_SRC_MAX. */
+static bool flood_src_ok(const char *s) {
+  size_t n = s ? strlen(s) : 0;
+  if (n == 0 || n > FLOOD_SRC_MAX) return false;
+  for (; *s; s++)
+    if ((unsigned char)*s <= 0x20 || (unsigned char)*s >= 0x7f || *s == '|') return false;
+  return true;
+}
+
+/* How many '|'-separated fields p has (an exact shape check: wire_field
+ * cannot tell a missing field from an oversized one). */
+static int flood_fields(const char *p) {
+  int n = 1;
+  for (; *p; p++) n += *p == '|';
+  return n;
+}
+
+/* Digits only, at most 12 of them (no sign, no overflow). */
+static bool flood_num(const char *s, long long *out) {
+  size_t n = strlen(s);
+  if (n == 0 || n > 12 || strspn(s, "0123456789") != n) return false;
+  *out = atoll(s);
+  return true;
+}
+
+/* "<kind>|<source>|<n>:<s>|<since>|<until>" -> fields; false when any is bad. */
+static bool flood_parse(const char *p, char *kind, char *src, int *n, int *sec, long long *since,
+                        long long *until) {
+  char lim[32], a[16], b[16], t1[16], t2[16];
+  if (flood_fields(p) != 5 || !wire_field(p, 0, kind, FLOOD_KIND_MAX) ||
+      !wire_field(p, 1, src, FLOOD_SRC_MAX + 1) || !wire_field(p, 2, lim, sizeof(lim)) ||
+      !wire_field(p, 3, t1, sizeof(t1)) || !wire_field(p, 4, t2, sizeof(t2)))
+    return false;
+  const char *colon = strchr(lim, ':');
+  long long ln, ls;
+  if (!colon || (size_t)(colon - lim) >= sizeof(a)) return false;
+  memcpy(a, lim, (size_t)(colon - lim));
+  a[colon - lim] = '\0';
+  usnprintf(b, sizeof(b), "%s", colon + 1);
+  if (!flood_kind_ok(kind) || !flood_src_ok(src) || !flood_num(a, &ln) || !flood_num(b, &ls) ||
+      ln > 100000 || ls > 100000 || !flood_num(t1, since) || !flood_num(t2, until))
+    return false;
+  if (!strcmp(kind, "reset") && strcmp(src, "*") != 0) return false;
+  if (!strcmp(kind, "quiet") && strcmp(src, "*") != 0) return false;
+  *n = (int)ln;
+  *sec = (int)ls;
+  return true;
+}
+
+static void flood_drop_at(hub_state_t *state, int i) {
+  state->floods[i] = state->floods[--state->flood_count];
+  memset(&state->floods[state->flood_count], 0, sizeof(state->floods[0]));
+}
+
+static void flood_sweep(hub_state_t *state, time_t now) {
+  for (int i = state->flood_count - 1; i >= 0; i--)
+    if (state->floods[i].until <= now) flood_drop_at(state, i);
+}
+
+/* One reported line into the table: reset drops the bot's entries, until in
+ * the past (0 = lifted) drops the entry, else it is added or updated.  A full
+ * table gives up the entry that ends first. */
+static void flood_apply(hub_state_t *state, const char *bot, const char *kind, const char *src,
+                        int n, int sec, long long since, long long until) {
+  time_t now = time(NULL);
+  flood_sweep(state, now);
+  if (!strcmp(kind, "reset")) {
+    for (int i = state->flood_count - 1; i >= 0; i--)
+      if (!strcmp(state->floods[i].bot, bot)) flood_drop_at(state, i);
+    return;
+  }
+  int at = -1;
+  for (int i = 0; i < state->flood_count && at < 0; i++)
+    if (!strcmp(state->floods[i].bot, bot) && !strcmp(state->floods[i].kind, kind) &&
+        !strcmp(state->floods[i].source, src))
+      at = i;
+  if (until <= (long long)now) {
+    if (at >= 0) flood_drop_at(state, at);
+    return;
+  }
+  if (at < 0) {
+    if (state->flood_count < MAX_FLOOD_ENTS) {
+      at = state->flood_count++;
+    } else {
+      at = 0;
+      for (int i = 1; i < state->flood_count; i++)
+        if (state->floods[i].until < state->floods[at].until) at = i;
+    }
+    memset(&state->floods[at], 0, sizeof(state->floods[at]));
+    usnprintf(state->floods[at].bot, sizeof(state->floods[at].bot), "%s", bot);
+    usnprintf(state->floods[at].kind, sizeof(state->floods[at].kind), "%s", kind);
+    usnprintf(state->floods[at].source, sizeof(state->floods[at].source), "%s", src);
+  }
+  hub_flood_t *f = &state->floods[at];
+  f->n = n;
+  f->s = sec;
+  f->since = (time_t)(since > 0 && since <= (long long)now ? since : now);
+  f->until = (time_t)until;
+}
+
+/* A flood frame to every linked hub but `skip`. */
+static int flood_relay(hub_state_t *state, hub_client_t *skip, uint8_t cmd, const char *payload) {
+  int told = 0;
+  for (int i = 0; i < state->client_count; i++) {
+    hub_client_t *c = state->clients[i];
+    if (c->type == CLIENT_HUB && c->authenticated && c != skip &&
+        peer_send_urgent(state, c, cmd, payload))
+      told++;
+  }
+  return told;
+}
+
+/* CMD_BOT_FLOOD from one of our bots: rate-limit, check, log, keep, relay. */
+static void process_bot_flood(hub_state_t *state, hub_client_t *client, const char *payload) {
+  time_t now = time(NULL);
+  if (now - client->flood_ev_window >= CHAN_EVENT_WINDOW) {
+    client->flood_ev_window = now;
+    client->flood_ev_count = 0;
+  }
+  /* every frame counts, valid or not: junk must not be free */
+  if (client->flood_ev_count >= FLOOD_REPORT_MAX) return;
+  client->flood_ev_count++;
+  char kind[FLOOD_KIND_MAX], src[FLOOD_SRC_MAX + 1];
+  int n, sec;
+  long long since, until;
+  if (!payload || !flood_parse(payload, kind, src, &n, &sec, &since, &until)) {
+    hub_log_debug("[FLOOD] malformed CMD_BOT_FLOOD from %s dropped\n",
+                  hub_who_client(state, client));
+    return;
+  }
+  /* an ignore is minutes long; a stamp far ahead is clamped to a day */
+  if (until > (long long)now + 86400) until = (long long)now + 86400;
+  const char *who = hub_who_client(state, client);
+  if (!strcmp(kind, "reset"))
+    hub_log_debug("[FLOOD] %s reports an empty ignore table\n", who);
+  else if (until <= (long long)now)
+    hub_log_info("[FLOOD] %s: %s ignore of %s lifted\n", who, kind, src);
+  else if (!strcmp(kind, "quiet"))
+    hub_log_info("[FLOOD] %s: ignore table full within %d s: quiet mode for %lld min\n", who,
+                 sec, (until - (long long)now + 59) / 60);
+  else
+    hub_log_info("[FLOOD] %s: %s flood %d:%d from %s, ignored %lld min\n", who, kind, n, sec,
+                 src, (until - (long long)now + 59) / 60);
+  flood_apply(state, client->id, kind, src, n, sec, since, until);
+  char id[64], fwd[64 + 24 + 64 + FLOOD_KIND_MAX + FLOOD_SRC_MAX + 80];
+  generate_request_id(id, sizeof(id));
+  op_forward_seen_check_and_add(state, id);
+  int w = usnprintf(fwd, sizeof(fwd), "%s|%lld|%s|%s|%s|%d:%d|%lld|%lld", id, (long long)now,
+                    client->id, kind, src, n, sec, since, until);
+  if (w > 0 && w < (int)sizeof(fwd)) flood_relay(state, NULL, CMD_BOT_FLOOD, fwd);
+}
+
+/* id|ts of a relayed flood frame: well formed, fresh, not seen before. */
+static bool flood_fwd_fresh(hub_state_t *state, hub_client_t *peer, const char *payload,
+                            const char *what, char *uuid, size_t ucap) {
+  char id[64] = "", ts[24] = "";
+  long long t;
+  if (!wire_field(payload, 0, id, sizeof(id)) || !wire_field(payload, 1, ts, sizeof(ts)) ||
+      !wire_field(payload, 2, uuid, ucap) || !id[0] || !hub_upgrade_plan_field_ok(id) ||
+      !flood_num(ts, &t) || !hub_uuid_valid(uuid)) {
+    hub_log_warning("[HUB] Malformed %s from peer %s\n", what, peer->ip);
+    return false;
+  }
+  long long age = t > 0 ? (long long)time(NULL) - t : 0;
+  if (t <= 0 || age > FLOOD_FWD_TTL || age < -FLOOD_FWD_TTL) return false;
+  return !op_forward_seen_check_and_add(state, id);
+}
+
+/* The rest of a frame after its first `skip` fields. */
+static const char *flood_after(const char *p, int skip) {
+  for (int i = 0; i < skip && p; i++) {
+    p = strchr(p, '|');
+    if (p) p++;
+  }
+  return p;
+}
+
+/* CMD_BOT_FLOOD from a peer: keep it, pass it on. */
+static void process_peer_bot_flood(hub_state_t *state, hub_client_t *peer, const char *payload) {
+  char uuid[64];
+  if (!flood_fwd_fresh(state, peer, payload, "BOT_FLOOD", uuid, sizeof(uuid))) return;
+  char kind[FLOOD_KIND_MAX], src[FLOOD_SRC_MAX + 1];
+  int n, sec;
+  long long since, until;
+  const char *rest = flood_after(payload, 3);
+  if (!rest || !flood_parse(rest, kind, src, &n, &sec, &since, &until)) {
+    hub_log_warning("[HUB] Malformed BOT_FLOOD from peer %s\n", peer->ip);
+    return;
+  }
+  time_t now = time(NULL);
+  if (until > (long long)now + 86400) until = (long long)now + 86400;
+  flood_apply(state, uuid, kind, src, n, sec, since, until);
+  flood_relay(state, peer, CMD_BOT_FLOOD, payload);
+}
+
+/* CMD_FLOOD_CLEAR returns 1 when queued, 0 when absent and -1 on failure. */
+static int flood_clear_local(hub_state_t *state, const char *uuid, const char *src) {
+  for (int i = 0; i < state->client_count; i++) {
+    hub_client_t *c = state->clients[i];
+    if (c->type != CLIENT_BOT || !c->authenticated || c->superseded || c->retiring ||
+        strcmp(c->id, uuid) != 0)
+      continue;
+    queued_msg_t *m = queued_msg_new(CMD_FLOOD_CLEAR, LANE_URGENT, (const unsigned char *)src,
+                                     (int)strlen(src));
+    return m && peer_enqueue(c, m) ? 1 : -1;
+  }
+  return 0;
+}
+
+/* CMD_FLOOD_CLEAR from a peer: to our bot, else on to the other hubs. */
+static void process_peer_flood_clear(hub_state_t *state, hub_client_t *peer, const char *payload) {
+  char uuid[64], src[FLOOD_SRC_MAX + 1];
+  if (!flood_fwd_fresh(state, peer, payload, "FLOOD_CLEAR", uuid, sizeof(uuid))) return;
+  if (flood_fields(payload) != 4 || !wire_field(payload, 3, src, sizeof(src)) ||
+      !flood_src_ok(src)) {
+    hub_log_warning("[HUB] Malformed FLOOD_CLEAR from peer %s\n", peer->ip);
+    return;
+  }
+  int result = flood_clear_local(state, uuid, src);
+  if (result < 0)
+    hub_log_warning("[FLOOD] Could not queue flood clear\n");
+  else if (result)
+    hub_log_info("[FLOOD] Clear of %s for %s from another hub passed on\n", src,
+                 hub_who(state, 'b', uuid));
+  else
+    flood_relay(state, peer, CMD_FLOOD_CLEAR, payload);
 }
 
 /* ---- server rebalance (server order plan §7) ----------------------------- */
@@ -14572,9 +15248,14 @@ static void process_peer_bot_move(hub_state_t *state, hub_client_t *peer, const 
  * unplaced bot (no server under maxperhost, plan §12) up on IRC is off too,
  * with first "": force takes it off IRC. */
 static bool rebalance_off_first(const hub_state_t *state, const char *uuid, char *cur, size_t ccap,
-                                char *first, size_t fcap) {
-  if (!hub_pool_order_first(uuid, first, fcap, NULL, NULL)) return false;
+                                char *first, size_t fcap, bool *up_out) {
+  /* up_out (optional): whether the bot is linked, so a caller needs no second
+   * hub_pool_bot_link scan (HL4-11) */
+  bool have = hub_pool_order_first(uuid, first, fcap, NULL, NULL);
+  if (!have && !up_out) return false;
   const char *w = hub_pool_bot_link(state, uuid, cur, ccap);
+  if (up_out) *up_out = strcmp(w, "up") == 0;
+  if (!have) return false;
   if (!first[0]) return strcmp(w, "up") == 0;
   return strcmp(w, "up") == 0 && cur[0] && strcmp(cur, first) != 0;
 }
@@ -14598,8 +15279,8 @@ void hub_rebalance_tick(hub_state_t *state, time_t now) {
     bool back = true;
     for (int i = 0; i < rb->wn && back; i++) {
       char cur[POOL_UUID_LEN + 1], first[POOL_UUID_LEN + 1];
-      bool off = rebalance_off_first(state, rb->wave[i], cur, sizeof(cur), first, sizeof(first));
-      bool up = strcmp(hub_pool_bot_link(state, rb->wave[i], cur, sizeof(cur)), "up") == 0;
+      bool up = false;
+      bool off = rebalance_off_first(state, rb->wave[i], cur, sizeof(cur), first, sizeof(first), &up);
       back = !off && (up || !first[0]);
     }
     long long since = (long long)(now - rb->wave_at);
@@ -14620,7 +15301,7 @@ void hub_rebalance_tick(hub_state_t *state, time_t now) {
   for (int pass = 0; pass < 2 && !rb->wn; pass++)
     for (int i = 0; i < n && rb->wn < size; i++) {
       char cur[POOL_UUID_LEN + 1], first[POOL_UUID_LEN + 1], org[MAX_MASK_LEN];
-      if (!rebalance_off_first(state, ids[i], cur, sizeof(cur), first, sizeof(first))) continue;
+      if (!rebalance_off_first(state, ids[i], cur, sizeof(cur), first, sizeof(first), NULL)) continue;
       if ((pass == 0) != !first[0]) continue;
       bool again = false;
       for (int k = 0; k < rb->ndone && !again; k++) again = strcmp(rb->done[k], ids[i]) == 0;
@@ -14799,6 +15480,7 @@ static void hub_rollup_consider(hub_state_t *state, const char *uuid,
 
   r->active = true;
   r->committed = false;
+  r->commit_swap = false;
   r->node_kind = node_kind;
   generate_request_id(r->id, sizeof(r->id));
   usnprintf(r->uuid, sizeof(r->uuid), "%s", uuid);
@@ -14843,9 +15525,10 @@ static bool hub_rollup_note_ready(hub_state_t *state, const char *payload) {
   wire_field(payload, 0, id, sizeof(id));
   if (!r->active || !id[0] || strcmp(r->id, id) != 0) return false;
   wire_field(payload, 1, uuid, sizeof(uuid));
+  if (strcmp(uuid, r->uuid) != 0) return true; /* not the node we asked */
+  if (r->ready_at || r->staging || r->committed) return true;
   wire_field(payload, 6, okbuf, sizeof(okbuf));
   wire_field(payload, 7, reason, sizeof(reason));
-  if (strcmp(uuid, r->uuid) != 0) return true; /* not the node we asked */
 
   if (okbuf[0] != '1') {
     hub_rollup_end(state, reason[0] ? reason : "node cannot take it", true);
@@ -14879,6 +15562,7 @@ static void hub_rollup_commit(hub_state_t *state) {
     return;
   }
   r->committed = true;
+  r->commit_swap = false;
   r->started = time(NULL);
   hub_log_info("[ROLLUP] COMMIT %s -> %s (%s)\n", r->id, hub_who(state, 0, r->uuid), r->step);
 }
@@ -14895,6 +15579,18 @@ static bool hub_rollup_note_progress(hub_state_t *state, const char *payload) {
   wire_field(payload, 3, code, sizeof(code));
   wire_field(payload, 4, note, sizeof(note));
   r->stage_last = time(NULL);
+  if (r->committed) {
+    /* Committed with nothing staged, a 2.5.7 node stages first (review
+     * UT-4/UP-6) and commits itself once staged: never a second COMMIT. */
+    if (strcmp(phase, "staged") == 0) {
+      r->commit_swap = true;
+    } else if (strcmp(phase, "failed") == 0) {
+      char why[192];
+      usnprintf(why, sizeof(why), "%s: %s", code[0] ? code : "stage", note);
+      hub_rollup_end(state, why, true);
+    }
+    return true;
+  }
   if (strcmp(phase, "ready") == 0) {
     char frame[80];
     usnprintf(frame, sizeof(frame), "%s", r->id);
@@ -14957,7 +15653,10 @@ static bool hub_rollup_note_result(hub_state_t *state, const char *payload) {
   if (strcmp(uuid, r->uuid) != 0) return true; /* not the node we asked */
   wire_field(payload, 2, status, sizeof(status));
   wire_field(payload, 3, ver, sizeof(ver));
-  wire_field(payload, 4, detail, sizeof(detail));
+  /* the detail is free text and may hold '|' (as in hub_upgrade_note_result);
+   * upgrade_clean maps '|' and control bytes in place */
+  wire_tail(payload, 4, detail, sizeof(detail));
+  upgrade_clean(detail, sizeof(detail), detail);
   if (strcmp(status, "ok") != 0) {
     hub_rollup_end(state, detail[0] ? detail : status, true);
     return true;
@@ -15046,8 +15745,11 @@ static void hub_rollup_settle(hub_state_t *state, time_t now) {
     return;
   if (r->plan_set > 0 && now - r->plan_set > ROLLUP_PLAN_TTL)
     hub_rollup_forget(state, "expired: the stragglers never came back within 7 days");
-  else if (!hub_rollup_owed(state))
-    hub_rollup_forget(state, "complete: every bot and hub is on the target");
+  else if (now - r->owed_at >= ROLLUP_OWED_SECS) {
+    r->owed_at = now; /* HL4-13 */
+    if (!hub_rollup_owed(state))
+      hub_rollup_forget(state, "complete: every bot and hub is on the target");
+  }
 }
 
 /* Hubs have no presence frame of their own here: the mesh gossip carries
@@ -15096,7 +15798,8 @@ static void hub_rollup_tick(hub_state_t *state, time_t now) {
   hub_rollup_scan_hubs(state);
   if (!r->active) return;
   /* READY, and no word that it can stage: an older build. */
-  if (r->ready_at && now - r->ready_at >= ROLLUP_STAGE_WAIT) {
+  if (r->ready_at && !r->staging && !r->committed &&
+      now - r->ready_at >= ROLLUP_STAGE_WAIT) {
     hub_rollup_commit(state);
     return;
   }
@@ -15109,6 +15812,14 @@ static void hub_rollup_tick(hub_state_t *state, time_t now) {
     return;
   }
   if (now - r->started <= ROLLUP_TIMEOUT) return;
+  /* Committed with nothing staged and staging now (review UT-4/UP-6): alive
+   * while its beats come, up to the stage's own limit. */
+  if (r->committed && r->stage_last >= r->started &&
+      now - r->started <= UPGRADE_BUILD_SECS + ROLLUP_TIMEOUT) {
+    int quiet = UPGRADE_STAGE_SILENCE;
+    if (r->commit_swap) quiet = UPGRADE_SWAP_BACK;
+    if (now - r->stage_last <= quiet) return;
+  }
   /* On the step, but no done report: it came through a hub that cannot relay
    * it, or was lost.  The bot is not behind, so charge it nothing. */
   const char *ver = r->node_kind == 'b' ? rollup_bot_version(state, r->uuid) : NULL;
@@ -15208,12 +15919,27 @@ static void plan_oldest(hub_state_t *state, char kind, const char *uuids,
   } else {
     for (int i = 0; i < state->client_count; i++) {
       const hub_client_t *c = state->clients[i];
-      if (c->type == CLIENT_BOT && c->authenticated)
+      if (c->type == CLIENT_BOT && c->authenticated && !c->superseded)
         PLAN_CONSIDER(c->id, c->bot_version, c->bot_variant);
     }
+    /* HL4-3: a roster row counts only when no live local session names the
+     * bot and it is the newest row of its uuid (a bot that moved hubs keeps
+     * a stale row under the old one). */
     for (int i = 0; i < state->roster_count; i++) {
       const bot_roster_t *e = &state->roster[i];
-      PLAN_CONSIDER(e->bot_uuid, e->version, e->variant);
+      bool skip = false;
+      for (int k = 0; k < state->client_count && !skip; k++) {
+        const hub_client_t *c = state->clients[k];
+        if (c->type == CLIENT_BOT && c->authenticated && !c->superseded &&
+            strcmp(c->id, e->bot_uuid) == 0)
+          skip = true;
+      }
+      for (int r = 0; r < state->roster_count && !skip; r++)
+        if (r != i && strcmp(state->roster[r].bot_uuid, e->bot_uuid) == 0 &&
+            (state->roster[r].reported_at > e->reported_at ||
+             (state->roster[r].reported_at == e->reported_at && r > i)))
+          skip = true;
+      if (!skip) PLAN_CONSIDER(e->bot_uuid, e->version, e->variant);
     }
   }
 #undef PLAN_CONSIDER
@@ -15326,9 +16052,7 @@ static void plan_hold(hub_state_t *state, const char *why, bool rerun, const cha
                       const char *ver) {
   upgrade_plan_t *pl = &state->plan;
   if (!pl->active) return;
-  upgrade_clean(pl->hold, sizeof(pl->hold), why);
-  for (char *c = pl->hold; *c; c++)
-    if (*c == '|') *c = '/';
+  upgrade_clean(pl->hold, sizeof(pl->hold), why); /* also maps '|' to '/' */
   pl->hold_rerun = rerun;
   usnprintf(pl->hold_uuid, sizeof(pl->hold_uuid), "%s", uuid ? uuid : "");
   usnprintf(pl->hold_ver, sizeof(pl->hold_ver), "%s", ver ? ver : "");
@@ -15366,7 +16090,8 @@ static void plan_close_step(hub_state_t *state) {
 static const char *plan_node_version(const hub_state_t *state, const char *uuid) {
   for (int i = 0; i < state->client_count; i++) {
     const hub_client_t *c = state->clients[i];
-    if (c->type == CLIENT_BOT && c->authenticated && strcmp(c->id, uuid) == 0)
+    if (c->type == CLIENT_BOT && c->authenticated && !c->superseded &&
+        strcmp(c->id, uuid) == 0)
       return c->bot_version;
   }
   /* A bot that moved hubs has an entry under each until the old one ages out: the
@@ -15415,40 +16140,72 @@ typedef struct {
   char arch[32], libc[16], base[8], last[32];
 } node_past_t;
 
-static void node_past(const hub_state_t *state, const char *uuid, node_past_t *p) {
+/* HL4-6: the stored history parsed once per call site, newest record last
+ * (store order), then looked up per node.  A view that fails to parse is NULL. */
+typedef struct {
+  uhist_view_t **v;
+  int n;
+} past_cache_t;
+
+static void past_cache_open(const hub_state_t *state, past_cache_t *pc) {
+  pc->v = NULL;
+  pc->n = 0;
+  if (state->uhist_count <= 0) return;
+  pc->v = calloc((size_t)state->uhist_count, sizeof(*pc->v));
+  if (!pc->v) return;
+  pc->n = state->uhist_count;
+  for (int r = 0; r < pc->n; r++) {
+    uhist_view_t *v = calloc(1, sizeof(*v));
+    if (v && hub_uhist_parse(state->uhist[r].body, v)) {
+      pc->v[r] = v;
+    } else if (v) {
+      hub_uhist_view_free(v);
+      free(v);
+    }
+  }
+}
+
+static void past_cache_close(past_cache_t *pc) {
+  for (int r = 0; r < pc->n; r++)
+    if (pc->v[r]) {
+      hub_uhist_view_free(pc->v[r]);
+      free(pc->v[r]);
+    }
+  free(pc->v);
+  pc->v = NULL;
+  pc->n = 0;
+}
+
+static void node_past(const past_cache_t *pc, const char *uuid, node_past_t *p) {
   memset(p, 0, sizeof(*p));
   /* Oldest first in the store: walk it backwards. */
-  for (int r = state->uhist_count - 1; r >= 0 && p->records < UPGRADE_CLASS_RECORDS; r--) {
-    uhist_view_t *v = calloc(1, sizeof(*v));
-    if (!v) return;
-    if (hub_uhist_parse(state->uhist[r].body, v)) {
-      for (int i = 0; i < v->node_count; i++) {
-        const uhist_node_t *n = &v->nodes[i];
-        if (strcmp(n->uuid, uuid) != 0) continue;
-        if (!strcmp(n->state, "already") || !strcmp(n->state, "skipped") || !strcmp(n->state, "idle"))
-          break;
-        if (!p->records) {
-          usnprintf(p->arch, sizeof(p->arch), "%s", n->arch);
-          usnprintf(p->libc, sizeof(p->libc), "%s", n->libc);
-          usnprintf(p->base, sizeof(p->base), "%s", n->base);
-          usnprintf(p->last, sizeof(p->last), "%.*s", uprec(!strcmp(n->state, "done") ? n->to : n->from, 31), !strcmp(n->state, "done") ? n->to : n->from);
-        }
-        p->records++;
-        bool bad = !strcmp(n->state, "failed") || n->code[0];
-        if (bad && p->records <= 3) {
-          p->bad++;
-          if (!p->code[0]) usnprintf(p->code, sizeof(p->code), "%s", n->code);
-        }
-        if (n->back > n->committed && n->committed && p->records <= 3 &&
-            n->back - n->committed > p->restart)
-          p->restart = n->back - n->committed;
-        long long *st = !strcmp(n->build, "src") ? &p->stage_src : &p->stage_bin;
-        if (n->stage_s > *st && p->records <= 3) *st = n->stage_s;
+  for (int r = pc->n - 1; r >= 0 && p->records < UPGRADE_CLASS_RECORDS; r--) {
+    const uhist_view_t *v = pc->v[r];
+    if (!v) continue;
+    for (int i = 0; i < v->node_count; i++) {
+      const uhist_node_t *n = &v->nodes[i];
+      if (strcmp(n->uuid, uuid) != 0) continue;
+      if (!strcmp(n->state, "already") || !strcmp(n->state, "skipped") || !strcmp(n->state, "idle"))
         break;
+      if (!p->records) {
+        usnprintf(p->arch, sizeof(p->arch), "%s", n->arch);
+        usnprintf(p->libc, sizeof(p->libc), "%s", n->libc);
+        usnprintf(p->base, sizeof(p->base), "%s", n->base);
+        usnprintf(p->last, sizeof(p->last), "%.*s", uprec(!strcmp(n->state, "done") ? n->to : n->from, 31), !strcmp(n->state, "done") ? n->to : n->from);
       }
+      p->records++;
+      bool bad = !strcmp(n->state, "failed") || n->code[0];
+      if (bad && p->records <= 3) {
+        p->bad++;
+        if (!p->code[0]) usnprintf(p->code, sizeof(p->code), "%s", n->code);
+      }
+      if (n->back > n->committed && n->committed && p->records <= 3 &&
+          n->back - n->committed > p->restart)
+        p->restart = n->back - n->committed;
+      long long *st = !strcmp(n->build, "src") ? &p->stage_src : &p->stage_bin;
+      if (n->stage_s > *st && p->records <= 3) *st = n->stage_s;
+      break;
     }
-    hub_uhist_view_free(v);
-    free(v);
   }
 }
 
@@ -15464,10 +16221,12 @@ static char node_class(const node_past_t *p) {
  * slow, and a fast host's failure shows sooner. */
 static void upgrade_apply_history(hub_state_t *state) {
   pending_upgrade_t *u = &state->upgrade;
+  past_cache_t pc;
+  past_cache_open(state, &pc);
   for (int i = 0; i < u->node_count; i++) {
     upgrade_node_t *n = &u->nodes[i];
     node_past_t p;
-    node_past(state, n->uuid, &p);
+    node_past(&pc, n->uuid, &p);
     n->cls = node_class(&p);
     long long bin = p.stage_bin * 3, src = p.stage_src * 3;
     n->stage_limit = !p.stage_bin ? UPGRADE_STAGE_GATE
@@ -15477,6 +16236,7 @@ static void upgrade_apply_history(hub_state_t *state) {
                      : src < UPGRADE_BUILD_FLOOR ? UPGRADE_BUILD_FLOOR
                      : src > UPGRADE_BUILD_SECS ? UPGRADE_BUILD_SECS : (int)src;
   }
+  past_cache_close(&pc);
 }
 
 /* Does every step have a build for this node's shape?  Only a shape history has seen
@@ -15567,7 +16327,6 @@ static void hub_plan_single_end(hub_state_t *state) {
   plan_flood(state, s, NULL);
 }
 
-/* `upgrade abort` from anywhere ends the shared copy too: its driver may be gone. */
 /* Stop this hub's copy of a plan another hub drives, and say so to the rest.  The
  * director hears it too, on the next digest if not now: a stopped copy beats a running
  * one, so it stops as well.  Nothing is rolled back and nobody takes over. */
@@ -15587,6 +16346,7 @@ static void splan_stop(hub_state_t *state, const char *why) {
   hub_config_write(state);
 }
 
+/* `upgrade abort` from anywhere ends the shared copy too: its driver may be gone. */
 static void hub_plan_cancelled(hub_state_t *state, time_t issued) {
   upgrade_plan_t *s = &state->splan;
   if (!s->active || s->started > issued || strcmp(s->driver, state->hub_uuid) == 0) return;
@@ -15725,6 +16485,12 @@ static void hub_plan_process(hub_state_t *state, hub_client_t *peer, const char 
     if (!t) break;
     if (hub_plan_parse(rest, t) && t->driver[0] && plan_beats(t, s)) {
       upgrade_plan_t *pl = &state->plan;
+      if (pl->active && pl->started != t->started && !t->active) {
+        /* HL5-2: a stopped copy of some other plan must not replace the
+         * running plan's own published copy. */
+        free(t);
+        break;
+      }
       if (pl->active) {
         if (pl->started == t->started && !t->active) {
           /* Stopped elsewhere (an admin, or the director given up for lost): stopped
@@ -15762,8 +16528,8 @@ static void hub_plan_process(hub_state_t *state, hub_client_t *peer, const char 
   }
 }
 
-/* The driver has gone quiet: the reachable hub with the lowest uuid carries on.  A
- * partition can make one on each side, both walking the same path; rev settles it. */
+/* The director beats every UPGRADE_PLAN_BEAT.  A copy that has not heard it for
+ * UPGRADE_DRIVER_SILENCE, with no link to it, stops (nobody takes over). */
 static void hub_plan_watch(hub_state_t *state, time_t now) {
   upgrade_plan_t *s = &state->splan;
   if (!s->active || !s->driver[0]) return;
@@ -15824,9 +16590,7 @@ static void hub_upgrade_prepare_late(hub_state_t *state, hub_client_t *client,
   }
 }
 
-/* The hubs an upgrade would miss: every hub known here, from its own peers and from what
- * the others report, less those reached over live links from here.  Writes their names
- * and returns how many. */
+/* True when `uuid` is one of the n entries of `list`. */
 static bool hub_uuid_listed(const char *const *list, int n, const char *uuid) {
   for (int i = 0; i < n; i++)
     if (strcmp(list[i], uuid) == 0) return true;
@@ -15855,6 +16619,9 @@ static int hub_reached(hub_state_t *state, const char *reached[HUBS_MAX]) {
   return nr;
 }
 
+/* The hubs an upgrade would miss: every hub known here, from its own peers and from what
+ * the others report, less those reached over live links from here.  Writes their names
+ * and returns how many. */
 static int upgrade_hubs_missing(hub_state_t *state, char *names, size_t size) {
   const char *reached[HUBS_MAX], *named[HUBS_MAX];
   int nr = hub_reached(state, reached), nn = 0, missing = 0;
@@ -16194,9 +16961,11 @@ static bool hub_upgrade_plan_begin(hub_state_t *state, hub_client_t *admin,
     int nc = 0;
     upgrade_cand_t *cands = upgrade_candidates(state, &nc);
     bool whole = !sel || !sel[0];
+    past_cache_t pc;
+    past_cache_open(state, &pc);
     for (int i = 0; whole && cands && i < nc; i++) {
       node_past_t p;
-      node_past(state, cands[i].uuid, &p);
+      node_past(&pc, cands[i].uuid, &p);
       char why2[192] = "";
       if (cands[i].kind != 'b' && !(hub_ver && hub_ver[0])) continue;
       const char *cur = cands[i].kind == 's' ? HUB_VERSION : plan_node_version(state, cands[i].uuid);
@@ -16204,9 +16973,11 @@ static bool hub_upgrade_plan_begin(hub_state_t *state, hub_client_t *admin,
         usnprintf(msg, msg_size, "ERROR: %.*s (on %.*s): %s",
                  uprec(cands[i].name[0] ? cands[i].name : cands[i].uuid, 60), cands[i].name[0] ? cands[i].name : cands[i].uuid, uprec(cur[0] ? cur : "?", 24), cur[0] ? cur : "?", why2);
         free(cands);
+        past_cache_close(&pc);
         return false;
       }
     }
+    past_cache_close(&pc);
     free(cands);
   }
   if (plan_steps(&np) <= 1)
@@ -16450,11 +17221,13 @@ static void upgrade_plan_preview(hub_state_t *state, const char *payload,
   if (ok) {
     int nc = 0;
     upgrade_cand_t *cands = upgrade_candidates(state, &nc);
+    past_cache_t pc;
+    past_cache_open(state, &pc);
     for (int i = 0; cands && i < nc; i++) {
       const upgrade_cand_t *c = &cands[i];
       if (c->kind != 'b' && !hub[0]) continue;
       node_past_t p;
-      node_past(state, c->uuid, &p);
+      node_past(&pc, c->uuid, &p);
       const char *online = c->kind == 'b' ? plan_node_version(state, c->uuid) : "x";
       reply_rec(r, "past");
       reply_kv(r, "name", c->name[0] ? c->name : c->uuid);
@@ -16472,6 +17245,7 @@ static void upgrade_plan_preview(hub_state_t *state, const char *payload,
       const char *cur = c->kind == 's' ? HUB_VERSION : plan_node_version(state, c->uuid);
       if (plan_node_blocked(c->kind, &p, cur, np, why2, sizeof(why2))) reply_kv(r, "blocked", why2);
     }
+    past_cache_close(&pc);
     free(cands);
   }
   char path[MAX_UPGRADE_STEPS * 65];
@@ -16559,6 +17333,9 @@ static bool admin_cron_set(hub_state_t *state, hub_client_t *client, const char 
       return admin_err(state, client, "cron.unknown_node",
                        is_hub ? "no such hub" : "no such bot", word);
   }
+  /* RV-4: a deleted bot keeps no setting, so there is nothing to set */
+  if (!is_hub && hub_revoke_find(state, uuid))
+    return admin_err(state, client, "cron.unknown_node", "that bot was deleted", word);
   char line[HS_LINE_MAX];
   if (!hub_cron_set_one(state, kind, uuid, on, line, sizeof(line)))
     return admin_err(state, client, "cron.full", "too many single-node cron settings",
@@ -16825,6 +17602,7 @@ void hub_upgrade_tick(hub_state_t *state, time_t now) {
   if (new_sec && state->peer_count == 0) hub_update_failback_confirm();
   if (new_sec) hub_cron_tick(state);
   hub_upgrade_stage_tick(state);
+  if (state->commit_wait_id[0]) hub_upgrade_commit_wait_tick(state);
   if (new_sec) hub_rollup_tick(state, now);
   hub_plan_tick(state, now);
   pending_upgrade_t *u = &state->upgrade;
@@ -16931,6 +17709,15 @@ void hub_upgrade_tick(hub_state_t *state, time_t now) {
     if (n->back_at) continue;
     int limit = n->staged ? UPGRADE_SWAP_BACK : UPGRADE_COMMIT_TIMEOUT;
     if (now - n->committed_at <= limit) continue;
+    /* Committed with nothing staged, a 2.5.7 node stages first (review
+     * UT-4/UP-6): while its beats come, it is working, up to the stage's own
+     * limit; once it says "staged", only the swap is left. */
+    int quiet = UPGRADE_STAGE_SILENCE;
+    if (strcmp(n->stage_phase, "staged") == 0) quiet = UPGRADE_SWAP_BACK;
+    if (!n->staged && n->stage_last >= n->committed_at &&
+        now - n->committed_at <= UPGRADE_BUILD_SECS + UPGRADE_COMMIT_TIMEOUT &&
+        now - n->stage_last <= quiet)
+      continue;
     n->state = UPG_NODE_FAILED;
     n->done_at = now;
     usnprintf(n->stage_code, sizeof(n->stage_code), "late");
@@ -17328,13 +18115,22 @@ static bool hub_upgrade_relay_upstream(hub_state_t *state, hub_client_t *from,
   return true;
 }
 
+/* HL5-4: a run id from a peer frame: the plan-field shape, no control bytes. */
+static bool upgrade_run_id_ok(const char *s) {
+  if (!hub_upgrade_plan_field_ok(s)) return false;
+  for (; *s; s++)
+    if ((unsigned char)*s < 0x20 || (unsigned char)*s == 0x7f) return false;
+  return true;
+}
+
 /* CMD_UPGRADE_COMMIT from a peer: go.  Only an id we acknowledged at PREPARE,
  * and only while that acknowledgement is still fresh, may commit. */
 static void process_peer_upgrade_commit(hub_state_t *state, hub_client_t *peer,
                                         const char *payload) {
   char id[64] = "", ver[64] = "", variant[8] = "", target_uuid[64] = "";
   if (!wire_field(payload, 0, id, sizeof(id)) ||
-      !wire_field(payload, 1, ver, sizeof(ver)) || !id[0] || !ver[0]) {
+      !wire_field(payload, 1, ver, sizeof(ver)) || !id[0] || !ver[0] ||
+      !upgrade_run_id_ok(id)) {
     hub_log_warning("[UPGRADE] Malformed UPGRADE_COMMIT from peer %s\n", peer->ip);
     return;
   }
@@ -17409,9 +18205,15 @@ static void process_peer_upgrade_commit(hub_state_t *state, hub_client_t *peer,
     return;
   }
 
+  const char *use_variant = variant[0] ? variant : state->follow_variant;
+  const char *from = upgrade_peer_uuid(state, peer);
+  if (!from[0]) {
+    hub_upgrade_answer_result(state, peer, id, "skip", "commit from a hub this hub cannot name");
+    return;
+  }
+  if (upgrade_commit_defer(state, id, ver, use_variant, from)) return;
   const char *err = NULL;
-  if (!hub_update_commit(state, id, ver,
-                         variant[0] ? variant : state->follow_variant, &err)) {
+  if (!hub_update_commit(state, id, ver, use_variant, &err)) {
     /* Nothing was changed on disk; stay on this build and say why. */
     hub_log_warning("[UPGRADE] Commit %s refused: %s\n", id,
             err ? err : "unknown error");
@@ -17424,6 +18226,59 @@ static void process_peer_upgrade_commit(hub_state_t *state, hub_client_t *peer,
    * and hub_upgrade_report_pending() reports in after the restart. */
 }
 
+/* A deferred COMMIT of this hub (review UP-6): commit once the stage child
+ * has the build staged; answer, or fail the self node, when it could not.
+ * Runs after the stage's own report, so the driver hears "staged" or
+ * "failed" before the outcome. */
+static void hub_upgrade_commit_wait_tick(hub_state_t *state) {
+  char id[64], ver[64], var[8], from[64], code[16], note[192];
+  usnprintf(id, sizeof(id), "%s", state->commit_wait_id);
+  usnprintf(ver, sizeof(ver), "%s", state->commit_wait_ver);
+  usnprintf(var, sizeof(var), "%s", state->commit_wait_var);
+  usnprintf(from, sizeof(from), "%s", state->commit_wait_peer);
+  pending_upgrade_t *u = &state->upgrade;
+  upgrade_node_t *self = NULL;
+  if (!from[0]) {
+    for (int i = 0; i < u->node_count && !self; i++)
+      if (u->nodes[i].kind == 's') self = &u->nodes[i];
+    /* the run this hub drove, still waiting on its own commit */
+    if (strcmp(u->id, id) != 0 || !self || self->state != UPG_NODE_COMMITTED) {
+      state->commit_wait_id[0] = '\0';
+      return;
+    }
+  } else if (strcmp(state->follow_id, id) != 0) {
+    state->commit_wait_id[0] = '\0'; /* aborted or replaced meanwhile */
+    return;
+  }
+  int st = hub_update_stage_state(id, ver, var, code, sizeof(code), note, sizeof(note));
+  if (st == 0) return;
+  state->commit_wait_id[0] = '\0';
+  const char *err = NULL;
+  char why[sizeof(code) + 8 + sizeof(note)];
+  if (st > 0) {
+    if (hub_update_commit(state, id, ver, var, &err)) return; /* unreachable: exec'd */
+  } else {
+    usnprintf(why, sizeof(why), "stage %s: %s", code, note);
+    err = why;
+  }
+  hub_log_warning("[UPGRADE] Commit %s refused: %s\n", id, err ? err : "unknown error");
+  if (!from[0]) {
+    upgrade_self_failed(state, self, ver, err);
+    return;
+  }
+  /* a signature or hash that does not hold is the release's fault: the run
+   * must stop, as at COMMIT */
+  bool integrity = st < 0 ? (strcmp(code, "sig") == 0 || strcmp(code, "hash") == 0)
+                          : upgrade_err_is_integrity(err);
+  hub_client_t *peer = upgrade_find_peer(state, from);
+  if (peer)
+    hub_upgrade_answer_result(state, peer, id, integrity ? "fail" : "skip", err ? err : "failed");
+  else
+    hub_log_warning("[UPGRADE] Commit %s: hub %s is gone; no one to tell\n", id,
+                    hub_who(state, 'h', from));
+  state->follow_id[0] = '\0';
+}
+
 /* CMD_UPGRADE_ABORT from a peer: put the retained build back. */
 static void process_peer_upgrade_abort(hub_state_t *state, hub_client_t *peer,
                                        const char *payload) {
@@ -17431,6 +18286,10 @@ static void process_peer_upgrade_abort(hub_state_t *state, hub_client_t *peer,
   wire_field(payload, 0, id, sizeof(id));
   wire_field(payload, 1, uuid, sizeof(uuid));
   wire_tail(payload, 2, reason, sizeof(reason));
+  if (id[0] && !upgrade_run_id_ok(id)) {
+    hub_log_warning("[UPGRADE] Malformed UPGRADE_ABORT from peer %s\n", peer->ip);
+    return;
+  }
   hub_log_info("[UPGRADE] Abort %s from %s%s%s: %s\n", id[0] ? id : "(no id)",
           hub_who_client(state, peer), uuid[0] ? " for " : "",
           uuid[0] ? hub_who(state, 'b', uuid) : "",
@@ -17458,10 +18317,15 @@ static void process_peer_upgrade_abort(hub_state_t *state, hub_client_t *peer,
 
   /* Whether it names this hub or nobody, the run is over here: a staged build
    * must not stay behind. */
-  hub_update_stage_clear();
-  state->follow_id[0] = '\0';
-  state->follow_prepared = 0;
-  state->follow_self_ready = false;
+  /* HL5-4: only the run this hub follows is cleared; a late ABORT of an
+   * earlier run must not drop the next run's follow state and staged build. */
+  if (!state->follow_id[0] || strcmp(id, state->follow_id) == 0) {
+    hub_update_stage_clear();
+    if (state->commit_wait_peer[0]) state->commit_wait_id[0] = '\0';
+    state->follow_id[0] = '\0';
+    state->follow_prepared = 0;
+    state->follow_self_ready = false;
+  }
   /* The routes stay until the next PREPARE: the driver's aborts for the nodes behind
    * this hub may still be on their way, and they travel by this table. */
   /* Only the run that installed the build we are running may take it back.  A hub
@@ -17832,7 +18696,7 @@ static hub_client_t *bot_relay_local_target(hub_state_t *state,
 /* Hand a sealed payload to a local bot as CMD_BOT_MSG "<sender>|<sealed frame>".
  * The sender is the uuid the originating hub authenticated, which is what the
  * bot binds the GCM AAD to. */
-static bool bot_relay_deliver(hub_client_t *target, const char *sender_uuid,
+static bool bot_relay_deliver(hub_state_t *state, hub_client_t *target, const char *sender_uuid,
                               const char *sealed) {
   char forwarded[MAX_BUFFER];
   int len = usnprintf(forwarded, sizeof(forwarded), "%s|%s", sender_uuid,
@@ -17841,12 +18705,12 @@ static bool bot_relay_deliver(hub_client_t *target, const char *sender_uuid,
     hub_log_warning("[HUB] CMD_BOT_RELAY: forwarded payload too long\n");
     return false;
   }
-  if (!send_cmd_to_bot(g_state, target, CMD_BOT_MSG, forwarded)) {
-    hub_log_warning("[HUB] CMD_BOT_RELAY: write to %s failed\n", hub_who_client(g_state, target));
+  if (!send_cmd_to_bot(state, target, CMD_BOT_MSG, forwarded)) {
+    hub_log_warning("[HUB] CMD_BOT_RELAY: write to %s failed\n", hub_who_client(state, target));
     return false;
   }
   hub_log_debug("[HUB] CMD_BOT_RELAY: forwarded to %s (%d bytes)\n",
-          hub_who_client(g_state, target), len);
+          hub_who_client(state, target), len);
   return true;
 }
 
@@ -17934,7 +18798,7 @@ static void process_peer_bot_relay(hub_state_t *state, hub_client_t *peer,
   hub_client_t *t = bot_relay_local_target(state, target);
   if (t) {
     hub_log_debug("[HUB] BOT_RELAY_FWD %s: %s -> local bot %s\n", id, sender, target);
-    bot_relay_deliver(t, sender, sealed);
+    bot_relay_deliver(state, t, sender, sealed);
     return;
   }
   int sent = bot_relay_forward(state, id, origin_ts, sender, target, sealed,
@@ -18131,12 +18995,13 @@ void hub_activity_send_bans(hub_state_t *state, hub_client_t *peer) {
 }
 
 /* Queue one CMD_ACTIVITY_REPLY chunk to a bot. */
-static void activity_reply_send(hub_client_t *bot, const char *frame, int len) {
+static bool activity_reply_send(hub_state_t *state, hub_client_t *bot, const char *frame, int len) {
   queued_msg_t *m = queued_msg_new(CMD_ACTIVITY_REPLY, LANE_DELTA,
                                    (const unsigned char *)frame, len);
-  if (!m) return;
-  if (!peer_enqueue(bot, m))
-    hub_log_warning("[ACTIVITY] reply enqueue failed for %s\n", hub_who_client(g_state, bot));
+  if (!m) return false;
+  if (peer_enqueue(bot, m)) return true;
+  hub_log_warning("[ACTIVITY] reply enqueue failed for %s\n", hub_who_client(state, bot));
+  return false;
 }
 
 /* CMD_ACTIVITY_QUERY from a bot: <req_id>|users or <req_id>|masks|<uuid|*>.
@@ -18185,7 +19050,10 @@ static void process_activity_query(hub_state_t *state, hub_client_t *bot,
       }
       if (w <= 0 || w >= (int)sizeof(line)) continue;
       if (len + w > cap) {
-        activity_reply_send(bot, frame, len);
+        if (!activity_reply_send(state, bot, frame, len)) {
+          free(frame);
+          return;
+        }
         len = hdr;
       }
       memcpy(frame + len, line, (size_t)w);
@@ -18194,12 +19062,162 @@ static void process_activity_query(hub_state_t *state, hub_client_t *bot,
   }
   /* Last chunk: more=0. */
   frame[hdr - 2] = '0';
-  activity_reply_send(bot, frame, len);
+  activity_reply_send(state, bot, frame, len);
   free(frame);
+}
+
+/* 2.5.7: the bot commands the hub answers to the sender (a pull or a query).
+ * Not served until the link is sequenced both ways (HC-5): a real bot is
+ * within a round trip of that, so only a client that never finishes the
+ * framing could have the hub queue replies for it in the meantime. */
+static bool bot_cmd_is_query(int cmd) {
+  return cmd == CMD_ACTIVITY_QUERY || cmd == CMD_CONFIG_PULL || cmd == CMD_BOT_TREE_PULL ||
+         cmd == CMD_CHAN_REQUEST || cmd == CMD_USER_CHAN_REQUEST;
+}
+
+/* CMD_BOT_DELTA: one key=value change from a bot (split out of
+ * process_bot_command for the 2.5.7 rekey answer). */
+static void bot_delta_apply(hub_state_t *state, hub_client_t *client, const char *payload) {
+  /* Payload: key|value|ts
+   * Update one entry for this bot and forward a single DELTA to each peer
+   * with Lamport seq and coalesce key — replaces the old full-config push
+   * for single-field changes (hostmask, nick, etc.).
+   * Wire format forwarded to peers: b|<bot_uuid>|<key>|<value>|<ts>
+   * with two trailing fields |<origin_hub_uuid>|<lamport_seq> for the
+   * seen-set. We compose that into the payload for CMD_PEER_SYNC DELTA. */
+  char key[32], val[1024];
+  long long ts = 0; /* "key|val" with no stamp means now */
+  client->cfg_sent_valid = false; /* as for CMD_CONFIG_PUSH */
+  if (usscanf(payload, "%31[^|]|%1023[^|]|%lld", key, val, &ts) < 2) {
+    hub_log_warning("[HUB] Invalid CMD_BOT_DELTA from %s — ignoring\n",
+                    hub_who_client(state, client));
+    return;
+  }
+  if (ts == 0) ts = (long long)time(NULL);
+
+  /* 2.5.5 network id: an hl| delta is looked at first; a held bot's other
+   * deltas are not taken. */
+  if (strcmp(key, "hl") == 0) hub_bot_foreign_check(state, client, val);
+  if (client->net_mismatch) return;
+  if (client->foreign_hold) {
+    if (strcmp(key, "hl") == 0) bot_hl_store(state, client, val);
+    return;
+  }
+
+  /* Change 3 — opt 'h' (OPT_HUB_ONLY_MUTATIONS): the delta path bypasses the
+   * reject-list that process_bot_config_push enforces, letting a compromised
+   * bot mutate hub-authoritative records (a/o/m/c/p) that hub_storage routes
+   * to global storage.  Apply the same guard here so the flag is binding on
+   * every bot-write path. */
+  if ((strchr(state->opt_flags, OPT_HUB_ONLY_MUTATIONS) != NULL) &&
+      (strcmp(key, "a") == 0 || strcmp(key, "o") == 0 ||
+       strcmp(key, "m") == 0 || strcmp(key, "c") == 0 ||
+       strcmp(key, "p") == 0)) {
+    hub_log_warning("[HUB] opt 'h' active: REJECTED bot delta '%s' from %s "
+            "(hub-authoritative)\n", key, hub_who_client(state, client));
+    return;
+  }
+  /* 2.5.5 A1 defence in depth: of the per-bot keys the store takes, a bot
+   * writes only its own nick (n), hostmask (h), public key (pub) and hub
+   * list (hl).  t / seen / d are the hub's own metadata; under opt 'h' a
+   * bot may not set them either. */
+  if ((strchr(state->opt_flags, OPT_HUB_ONLY_MUTATIONS) != NULL) &&
+      (strcmp(key, "t") == 0 || strcmp(key, "seen") == 0 || strcmp(key, "d") == 0)) {
+    hub_log_warning("[HUB] opt 'h' active: REJECTED bot delta '%s' from %s "
+            "(hub metadata)\n", key, hub_who_client(state, client));
+    return;
+  }
+
+  /* Task 6 — opt 'F' (OPT_CONFIG_FROZEN): while an upgrade run is open the
+   * store does not move, or a node that restarts mid-roll comes back
+   * against a config its neighbours have not seen.  The bot's nick and
+   * hostmask still move (see process_bot_config_push). */
+  if (hub_config_frozen(state) && strcmp(key, "n") != 0 && strcmp(key, "h") != 0) {
+    hub_log_warning("[UPGRADE] config frozen: REJECTED bot delta '%s' from %s\n",
+            key, hub_who_client(state, client));
+    return;
+  }
+
+  /* Change 3b's per-bot key whitelist + value caps are enforced centrally in
+   * hub_storage_update_entry (the single choke point shared by this delta
+   * path, process_bot_config_push, process_peer_sync, and config load), so a
+   * rejected key/value simply returns "not accepted" below. */
+
+  hub_log_debug("[HUB] BOT_DELTA from %s: key=%s val=%.40s ts=%lld\n",
+          hub_who_client(state, client), key, val, ts);
+
+  bool accepted = hub_storage_update_entry(state, client->id, key,
+                                           val, "", "", (time_t)ts);
+  if (!accepted) return;
+
+  state->config_dirty = true;
+
+  /* Build the delta line forwarded to peers.
+   * Format: b|<bot_uuid>|<key>|<value>|<ts>   — the existing process_peer_sync
+   * wire format, compatible with strrchr-based timestamp parsing.
+   * The Lamport seq lives in the queued_msg_t coalesce metadata ONLY; it must
+   * NOT be embedded in the payload content because process_peer_sync uses
+   * strrchr (last pipe = timestamp) and extra trailing fields corrupt the
+   * stored value. */
+  uint64_t seq = hub_next_lamport_seq(state);
+  char delta_line[MAX_BUFFER];
+  int dlen = usnprintf(delta_line, sizeof(delta_line),
+                      "b|%s|%s|%s|%lld\n",
+                      client->id, key, val, ts);
+  if (dlen <= 0 || dlen >= (int)sizeof(delta_line)) return;
+
+  /* Forward as a single DELTA message to every peer hub.
+   * The coalesce key and Lamport seq on the queued_msg_t handle dedup. */
+  char coalesce[160];
+  usnprintf(coalesce, sizeof(coalesce), "%s|%s|%s",
+           state->hub_uuid, client->id, key);
+
+  sync_send_to_peers(state, delta_line, (size_t)dlen, -1, false, LANE_DELTA, coalesce, seq);
+
+  /* The local bots learn the new hostmask / nick from the next coalesced
+   * push (within BOT_CONFIG_PUSH_COALESCE), not one full push per delta:
+   * a reconnect burst made that O(deltas x bots) frames of the same state. */
+  broadcast_full_config_to_all_bots(state);
+}
+
+/* 2.5.7 (review 2026-12-13 CM-4): a "pub" delta from a 2.5.7 bot (68-byte
+ * hello) is answered with CMD_REKEY_ACK: "ok|<pub>" when the key this hub
+ * now stores for the bot is that one (taken now or already held), else
+ * "no|<pub>" (refused: config frozen, a held bot, ...).  The bot signs with
+ * the new key only after "ok". */
+static void bot_delta_rekey_answer(hub_state_t *state, hub_client_t *client,
+                                   const char *payload) {
+  if (!client->bot_auth_v2 || strncmp(payload, "pub|", 4) != 0) return;
+  char val[COMBINED_KEY_B64 + 1];
+  size_t n = strcspn(payload + 4, "|");
+  if (n == 0 || n > COMBINED_KEY_B64) return;
+  memcpy(val, payload + 4, n);
+  val[n] = '\0';
+  const bot_config_t *b = bot_by_uuid(state, client->id);
+  const config_entry_t *pub = b ? bot_entry_rec(b, "pub") : NULL;
+  bool ok = pub && strcmp(pub->value, val) == 0;
+  char ans[COMBINED_KEY_B64 + 8];
+  usnprintf(ans, sizeof(ans), "%s|%s", ok ? "ok" : "no", val);
+  if (!send_cmd_to_bot(state, client, CMD_REKEY_ACK, ans)) {
+    hub_log_warning("[HUB] Could not queue rekey acknowledgment to %s\n",
+                    hub_who_client(state, client));
+    client->refused = true;
+    return;
+  }
+  hub_log_info("[HUB] Rekey from %s: %s\n", hub_who_client(state, client),
+               ok ? "new key stored, acceptance queued" : "new key not stored, refusal queued");
 }
 
 static void process_bot_command(hub_state_t *state, hub_client_t *client,
                                 int cmd, char *payload) {
+  if (bot_cmd_is_query(cmd) && !(client->link_offered && client->link_rx_seq)) {
+    if (!client->query_held_logged) {
+      client->query_held_logged = true;
+      hub_log_debug("[HUB] %s sent a query (cmd 0x%02x) before the sequenced link framing: "
+                    "not answered\n", hub_who_client(state, client), (unsigned)cmd);
+    }
+    return;
+  }
   switch (cmd) {
   case CMD_PING:
     if (!HIDEPINGPONG)
@@ -18217,6 +19235,7 @@ static void process_bot_command(hub_state_t *state, hub_client_t *client,
   case CMD_BOT_IRC_SRC:
     if (hub_pool_irc_src(state, client, payload)) {
       hub_roster_mark_dirty(state, true);
+      hub_bot_config_owe(client); /* its I| (2.5.7 PL-2) */
     }
     break;
 
@@ -18271,109 +19290,10 @@ static void process_bot_command(hub_state_t *state, hub_client_t *client,
     send_config_to_bot(state, client, true);
     break;
 
-  case CMD_BOT_DELTA: {
-    /* Payload: key|value|ts
-     * Update one entry for this bot and forward a single DELTA to each peer
-     * with Lamport seq and coalesce key — replaces the old full-config push
-     * for single-field changes (hostmask, nick, etc.).
-     * Wire format forwarded to peers: b|<bot_uuid>|<key>|<value>|<ts>
-     * with two trailing fields |<origin_hub_uuid>|<lamport_seq> for the
-     * seen-set. We compose that into the payload for CMD_PEER_SYNC DELTA. */
-    char key[32], val[1024];
-    long long ts = 0; /* "key|val" with no stamp means now */
-    client->cfg_sent_valid = false; /* as for CMD_CONFIG_PUSH */
-    if (usscanf(payload, "%31[^|]|%1023[^|]|%lld", key, val, &ts) < 2) {
-      hub_log_warning("[HUB] Invalid CMD_BOT_DELTA from %s — ignoring\n",
-                      hub_who_client(state, client));
-      break;
-    }
-    if (ts == 0) ts = (long long)time(NULL);
-
-    /* 2.5.5 network id: an hl| delta is looked at first; a held bot's other
-     * deltas are not taken. */
-    if (strcmp(key, "hl") == 0) hub_bot_foreign_check(state, client, val);
-    if (client->net_mismatch) break;
-    if (client->foreign_hold) {
-      if (strcmp(key, "hl") == 0) bot_hl_store(state, client, val);
-      break;
-    }
-
-    /* Change 3 — opt 'h' (OPT_HUB_ONLY_MUTATIONS): the delta path bypasses the
-     * reject-list that process_bot_config_push enforces, letting a compromised
-     * bot mutate hub-authoritative records (a/o/m/c/p) that hub_storage routes
-     * to global storage.  Apply the same guard here so the flag is binding on
-     * every bot-write path. */
-    if ((strchr(state->opt_flags, OPT_HUB_ONLY_MUTATIONS) != NULL) &&
-        (strcmp(key, "a") == 0 || strcmp(key, "o") == 0 ||
-         strcmp(key, "m") == 0 || strcmp(key, "c") == 0 ||
-         strcmp(key, "p") == 0)) {
-      hub_log_warning("[HUB] opt 'h' active: REJECTED bot delta '%s' from %s "
-              "(hub-authoritative)\n", key, hub_who_client(state, client));
-      break;
-    }
-    /* 2.5.5 A1 defence in depth: of the per-bot keys the store takes, a bot
-     * writes only its own nick (n), hostmask (h), public key (pub) and hub
-     * list (hl).  t / seen / d are the hub's own metadata; under opt 'h' a
-     * bot may not set them either. */
-    if ((strchr(state->opt_flags, OPT_HUB_ONLY_MUTATIONS) != NULL) &&
-        (strcmp(key, "t") == 0 || strcmp(key, "seen") == 0 || strcmp(key, "d") == 0)) {
-      hub_log_warning("[HUB] opt 'h' active: REJECTED bot delta '%s' from %s "
-              "(hub metadata)\n", key, hub_who_client(state, client));
-      break;
-    }
-
-    /* Task 6 — opt 'F' (OPT_CONFIG_FROZEN): while an upgrade run is open the
-     * store does not move, or a node that restarts mid-roll comes back
-     * against a config its neighbours have not seen.  The bot's nick and
-     * hostmask still move (see process_bot_config_push). */
-    if (hub_config_frozen(state) && strcmp(key, "n") != 0 && strcmp(key, "h") != 0) {
-      hub_log_warning("[UPGRADE] config frozen: REJECTED bot delta '%s' from %s\n",
-              key, hub_who_client(state, client));
-      break;
-    }
-
-    /* Change 3b's per-bot key whitelist + value caps are enforced centrally in
-     * hub_storage_update_entry (the single choke point shared by this delta
-     * path, process_bot_config_push, process_peer_sync, and config load), so a
-     * rejected key/value simply returns "not accepted" below. */
-
-    hub_log_debug("[HUB] BOT_DELTA from %s: key=%s val=%.40s ts=%lld\n",
-            hub_who_client(state, client), key, val, ts);
-
-    bool accepted = hub_storage_update_entry(state, client->id, key,
-                                             val, "", "", (time_t)ts);
-    if (!accepted) break;
-
-    state->config_dirty = true;
-
-    /* Build the delta line forwarded to peers.
-     * Format: b|<bot_uuid>|<key>|<value>|<ts>   — the existing process_peer_sync
-     * wire format, compatible with strrchr-based timestamp parsing.
-     * The Lamport seq lives in the queued_msg_t coalesce metadata ONLY; it must
-     * NOT be embedded in the payload content because process_peer_sync uses
-     * strrchr (last pipe = timestamp) and extra trailing fields corrupt the
-     * stored value. */
-    uint64_t seq = hub_next_lamport_seq(state);
-    char delta_line[MAX_BUFFER];
-    int dlen = usnprintf(delta_line, sizeof(delta_line),
-                        "b|%s|%s|%s|%lld\n",
-                        client->id, key, val, ts);
-    if (dlen <= 0 || dlen >= (int)sizeof(delta_line)) break;
-
-    /* Forward as a single DELTA message to every peer hub.
-     * The coalesce key and Lamport seq on the queued_msg_t handle dedup. */
-    char coalesce[160];
-    usnprintf(coalesce, sizeof(coalesce), "%s|%s|%s",
-             state->hub_uuid, client->id, key);
-
-    sync_send_to_peers(state, delta_line, -1, false, LANE_DELTA, coalesce, seq);
-
-    /* The local bots learn the new hostmask / nick from the next coalesced
-     * push (within BOT_CONFIG_PUSH_COALESCE), not one full push per delta:
-     * a reconnect burst made that O(deltas x bots) frames of the same state. */
-    broadcast_full_config_to_all_bots(state);
+  case CMD_BOT_DELTA:
+    bot_delta_apply(state, client, payload);
+    bot_delta_rekey_answer(state, client, payload);
     break;
-  }
 
   case CMD_CHAN_REQUEST:
     process_chan_request(state, client, payload);
@@ -18401,6 +19321,10 @@ static void process_bot_command(hub_state_t *state, hub_client_t *client,
 
   case CMD_CHAN_EVENT:
     hub_chan_event_receive(state, client, payload);
+    break;
+
+  case CMD_BOT_FLOOD: /* 2.5.7 (BF-3) */
+    process_bot_flood(state, client, payload);
     break;
 
   case CMD_BOT_RELAY: {
@@ -18441,7 +19365,7 @@ static void process_bot_command(hub_state_t *state, hub_client_t *client,
 
     hub_client_t *target = bot_relay_local_target(state, target_uuid);
     if (target) {
-      bot_relay_deliver(target, client->id, pipe + 1);
+      bot_relay_deliver(state, target, client->id, pipe + 1);
       break;
     }
     /* Not one of ours: the target may be homed on any hub in the mesh, as
@@ -18571,8 +19495,9 @@ static void send_config_to_bot(hub_state_t *state, hub_client_t *client,
 
   /* A delta against S when S is known (every bot takes them: floor 2.5.4). */
   char *delta = NULL;
+  size_t delta_cap = 0;   /* HL5-3: wiped in full, cfgd_diff writes before it refuses */
   long dlen = -1;
-  if (!force && next && client->cfg_base) {
+  if (!force && next && client->cfg_base && !client->cfg_writing) {
     unsigned char nh[32];
     unsigned int olen = 0;
     if (EVP_Digest(payload, (size_t)len, nh, &olen, EVP_sha256(), NULL) == 1 && olen == 32) {
@@ -18581,6 +19506,7 @@ static void send_config_to_bot(hub_state_t *state, hub_client_t *client,
       cfg_hex(nh, nhex);
       size_t cap = (size_t)len * CFG_DELTA_MAX_PCT / 100 + CFGD_HEADER_LEN;
       delta = malloc(cap);
+      delta_cap = delta ? cap : 0;
       if (delta)
         dlen = cfgd_diff(client->cfg_base, client->cfg_base_len, payload, (size_t)len, bhex,
                          nhex, delta, cap);
@@ -18604,7 +19530,7 @@ static void send_config_to_bot(hub_state_t *state, hub_client_t *client,
   secure_wipe(payload, (size_t)len);
   free(payload);
   if (delta) {
-    secure_wipe(delta, dlen > 0 ? (size_t)dlen : 0);
+    secure_wipe(delta, delta_cap);
     free(delta);
   }
   client->cfg_sent_valid = false;
@@ -18622,6 +19548,13 @@ static void send_config_to_bot(hub_state_t *state, hub_client_t *client,
   m->cfg_frame = true;
   queued_msg_set_coalesce(m, state->hub_uuid,
                           hub_next_lamport_seq(state), coalesce);
+  bool is_delta = dlen > 0;
+  if (!peer_enqueue(client, m)) {
+    if (next) { secure_wipe(next, (size_t)len); free(next); }
+    client->cfg_owed = g_cfg_owed = true;
+    g_hub_stats.cfg_lost++;
+    return;
+  }
   /* The queued frame's result: replaces any earlier queued one's. */
   if (client->cfg_next) {
     secure_wipe(client->cfg_next, client->cfg_next_len);
@@ -18631,17 +19564,6 @@ static void send_config_to_bot(hub_state_t *state, hub_client_t *client,
   client->cfg_next_len = (size_t)len;
   client->cfg_queued = true;
   client->cfg_owed = false;
-  bool is_delta = dlen > 0;
-  if (!peer_enqueue(client, m)) {
-    /* peer_enqueue freed m; the frame never queued. */
-    secure_wipe(client->cfg_next, client->cfg_next_len);
-    free(client->cfg_next);
-    client->cfg_next = NULL;
-    client->cfg_next_len = 0;
-    client->cfg_queued = false;
-    g_hub_stats.cfg_lost++;
-    return;
-  }
   if (is_delta) {
     g_hub_stats.cfg_delta++;
     g_hub_stats.cfg_delta_bytes += (uint64_t)dlen;
@@ -18733,10 +19655,12 @@ bool hub_handle_client_data(hub_state_t *state, hub_client_t *client) {
     if (!client->authenticated) {
       // Detect packet type: Bot UUID (plaintext, 36 chars, hex+hyphens)
       // or mid-handshake bot packet (64-byte sig or eph_pub response)
+      /* 2.5.7 (HC-1): also uuid(36) || nonce(32).  Tested before the HUBv3
+       * sealed-box attempt: 68 bytes is long enough to be tried as one. */
       bool looks_like_uuid = false;
-      if (packet_len >= 36 && packet_len <= 36) {
+      if (packet_len == BOT_UUID_TEXT_LEN || packet_len == BOT_AUTH_V2_FRAME_LEN) {
         looks_like_uuid = true;
-        for (int i = 0; i < packet_len && looks_like_uuid; i++) {
+        for (int i = 0; i < BOT_UUID_TEXT_LEN && looks_like_uuid; i++) {
           char c = (char)data[i];
           if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
                 (c >= 'A' && c <= 'F') || c == '-')) {
@@ -18775,9 +19699,13 @@ bool hub_handle_client_data(hub_state_t *state, hub_client_t *client) {
           // v3 HUB Peer Authentication (Ed25519 signature, no password).  Any
           // other handshake (HUBv2 and older included) is refused below.
           if (strncmp(payload, "HUBv3|", 6) == 0) {
-            /* Format: "HUBv3|<uuid>|<port>|<name>|<bind_ip>|<ts>|<sig_b64>" */
+            /* Format: "HUBv3|<uuid>|<port>|<name>|<bind_ip>|<ts>|<sig_b64>"
+             * 2.5.7 (HM-1): then "|v4=<sig_v4_b64>", the signature over
+             * "irchub-peer-auth-v4|uuid|ts|port|name|bind_ip|<our uuid>|
+             * <base64 of the box's eph key>"; with it sig_v3 is ignored. */
             char peer_uuid[64] = "", peer_name[64] = "", peer_bind_ip[64] = "";
-            char ts_str[32] = "", sig_b64[128] = "";
+            char ts_str[32] = "", sig_b64[128] = "", sig4_b64[128] = "";
+            bool has_v4 = false;
             int claimed_port = 0;
 
             /* Parse pipe-separated fields without sscanf-quirks. */
@@ -18790,9 +19718,19 @@ bool hub_handle_client_data(hub_state_t *state, hub_client_t *client) {
             char *t_bind    = strtok_r(NULL,  "|", &sp_v2);
             char *t_ts      = strtok_r(NULL,  "|", &sp_v2);
             char *t_sig     = strtok_r(NULL,  "|", &sp_v2);
-            if (!t_uuid || !t_port || !t_name || !t_bind || !t_ts || !t_sig) {
+            /* later tokens: v4=<b64> once; others are for later versions */
+            bool v4_bad = false;
+            for (char *t_x = t_sig ? strtok_r(NULL, "|", &sp_v2) : NULL; t_x;
+                 t_x = strtok_r(NULL, "|", &sp_v2)) {
+              if (strncmp(t_x, "v4=", 3) != 0) continue;
+              if (has_v4 || strlen(t_x + 3) >= sizeof(sig4_b64)) v4_bad = true;
+              else usnprintf(sig4_b64, sizeof(sig4_b64), "%s", t_x + 3);
+              has_v4 = true;
+            }
+            if (!t_uuid || !t_port || !t_name || !t_bind || !t_ts || !t_sig || v4_bad) {
               hub_log_warning("[HUB] v3 peer auth: malformed payload from %s\n",
                       client->ip);
+              secure_wipe(work, sizeof(work));
               secure_wipe(plain, sizeof(plain));
               hub_disconnect_client(state, client);
               return false;
@@ -18803,6 +19741,7 @@ bool hub_handle_client_data(hub_state_t *state, hub_client_t *client) {
             usnprintf(ts_str,       sizeof(ts_str),       "%s", t_ts);
             usnprintf(sig_b64,      sizeof(sig_b64),      "%s", t_sig);
             claimed_port = atoi(t_port);
+            secure_wipe(work, sizeof(work));   /* HL5-8: the tokens were copied out */
 
             /* Locate peer entry by UUID; require stored pubkey. */
             int peer_idx = -1;
@@ -18823,12 +19762,34 @@ bool hub_handle_client_data(hub_state_t *state, hub_client_t *client) {
               return false;
             }
 
-            /* Reconstruct the transcript the sender committed to and verify. */
+            /* 2.5.7 (HM-1): a v3-only hello (a 2.5.6 peer) is still taken;
+             * no pin holds a peer to v4 (Robert 2026-12-15: the downgrade
+             * goes with the v3 hello itself in 2.5.8). */
+
+            /* Reconstruct the transcript the sender committed to and verify.
+             * v4 binds the hello to us (our uuid) and to this sealed box (its
+             * eph key, data[0..32]), so it cannot be re-sealed to another hub. */
             char transcript[512];
-            int tlen = usnprintf(transcript, sizeof(transcript),
-                                "irchub-peer-auth-v3|%s|%s|%d|%s|%s",
-                                peer_uuid, ts_str, claimed_port,
-                                peer_name, peer_bind_ip);
+            int tlen;
+            if (has_v4) {
+              char *eph_b64 = base64_encode(data, 32);
+              if (!eph_b64) {
+                hub_log_error("[HUB] v4 peer auth: eph encode failed\n");
+                secure_wipe(plain, sizeof(plain));
+                hub_disconnect_client(state, client);
+                return false;
+              }
+              tlen = usnprintf(transcript, sizeof(transcript),
+                               "irchub-peer-auth-v4|%s|%s|%d|%s|%s|%s|%s",
+                               peer_uuid, ts_str, claimed_port, peer_name, peer_bind_ip,
+                               state->hub_uuid, eph_b64);
+              free(eph_b64);
+            } else {
+              tlen = usnprintf(transcript, sizeof(transcript),
+                               "irchub-peer-auth-v3|%s|%s|%d|%s|%s",
+                               peer_uuid, ts_str, claimed_port,
+                               peer_name, peer_bind_ip);
+            }
             if (tlen < 0 || tlen >= (int)sizeof(transcript)) {
               hub_log_error("[HUB] v3 peer auth: transcript overflow\n");
               secure_wipe(plain, sizeof(plain));
@@ -18837,7 +19798,7 @@ bool hub_handle_client_data(hub_state_t *state, hub_client_t *client) {
             }
 
             int sig_len = 0;
-            unsigned char *sig = base64_decode(sig_b64, &sig_len);
+            unsigned char *sig = base64_decode(has_v4 ? sig4_b64 : sig_b64, &sig_len);
             if (!sig || sig_len != ED25519_SIG_LEN) {
               hub_log_warning("[HUB] v3 peer auth: bad signature length %d\n", sig_len);
               if (sig) { secure_wipe(sig, (size_t)sig_len); free(sig); }
@@ -18854,8 +19815,9 @@ bool hub_handle_client_data(hub_state_t *state, hub_client_t *client) {
             free(sig);
 
             if (!sig_ok) {
-              hub_log_warning("[HUB] v3 peer auth: signature verify FAILED for %s "
-                      "(from %s)\n", hub_who(state, 'h', peer_uuid), client->ip);
+              hub_log_warning("[HUB] %s peer auth: signature verify FAILED for %s "
+                      "(from %s)\n", has_v4 ? "v4" : "v3", hub_who(state, 'h', peer_uuid),
+                      client->ip);
               record_failed_auth(state, client->ip, "bad hub signature");
               secure_wipe(plain, sizeof(plain));
               hub_disconnect_client(state, client);
@@ -18918,8 +19880,9 @@ bool hub_handle_client_data(hub_state_t *state, hub_client_t *client) {
                      (hub_name_valid(peer_name) ? peer_name : "HUB-PEER"));
             client->id[sizeof(client->id) - 1] = 0;
 
-            hub_log_info("[HUB] v3 Peer authenticated by Ed25519 signature: %s (%s)\n",
-                    peer_name[0] ? peer_name : client->ip, hub_who(state, 'h', peer_uuid));
+            hub_log_info("[HUB] %s Peer authenticated by Ed25519 signature: %s (%s)\n",
+                    has_v4 ? "v4" : "v3", peer_name[0] ? peer_name : client->ip,
+                    hub_who(state, 'h', peer_uuid));
 
             /* If this process is the product of an upgrade this peer drove,
              * close that run out now that there is a peer to tell. */
@@ -18998,11 +19961,17 @@ bool hub_handle_client_data(hub_state_t *state, hub_client_t *client) {
                                      plain, tag);
 
         if (pl <= 0) {
-          hub_log_warning("[HUB] GCM tag verification failed from authenticated client %s%s\n",
-                  client->ip, seq ? " (replayed, reordered or forged frame)" : "");
-        } else if (seq) {
-          client->link_rx_ctr++;
+          /* 2.5.7 (HC-5): fail secure: not a frame of this session in this
+           * place (a sequenced link: replayed, reordered or forged) */
+          hub_log_warning("[HUB] GCM tag verification failed from %s at %s%s: dropping "
+                          "the link\n", hub_who_client(state, client), client->ip,
+                          seq ? " (replayed, reordered or forged frame)" : "");
+          secure_wipe(plain, (size_t)packet_len + 1);
+          free(plain);
+          hub_disconnect_client(state, client);
+          return false;
         }
+        if (seq) client->link_rx_ctr++;
 
         if (pl > 0 && client->type == CLIENT_HUB && !client->peer_heard) {
           /* A dialled link: the far end answered, so it is alive and holds
@@ -19015,6 +19984,15 @@ bool hub_handle_client_data(hub_state_t *state, hub_client_t *client) {
           unsigned char cmd = plain[0];
           g_hub_stats.rx_frames[cmd]++;
           g_hub_stats.rx_bytes[cmd] += (uint64_t)packet_len + 4;
+
+          /* 2.5.7 (HC-5): past LINK_SEQ_DEADLINE only CMD_LINK_SEQ itself
+           * is still read on a link that is not sequenced both ways. */
+          if (cmd != CMD_LINK_SEQ && hub_link_seq_overdue(state, client, time(NULL))) {
+            secure_wipe(plain, (size_t)packet_len + 1);
+            free(plain);
+            hub_disconnect_client(state, client);
+            return false;
+          }
 
           if (cmd == CMD_PING) {
             time_t now = time(NULL);
@@ -19108,6 +20086,10 @@ bool hub_handle_client_data(hub_state_t *state, hub_client_t *client) {
                 process_peer_upgrade_forget(state, client, payload_ptr);
               } else if (cmd == CMD_CFG_RESYNC) {
                 process_peer_cfg_resync(state, client, payload_ptr);
+              } else if (cmd == CMD_BOT_FLOOD) {
+                process_peer_bot_flood(state, client, payload_ptr);
+              } else if (cmd == CMD_FLOOD_CLEAR) {
+                process_peer_flood_clear(state, client, payload_ptr);
               } else if (cmd == CMD_BOT_MOVE) {
                 process_peer_bot_move(state, client, payload_ptr);
               } else if (cmd == CMD_BOT_MOVE_REQ) {
@@ -19185,12 +20167,6 @@ bool hub_handle_client_data(hub_state_t *state, hub_client_t *client) {
               }
             }
           }
-        } else {
-          hub_log_warning("[HUB] GCM decrypt failed from %s\n", client->ip);
-          secure_wipe(plain, (size_t)packet_len + 1);
-          free(plain);
-          hub_disconnect_client(state, client);
-          return false;
         }
 
         secure_wipe(plain, (size_t)packet_len + 1);

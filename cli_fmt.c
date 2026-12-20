@@ -58,9 +58,13 @@ static void wrap(const char *indent, const char *text) {
     while (*p == ' ') p++;
     if (!*p) break;
     size_t room = CLI_W > ind ? CLI_W - ind : 20, take = 0, last_space = 0;
-    while (p[take] && p[take] != '\n' && take < room) {
+    /* width counted in characters; a forced cut falls between them (CF2-2) */
+    size_t chars = 0;
+    while (p[take] && p[take] != '\n' && chars < room) {
       if (p[take] == ' ') last_space = take;
       take++;
+      while (((unsigned char)p[take] & 0xC0) == 0x80) take++;
+      chars++;
     }
     if (p[take] && p[take] != '\n' && last_space) take = last_space;
     size_t show = take;
@@ -109,27 +113,32 @@ void cli_err(const char *fmt, ...) {
   va_end(ap);
 }
 
-static void read_line(char *buf, size_t len) {
+/* False when the line did not fit len - 1 bytes (the rest is read and
+ * dropped; buf holds the cut start, for the caller to wipe). */
+static bool read_line(char *buf, size_t len) {
   if (!fgets(buf, (int)len, stdin)) {
     buf[0] = '\0';
-    return;
+    return true;
   }
+  bool fit = true;
   if (strlen(buf) == len - 1 && !strchr(buf, '\n')) {
     int c;
     while ((c = getchar()) != '\n' && c != EOF)
-      ;
+      if (c != '\r')
+        fit = false;
   }
   buf[strcspn(buf, "\r\n")] = '\0';
+  return fit;
 }
 
 void cli_ask(const char *label, char *buf, size_t len) {
   printf("    %-*s ", CLI_LABEL_W, label);
   fflush(stdout);
-  read_line(buf, len);
+  (void)read_line(buf, len);
 }
 
 /* No echo; the line then shows a fixed run of dots, never the length. */
-void cli_ask_secret(const char *label, char *buf, size_t len) {
+bool cli_ask_secret(const char *label, char *buf, size_t len) {
   printf("    %-*s ", CLI_LABEL_W, label);
   fflush(stdout);
   struct termios oldt, newt;
@@ -139,10 +148,11 @@ void cli_ask_secret(const char *label, char *buf, size_t len) {
     newt.c_lflag &= ~(tcflag_t)ECHO;
     tcsetattr(STDIN_FILENO, TCSANOW, &newt);
   }
-  read_line(buf, len);
+  bool fit = read_line(buf, len);
   if (tty) tcsetattr(STDIN_FILENO, TCSANOW, &oldt);
   rep(cli_g(CLI_G_SECRET), 8);
   fputs("\n", stdout);
+  return fit;
 }
 
 bool cli_ask_yes(const char *label, bool dflt) {

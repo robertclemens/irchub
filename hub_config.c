@@ -24,7 +24,13 @@ void hub_set_config_pass(hub_state_t *s, const char *pass) {
   if (n >= sizeof(s->config_pass)) n = sizeof(s->config_pass) - 1;
   memcpy(s->config_pass, pass ? pass : "", n);
   memset(s->config_pass + n, 0, sizeof(s->config_pass) - n);
-  mlock(s->config_pass, sizeof(s->config_pass));
+  if (mlock(s->config_pass, sizeof(s->config_pass)) != 0) {
+    static bool warned = false; /* HC2-6: once, so a swappable password is known */
+    if (!warned) {
+      warned = true;
+      hub_log_warning("[HUB] mlock of the config password failed: %s\n", strerror(errno));
+    }
+  }
   hub_config_key_forget(s); /* derived from the old password */
 }
 
@@ -140,6 +146,8 @@ bool hub_parse_user_record(const char *data, char type, hub_user_record_t *out) 
   int nf = split_fields(data, f, fl, 8);
   if (nf < 6 || !is_uuid_field(f[0], fl[0])) return false;
   if (fl[1] == 0 || fl[1] >= sizeof(out->name)) return false;
+  for (size_t i = 0; i < fl[1]; i++)   /* HC2-3: no control bytes in a user name */
+    if ((unsigned char)f[1][i] < 0x20 || (unsigned char)f[1][i] == 0x7f) return false;
   memcpy(out->uuid, f[0], 36);
   memcpy(out->name, f[1], fl[1]);
   if (fl[2] > 0) {
@@ -251,13 +259,13 @@ bool hub_plan_parse(const char *body, upgrade_plan_t *pl) {
 static unsigned long g_config_saves = 0;
 unsigned long hub_config_saves(void) { return g_config_saves; }
 
-void hub_config_write(hub_state_t *state) {
-  if (g_hub_config_readonly) return;
+bool hub_config_write(hub_state_t *state) {
+  if (g_hub_config_readonly) return true;   /* nothing to write: not a failure */
   int estimated_size = (int)(HUB_CONFIG_FIXED_MAX +
                              (size_t)state->bot_count * HUB_CONFIG_PER_BOT_MAX);
   char *buffer = malloc((size_t)estimated_size);
   if (!buffer)
-    return;
+    return false;
 
   int offset = 0, written = 0;
   bool overflow = false;
@@ -397,7 +405,6 @@ void hub_config_write(hub_state_t *state) {
                state->peers[i].friendly_name[0] ? state->peers[i].friendly_name : "",
                peer_pub_b64);
   }
-
   if (state->hub_keys_loaded) {
     unsigned char priv64[64], pub64[64];
     memcpy(priv64,      state->hub_ed25519_priv, 32);
@@ -561,7 +568,7 @@ void hub_config_write(hub_state_t *state) {
             "(previous file kept)\n", estimated_size);
     secure_wipe(buffer, (size_t)estimated_size);
     free(buffer);
-    return;
+    return false;
   }
 
   // FIXED: Use PBKDF2 instead of EVP_BytesToKey
@@ -573,7 +580,7 @@ void hub_config_write(hub_state_t *state) {
     hub_log_error("[HUB] RAND_bytes failed; aborting config write\n");
     secure_wipe(buffer, (size_t)offset);
     free(buffer);
-    return;
+    return false;
   }
 
   int pbkdf2_ok = 1;
@@ -593,7 +600,7 @@ void hub_config_write(hub_state_t *state) {
     secure_wipe(key, sizeof(key));  /* may hold part of an output */
     secure_wipe(buffer, (size_t)offset);
     free(buffer);
-    return;
+    return false;
   }
 
   unsigned char *ciphertext = malloc((size_t)(offset + 16));
@@ -601,7 +608,7 @@ void hub_config_write(hub_state_t *state) {
     secure_wipe(key, sizeof(key));
     secure_wipe(buffer, (size_t)offset);
     free(buffer);
-    return;
+    return false;
   }
 
   int len, cipher_len;
@@ -611,7 +618,7 @@ void hub_config_write(hub_state_t *state) {
     free(ciphertext);
     secure_wipe(buffer, (size_t)offset);
     free(buffer);
-    return;
+    return false;
   }
 
   if (EVP_EncryptInit_ex(ctx, EVP_aes_256_gcm(), NULL, key, iv) != 1 ||
@@ -626,7 +633,7 @@ void hub_config_write(hub_state_t *state) {
     free(ciphertext);
     secure_wipe(buffer, (size_t)offset);
     free(buffer);
-    return;
+    return false;
   }
   cipher_len += len;
   EVP_CIPHER_CTX_free(ctx);
@@ -634,7 +641,10 @@ void hub_config_write(hub_state_t *state) {
   // Write to temp file then rename (atomic operation)
   char tmp[64];
   usnprintf(tmp, sizeof(tmp), "%s.tmp", HUB_CONFIG_FILE);
-  int tmp_fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+  /* HC2-1: a stale or planted .tmp is removed, never followed or reused: a
+   * fresh 0600 file or nothing. */
+  unlink(tmp);
+  int tmp_fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
   FILE *fp = (tmp_fd >= 0) ? fdopen(tmp_fd, "wb") : NULL;
   if (!fp && tmp_fd >= 0) close(tmp_fd);
   /* Renamed over the config only when every byte reached the disk: with the
@@ -666,6 +676,7 @@ void hub_config_write(hub_state_t *state) {
   free(ciphertext);
   secure_wipe(buffer, (size_t)offset);
   free(buffer);
+  return saved;
 }
 
 /* Body of a w|/x| line, "<pattern>|<ts>", into the local IP list ('w' allow,
@@ -773,7 +784,10 @@ static void load_ip_acl_hits(hub_state_t *state, const char *v) {
   memcpy(num, f[2], fl[2]);
   num[fl[2]] = '\0';
   for (const char *p = num; *p; p++) if (*p < '0' || *p > '9') return;
-  last = atoll(num);
+  if (fl[2] > 19) return; /* HC2-6: at most 19 digits, which fit a long long */
+  errno = 0;
+  last = strtoll(num, NULL, 10);
+  if (errno) return;
   if (fl[3] == 0 || fl[3] >= 21) return;
   memcpy(num, f[3], fl[3]);
   num[fl[3]] = '\0';
@@ -986,11 +1000,13 @@ static bool config_load(hub_state_t *state, const char *password) {
     return false;
   }
 
-  fseek(fp, 0, SEEK_END);
-  long fsize = ftell(fp);
+  /* HC2-5: unchecked seek/tell, and a size past int range would be cut by the
+   * (int) cast below; a config is far smaller than the cap. */
+  long fsize = -1;
+  if (fseek(fp, 0, SEEK_END) == 0) fsize = ftell(fp);
   long cipher_len = fsize - SALT_SIZE - GCM_IV_LEN - GCM_TAG_LEN;
 
-  if (cipher_len <= 0) {
+  if (fsize < 0 || cipher_len <= 0 || cipher_len > (256L << 20)) {
     hub_log_error("[HUB] Invalid config file size\n");
     fclose(fp);
     return false;
@@ -1065,6 +1081,7 @@ static bool config_load(hub_state_t *state, const char *password) {
   char *saveptr;
   char *line = strtok_r((char *)plaintext, "\n", &saveptr);
 
+  hub_storage_set_loading(true);   /* HC2-2: a revoked bot's lines load whatever their order */
   while (line) {
     char *sep = strchr(line, '|');
     if (!sep)
@@ -1086,10 +1103,11 @@ static bool config_load(hub_state_t *state, const char *password) {
       } else if (strcmp(k, "uuid") == 0) {
         usnprintf(state->hub_uuid, sizeof(state->hub_uuid), "%s", v);
       } else if (strcmp(k, "public") == 0) {
-        /* public|<ip>|<ts>: only ever a looked-up global IPv4 address */
+        /* public|<ip>|<ts>: only ever a looked-up global IPv4 address (or a
+         * test-hooks build's documentation pin, hub_pubip_keepable) */
         char ip[64] = "";
         long long at = 0;
-        if (usscanf(v, "%63[^|]|%lld", ip, &at) >= 1 && hub_pubip_is_global(ip)) {
+        if (usscanf(v, "%63[^|]|%lld", ip, &at) >= 1 && hub_pubip_keepable(ip)) {
           usnprintf(state->public_ip, sizeof(state->public_ip), "%s", ip);
           state->public_ip_at = (time_t)(at > 0 ? at : 0);
         }
@@ -1482,6 +1500,7 @@ static bool config_load(hub_state_t *state, const char *password) {
     }
     line = strtok_r(NULL, "\n", &saveptr);
   }
+  hub_storage_set_loading(false);
 
   /* Deduplicate user records by name: for each name, keep the record with the
    * highest last_seen (ties: highest timestamp; further ties: first loaded).
@@ -1553,10 +1572,17 @@ static bool config_load(hub_state_t *state, const char *password) {
     for (int i = 0; i < state->mask_record_count; i++) {
       hub_mask_record_t *m = &state->mask_records[i];
       /* Apply UUID remapping (known loser → winner) */
-      for (int r = 0; r < remap_count; r++) {
-        if (strcmp(m->uuid, uuid_remap[r][0]) == 0) {
-          usnprintf(m->uuid, sizeof(m->uuid), "%s", uuid_remap[r][1]);
-          break;
+      /* HC2-4: follow a chain (U1 -> U2 -> U3) to its final target; at most
+       * remap_count hops, so a cycle cannot spin. */
+      for (int hop = 0, moved = 1; moved && hop <= remap_count; hop++) {
+        moved = 0;
+        for (int r = 0; r < remap_count; r++) {
+          if (strcmp(m->uuid, uuid_remap[r][0]) == 0 &&
+              strcmp(uuid_remap[r][0], uuid_remap[r][1]) != 0) {
+            usnprintf(m->uuid, sizeof(m->uuid), "%s", uuid_remap[r][1]);
+            moved = 1;
+            break;
+          }
         }
       }
       /* Drop masks whose UUID has no surviving owner */

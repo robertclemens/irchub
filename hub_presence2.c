@@ -140,16 +140,21 @@ static void p2_epoch_write(uint64_t epoch) {
 
 /* ---------- records ---------- */
 
-static p2_rec_t *p2_rec_find(p2_state_t *p, const char *o) {
+/* P2-4: one search; the two accessors differ only in constness. */
+static int p2_rec_idx(const p2_state_t *p, const char *o) {
   for (int i = 0; i < p->nrecs; i++)
-    if (strcmp(p->recs[i].origin, o) == 0) return &p->recs[i];
-  return NULL;
+    if (strcmp(p->recs[i].origin, o) == 0) return i;
+  return -1;
+}
+
+static p2_rec_t *p2_rec_find(p2_state_t *p, const char *o) {
+  int i = p2_rec_idx(p, o);
+  return i < 0 ? NULL : &p->recs[i];
 }
 
 static const p2_rec_t *p2_rec_find_c(const p2_state_t *p, const char *o) {
-  for (int i = 0; i < p->nrecs; i++)
-    if (strcmp(p->recs[i].origin, o) == 0) return &p->recs[i];
-  return NULL;
+  int i = p2_rec_idx(p, o);
+  return i < 0 ? NULL : &p->recs[i];
 }
 
 /* When an unreachable record went (gone_ms); one never reached has none and
@@ -674,50 +679,60 @@ static void p2_dbucket_refill(p2_state_t *p, int64_t now) {
   p->dbucket_ms = now;
 }
 
-/* One own item change: apply, iseq++, one I (ttl 16) to every linked d-peer,
- * or the detail storm when the bucket is empty. */
-static void p2_d_emit(hub_state_t *state, char op, bool del, const char *id, const char *body) {
+/* One own item change: apply, iseq++, one I (ttl 16) to every linked d-peer
+ * (cl/ncl: p2_linked, worked out once by the caller), or the detail storm
+ * when the bucket is empty.  False when the change could not be applied. */
+static bool p2_d_emit(hub_state_t *state, hub_client_t *const *cl, int ncl, char op, bool del,
+                      const char *id, const char *body) {
   p2_state_t *p = state->p2;
   int rc = p2_items_apply(&p->own, op, del, id, body);
   if (rc < 0) {
     p->c_dbad++;
-    return;
+    return false;
   }
-  if (rc == 0) return;
+  if (rc == 0) return true;
   p->iseq++;
   int64_t now = p2_now_ms();
   p2_dbucket_refill(p, now);
   if (p->dstorm || p->dtokens_milli < 1000) {
     p->dstorm = true;
-    return;
+    return true;
   }
   p->dtokens_milli -= 1000;
   char *buf = malloc(P2_ITEM_FRAME_MAX);
-  if (!buf) return;
+  if (!buf) return true; /* applied; the next full snapshot carries it */
   int w = usnprintf(buf, P2_ITEM_FRAME_MAX, "I|%s|%" PRIu64 "|%" PRIu64 "|%d|%c%s|%s|%s",
                    p->self.origin, p->self.epoch, p->iseq, P2_TTL_HOPS, op, del ? "-" : "", id,
                    del ? "-" : body);
   if (w > 0 && w < (int)P2_ITEM_FRAME_MAX) {
-    hub_client_t *cl[MAX_PEERS];
-    const char *ids[MAX_PEERS];
-    int n = p2_linked(state, cl, ids, MAX_PEERS);
-    for (int i = 0; i < n; i++)
+    for (int i = 0; i < ncl; i++)
       if (cl[i]->p2_d) p2_tx(state, cl[i], buf);
     p->c_items++;
   }
   free(buf);
+  return true;
 }
 
 /* Our own items, rebuilt from live state (hub_roster_p2_own) and published
  * as the differences: bot removals first (b- takes i and j along), then the
- * other removals, then every set in list order. */
+ * other removals, then every set in list order.  P2-3 (review 2026-12-13):
+ * first a digest of that live state, no allocation; while it matches the
+ * last whole rebuild, nothing changed and nothing is rebuilt. */
 static void p2_detail_refresh_self(hub_state_t *state) {
   p2_state_t *p = state->p2;
+  uint64_t dg = 0;
+  hub_roster_p2_own(state, NULL, &dg);
+  if (p->own_dg_ok && dg == p->own_dg) return;
   p2_items_t want = {0, 0, NULL};
-  if (!hub_roster_p2_own(state, &want)) {
+  if (!hub_roster_p2_own(state, &want, NULL)) {
     hub_p2_items_clear(&want);
+    p->own_dg_ok = false;
     return;
   }
+  hub_client_t *cl[MAX_PEERS];
+  const char *ids[MAX_PEERS];
+  int ncl = p2_linked(state, cl, ids, MAX_PEERS);
+  bool all = true;
   bool found;
   for (int pass = 0; pass < 2; pass++)
     for (int i = 0; i < p->own.n;) {
@@ -730,19 +745,25 @@ static void p2_detail_refresh_self(hub_state_t *state) {
       char op = it->op, id[P2_ID_MAX + 1];
       usnprintf(id, sizeof(id), "%s", it->id);
       int before = p->own.n;
-      p2_d_emit(state, op, true, id, "-");
-      if (p->own.n == before) i++; /* nothing removed (out of memory): move on */
+      all = p2_d_emit(state, cl, ncl, op, true, id, "-") && all;
+      if (p->own.n == before) { /* nothing removed (out of memory): move on */
+        all = false;
+        i++;
+      }
     }
   for (int i = 0; i < want.n; i++)
-    p2_d_emit(state, want.v[i].op, false, want.v[i].id, want.v[i].body);
+    all = p2_d_emit(state, cl, ncl, want.v[i].op, false, want.v[i].id, want.v[i].body) && all;
   hub_p2_items_clear(&want);
+  /* a change that could not be applied is tried again next refresh */
+  p->own_dg = dg;
+  p->own_dg_ok = all;
 }
 
 /* A detail claim about ourselves (I, N, U/V entry). */
 static void p2_self_claim(hub_state_t *state, uint64_t e, uint64_t s);
 static void p2_dself_claim(hub_state_t *state, uint64_t e, uint64_t is) {
   p2_state_t *p = state->p2;
-  if (e >= P2_EPOCH_MAX || is >= P2_SEQ_MAX / 2) return;
+  if (e >= P2_EPOCH_MAX / 2 || is >= P2_SEQ_MAX / 2) return;
   if (e > p->self.epoch) {
     p2_self_claim(state, e, 0);
     return;
@@ -823,17 +844,19 @@ static void p2_rx_item(hub_state_t *state, hub_client_t *from, char **f, int n) 
     return;
   }
   p2_dst_t *d = &r->d;
-  if (!p2_dseen_new(d, e, is)) {
-    p->c_ddups++;
-    free(body);
-    return;
-  }
+  /* P2-2: the stale and jump checks come first, as in p2_rx_delta: a forged
+   * far-ahead frame must not move the dedupe window before it is refused. */
   if (e < d->d_epoch) {
     p->c_dstale++;
     free(body);
     return;
   }
   if (p2_djump_refused(state, from, r, e, is)) {
+    free(body);
+    return;
+  }
+  if (!p2_dseen_new(d, e, is)) {
+    p->c_ddups++;
     free(body);
     return;
   }
@@ -1153,13 +1176,11 @@ static bool p2_take_token(p2_state_t *p, int64_t now) {
 /* One published change of ours: seq moves on, and a D goes to every linked
  * peer but `skip` while the bucket allows and no storm snapshot is pending;
  * otherwise the change stays silent and the next snapshot carries it. */
-static void p2_publish(hub_state_t *state, const hub_client_t *skip, const char *op,
-                       const char *id, long long since, int64_t now) {
+static void p2_publish(hub_state_t *state, hub_client_t *const *cl, int n,
+                       const hub_client_t *skip, const char *op, const char *id, long long since,
+                       int64_t now) {
   p2_state_t *p = state->p2;
   p->self.seq++;
-  hub_client_t *cl[MAX_PEERS];
-  const char *ids[MAX_PEERS];
-  int n = p2_linked(state, cl, ids, MAX_PEERS);
   bool any = false;
   for (int i = 0; i < n; i++) any = any || cl[i] != skip;
   if (!any) return; /* nobody to tell: link-up sends the record */
@@ -1183,8 +1204,10 @@ static void p2_refresh_self(hub_state_t *state, const hub_client_t *skip) {
   int64_t now = p2_now_ms();
   hub_client_t *cl[MAX_PEERS];
   const char *ids[MAX_PEERS];
-  int nl = p2_linked(state, cl, ids, MAX_PEERS);
-  if (nl > P2_MAX_LINKS) nl = P2_MAX_LINKS;
+  /* P2-3: the linked set once for the whole pass (every p2_publish below
+   * worked it out again); nl caps only what is listed as our links */
+  int ncl = p2_linked(state, cl, ids, MAX_PEERS);
+  int nl = ncl > P2_MAX_LINKS ? P2_MAX_LINKS : ncl;
   p2_bot_t bots[P2_MAX_BOTS];
   int nb = 0;
   for (int i = 0; i < state->client_count && nb < P2_MAX_BOTS; i++) {
@@ -1221,12 +1244,12 @@ static void p2_refresh_self(hub_state_t *state, const hub_client_t *skip) {
       int k = p2_link_idx(&p->self, e->id);
       if (e->live && k < 0 && p->self.nlinks < P2_MAX_LINKS) {
         usnprintf(p->self.links[p->self.nlinks++], P2_ID_MAX + 1, "%s", e->id);
-        p2_publish(state, skip, "l+", e->id, 0, now);
+        p2_publish(state, cl, ncl, skip, "l+", e->id, 0, now);
       } else if (!e->live && k >= 0) {
         memmove(p->self.links[k], p->self.links[k + 1],
                 (size_t)(p->self.nlinks - k - 1) * sizeof(p->self.links[0]));
         p->self.nlinks--;
-        p2_publish(state, skip, "l-", e->id, 0, now);
+        p2_publish(state, cl, ncl, skip, "l-", e->id, 0, now);
       }
       continue;
     }
@@ -1241,12 +1264,12 @@ static void p2_refresh_self(hub_state_t *state, const hub_client_t *skip) {
         usnprintf(p->self.bots[k].id, sizeof(p->self.bots[k].id), "%s", e->id);
       }
       p->self.bots[k].since = e->since;
-      p2_publish(state, skip, "b+", e->id, e->since, now);
+      p2_publish(state, cl, ncl, skip, "b+", e->id, e->since, now);
     } else if (!e->live && k >= 0) {
       memmove(&p->self.bots[k], &p->self.bots[k + 1],
               (size_t)(p->self.nbots - k - 1) * sizeof(p->self.bots[0]));
       p->self.nbots--;
-      p2_publish(state, skip, "b-", e->id, 0, now);
+      p2_publish(state, cl, ncl, skip, "b-", e->id, 0, now);
     }
   }
   /* Forget entities that are gone, published and past their flap window. */
@@ -1268,7 +1291,7 @@ static void p2_refresh_self(hub_state_t *state, const hub_client_t *skip) {
  * are ignored, so a heal always stays well inside the sane range. */
 static void p2_self_claim(hub_state_t *state, uint64_t e, uint64_t s) {
   p2_state_t *p = state->p2;
-  if (e >= P2_EPOCH_MAX || s >= P2_SEQ_MAX / 2) return;
+  if (e >= P2_EPOCH_MAX / 2 || s >= P2_SEQ_MAX / 2) return;
   if (e > p->self.epoch) {
     p->self.epoch = e + 1;
     p->self.seq = 0;

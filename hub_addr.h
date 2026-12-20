@@ -25,7 +25,6 @@
 #define HUB_IP_TEXT_MAX   46
 /* Longest IP literal text taken as input (strnlen bound before any parse). */
 #define HUB_IP_INPUT_MAX  64
-/* "[" + 63-byte host + "]:" + 5 port digits + NUL: any ip[64] field fits. */
 /* A peer address (hub add, -setup, the config's peer| line): an IP literal
  * or a host name of at most 253 bytes, + NUL. */
 #define HUB_ADDR_MAX      254
@@ -71,11 +70,6 @@ const char *hub_limit_key(const char *ip, char *out, size_t cap);
 bool hub_ip_is_wild(const char *ip);
 /* 127.0.0.0/8 or ::1. */
 bool hub_ip_is_loopback(const char *ip);
-/* "[v6]:port", "host:port", or with defport > 0 a bare "host" / "[v6]".
- * host gets the address without brackets.  An unbracketed text with two or
- * more ':' ("::1:80") is refused as ambiguous: IPv6 with a port needs [ ].
- * Port: 1-5 digits, no sign or leading zero, 1-65535.  Syntax only: callers
- * that need a literal check host with hub_ip_parse. */
 /* A host name a peer address may hold: LDH labels of 1-63 bytes ('-' never
  * first or last), 253 bytes at most, no trailing dot, at least one dot or
  * the single label "localhost", and a last label that is not all digits (so
@@ -87,6 +81,5 @@ bool hub_hostname_valid(const char *s);
 int hub_addr_canon(const char *s, char *out, size_t cap);
 /* The address is a host name (stored form): what the dial looks up. */
 bool hub_addr_is_name(const char *addr);
-bool hub_hostport_parse(const char *in, char *host, size_t hcap, int *port, int defport);
 
 #endif /* HUB_ADDR_H */

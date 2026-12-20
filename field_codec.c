@@ -58,8 +58,8 @@ bool field_unescape(const char *in, char *out, size_t cap) {
 const char *field_esc_tmp(const char *raw) {
   static char slot[FIELD_ESC_SLOTS][FIELD_ESC_CAP];
   static unsigned next;
-  char *o = slot[next++ % FIELD_ESC_SLOTS];
   if (!raw || !field_needs_escape(raw)) return raw ? raw : "";
+  char *o = slot[next++ % FIELD_ESC_SLOTS]; /* a slot only when one is used */
   field_escape(raw, o, FIELD_ESC_CAP);
   return o;
 }

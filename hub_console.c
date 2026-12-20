@@ -217,6 +217,7 @@ typedef struct csess {
   char          ip[64];
   char          user[CONSOLE_NAME_MAX];
   bool          authed;
+  unsigned char authed_pub[32];   /* CO-1: the Ed25519 key that passed auth */
   int           refused;          /* keys refused so far */
   int           refuse_rank;      /* how telling refuse_why is (REFUSE_*) */
   char          refuse_why[160];  /* the most telling refusal, for the log only */
@@ -384,7 +385,10 @@ static bool key_matches(csess_t *x, const char *user, ssh_key key) {
   bool eq = CRYPTO_memcmp(want, offered, 32) == 0;
   secure_wipe(want, sizeof(want));
   bool ok = is_ed && known && eq;
-  if (ok) return true;
+  if (ok) {
+    memcpy(x->authed_pub, offered, 32);
+    return true;
+  }
   char why[160];
   if (!is_ed) {
     refuse_note(x, REFUSE_KEYTYPE, "not an Ed25519 key");
@@ -565,10 +569,22 @@ static int cb_message(ssh_session s, ssh_message m, void *ud) {
   return 1;
 }
 
+static int count_consoles(void);
+
 static int cb_shell(ssh_session s, ssh_channel c, void *ud) {
   (void)s; (void)c;
   csess_t *x = ud;
   if (x->shell || !x->authed) return -1;
+  {
+    /* CS-1: the sessions limit is checked before OPEN reaches the core, so a
+     * refused console never logs a login or bumps last_seen. */
+    hub_conn_cfg_t lim;
+    console_limits_get(&lim);
+    if (count_consoles() >= lim.sessions) {
+      sess_drop(x, "too many consoles");
+      return -1;
+    }
+  }
   int sv[2];
   if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
     sess_drop(x, "no socketpair");
@@ -577,8 +593,12 @@ static int cb_shell(ssh_session s, ssh_channel c, void *ud) {
   (void)fcntl(sv[0], F_SETFD, FD_CLOEXEC);
   (void)fcntl(sv[1], F_SETFD, FD_CLOEXEC);
   (void)fcntl(sv[0], F_SETFL, fcntl(sv[0], F_GETFL, 0) | O_NONBLOCK);
-  char msg[160];
-  usnprintf(msg, sizeof(msg), "OPEN|%d|%s|%s", sv[1], x->user, x->ip);
+  char msg[256], keyhex[65];
+  for (int i = 0; i < 32; i++)
+    usnprintf(keyhex + 2 * i, 3, "%02x", (unsigned)x->authed_pub[i]);
+  /* CO-1: the key that logged in rides along; the core refuses the console
+   * when the admin's record holds another key by now. */
+  usnprintf(msg, sizeof(msg), "OPEN|%d|%s|%s|%s", sv[1], x->user, x->ip, keyhex);
   if (!console_ctl_write(g_ctl, msg)) {
     close(sv[0]);
     close(sv[1]);
@@ -834,7 +854,13 @@ static void sess_free(csess_t *x) {
 
 static void sess_service(csess_t *x, long long t) {
   if (!x->shell && t - x->start_ms > (long long)x->lim.grace * 1000) {
-    if (!x->authed && x->refused > 0) report_fail(x, "login grace expired");
+    /* CS-2: a client that finished the key exchange (the link is encrypted)
+     * and then let the grace run out without offering a key counts as a
+     * failed login too; a bare TCP connect never gets that far */
+    if (!x->authed && x->refused > 0)
+      report_fail(x, "login grace expired");
+    else if (!x->authed && ssh_get_cipher_in(x->s) != NULL)
+      report_fail(x, "login grace expired, no key offered");
     sess_drop(x, "login grace expired");
   }
   int st = ssh_get_status(x->s);
@@ -999,7 +1025,14 @@ bool console_thread_start(int ctl_fd) {
   /* The host key seed is the hub's own Ed25519 private key: kept out of
    * swap like the core's copy (hub_main.c).  Best effort, as there. */
   (void)mlock(g_host_seed, sizeof(g_host_seed));
-  if (pthread_create(&g_thread, NULL, console_main, NULL) != 0) {
+  /* HM-6: started with every signal blocked, so SIGTERM / SIGINT stay the
+   * main thread's (they interrupt its select()), as the resolver threads */
+  sigset_t all, old;
+  sigfillset(&all);
+  pthread_sigmask(SIG_BLOCK, &all, &old);
+  int pc = pthread_create(&g_thread, NULL, console_main, NULL);
+  pthread_sigmask(SIG_SETMASK, &old, NULL);
+  if (pc != 0) {
     close(g_wake[0]);
     close(g_wake[1]);
     g_wake[0] = g_wake[1] = -1;

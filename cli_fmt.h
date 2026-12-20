@@ -35,7 +35,9 @@ void cli_kv(const char *label, const char *fmt, ...) __attribute__((format(print
 void cli_ok(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void cli_err(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void cli_ask(const char *label, char *buf, size_t len);
-void cli_ask_secret(const char *label, char *buf, size_t len);
+/* False when the answer was longer than len - 1 bytes (CF2-1: the caller
+ * refuses it, never uses the cut start). */
+bool cli_ask_secret(const char *label, char *buf, size_t len);
 bool cli_ask_yes(const char *label, bool dflt);
 void cli_summary(const char *title);
 void cli_skv(const char *label, const char *fmt, ...) __attribute__((format(printf, 2, 3)));

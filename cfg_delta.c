@@ -68,7 +68,10 @@ static int cfgd_eq(const cfgd_line_t *a, const cfgd_line_t *b) {
 /* Myers shortest edit script a[0..n) -> b[0..m) into ops ('K','D','I'), its
  * length in *olen.  Tie rule (model.py, both hubs): at diagonal k step down
  * (insert) when k == -d, or when k != d and V[k-1] < V[k+1]; else right
- * (delete).  0, or -1 past dmax edits / out of memory. */
+ * (delete).  0, or -1 past dmax edits / out of memory.
+ * CD-2 (review 2026-12-13): the trace keeps, per step d, only V[-d-1..d+1]
+ * (all the walk back reads), packed: row d starts at d*d + 2d.  A small diff
+ * copies a few longs per step instead of all 2*dmax + 3. */
 static int cfgd_myers(const cfgd_line_t *a, long n, const cfgd_line_t *b, long m, int dmax,
                       char *ops, long *olen) {
   const long w = 2L * dmax + 3, off = dmax + 1;
@@ -79,16 +82,17 @@ static int cfgd_myers(const cfgd_line_t *a, long n, const cfgd_line_t *b, long m
   long kend = 0;
   if (!v) return -1;
   for (int d = 0; d <= dmax && dend < 0; d++) {
-    size_t need = ((size_t)d + 1) * (size_t)w;
+    size_t row = 2 * (size_t)d + 3, tb = (size_t)d * (size_t)d + 2 * (size_t)d;
+    size_t need = tb + row;
     if (need > tcap) {
-      size_t nc = tcap ? tcap * 2 : (size_t)w * 4;
+      size_t nc = tcap ? tcap * 2 : 64;
       while (nc < need) nc *= 2;
       long *t2 = realloc(trace, nc * sizeof(long));
       if (!t2) goto out;
       trace = t2;
       tcap = nc;
     }
-    memcpy(trace + (size_t)d * (size_t)w, v, (size_t)w * sizeof(long));
+    memcpy(trace + tb, v + off - (d + 1), row * sizeof(long));
     for (long k = -d; k <= d; k += 2) {
       long x;
       if (k == -d || (k != d && v[off + k - 1] < v[off + k + 1]))
@@ -113,13 +117,15 @@ static int cfgd_myers(const cfgd_line_t *a, long n, const cfgd_line_t *b, long m
   /* Walk back: trace[d] is V as it stood before step d. */
   long x = n, y = m, o = 0;
   for (int dd = dend; dd >= 0; dd--) {
-    const long *tv = trace + (size_t)dd * (size_t)w;
+    /* V[j] of step dd, |j| <= dd + 1 */
+    const long *tv = trace + (size_t)dd * (size_t)dd + 2 * (size_t)dd;
+    const long tz = (long)dd + 1;
     long k = x - y, pk;
-    if (k == -dd || (k != dd && tv[off + k - 1] < tv[off + k + 1]))
+    if (k == -dd || (k != dd && tv[tz + k - 1] < tv[tz + k + 1]))
       pk = k + 1;
     else
       pk = k - 1;
-    long px = tv[off + pk], py = px - pk;
+    long px = tv[tz + pk], py = px - pk;
     while (x > px && y > py) {
       ops[o++] = 'K';
       x--;
@@ -180,7 +186,8 @@ long cfgd_diff(const char *base, size_t blen, const char *nw, size_t nlen,
   ops = malloc((size_t)(n + m) + 1);
   if (!ops) goto out;
   long mid = 0;
-  if (cfgd_myers(a + p, n - p - q, b + p, m - p - q, CFG_DELTA_MAX_EDITS, ops + p, &mid) != 0)
+  if (cfgd_myers(a ? a + p : NULL, n - p - q, b ? b + p : NULL, m - p - q,
+                 CFG_DELTA_MAX_EDITS, ops + p, &mid) != 0)
     goto out;
   memset(ops, 'K', (size_t)p);
   memset(ops + p + mid, 'K', (size_t)q);

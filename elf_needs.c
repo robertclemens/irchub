@@ -39,7 +39,8 @@ static void en_dir_add(en_dirs_t *ds, const char *p, size_t len) {
   ds->n++;
 }
 
-/* One ld.so.conf file: a directory per line, "include <glob>" one level down. */
+/* One ld.so.conf file: a directory per line, "include <glob>" one level down
+ * (a relative glob is taken from this file's directory). */
 static void en_conf_read(en_dirs_t *ds, const char *path, int depth, int *files) {
   if (depth > 1 || *files >= EN_CONF_FILES) return;
   (*files)++;
@@ -58,8 +59,18 @@ static void en_conf_read(en_dirs_t *ds, const char *path, int depth, int *files)
     if (strncmp(p, "include", 7) == 0 && (p[7] == ' ' || p[7] == '\t')) {
       char *g = p + 8;
       while (*g == ' ' || *g == '\t') g++;
+      /* a relative pattern is taken from the including file's directory,
+       * as ldconfig does (review 2026-12-13 EN-2) */
+      char pat[EN_DIR_MAX + 1];
+      if (*g != '/') {
+        const char *slash = strrchr(path, '/');
+        if (!slash || !*g) continue;
+        int w = usnprintf(pat, sizeof(pat), "%.*s/%s", (int)(slash - path), path, g);
+        if (w < 0 || (size_t)w >= sizeof(pat)) continue;
+        g = pat;
+      }
       glob_t gl;
-      if (*g == '/' && glob(g, 0, NULL, &gl) == 0) {
+      if (glob(g, 0, NULL, &gl) == 0) {
         for (size_t i = 0; i < gl.gl_pathc; i++) en_conf_read(ds, gl.gl_pathv[i], depth + 1, files);
         globfree(&gl);
       }
@@ -113,20 +124,51 @@ static bool en_soname_ok(const char *s, size_t n) {
   return true;
 }
 
-bool en_find_lib(const char *soname, char *out, size_t out_size) {
-  if (!en_soname_ok(soname, strlen(soname))) return false;
-  en_dirs_t ds;
-  en_dirs(&ds);
-  for (int i = 0; i < ds.n; i++) {
+/* ELF class (32/64-bit) and e_machine of a file: 4 bytes packed, 0 = unreadable. */
+static uint32_t en_arch_of(const char *path) {
+  unsigned char h[20];
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return 0;
+  ssize_t r = pread(fd, h, sizeof(h), 0);
+  close(fd);
+  if (r != (ssize_t)sizeof(h) || memcmp(h, "\177ELF", 4) != 0) return 0;
+  return ((uint32_t)h[4] << 16) | ((uint32_t)h[18] | ((uint32_t)h[19] << 8)) | ((uint32_t)h[5] << 24);
+}
+
+/* ld.so skips a library built for another class or machine; so do we, or an
+ * i386 libcurl on a multiarch box would read as provided (review EN-1).  An
+ * unreadable header of ours or theirs does not exclude. */
+static bool en_arch_ok(const char *lib) {
+  static uint32_t self_arch;
+  static bool self_done;
+  if (!self_done) {
+    self_arch = en_arch_of("/proc/self/exe");
+    self_done = true;
+  }
+  uint32_t a = en_arch_of(lib);
+  return self_arch == 0 || a == 0 || a == self_arch;
+}
+
+static bool en_find_in(const en_dirs_t *ds, const char *soname, char *out,
+                       size_t out_size) {
+  for (int i = 0; i < ds->n; i++) {
     char p[EN_DIR_MAX + EN_NAME_MAX + 2];
-    usnprintf(p, sizeof(p), "%s/%s", ds.d[i], soname);
+    usnprintf(p, sizeof(p), "%s/%s", ds->d[i], soname);
     struct stat st;
-    if (stat(p, &st) == 0 && S_ISREG(st.st_mode) && access(p, R_OK) == 0) {
+    if (stat(p, &st) == 0 && S_ISREG(st.st_mode) && access(p, R_OK) == 0 &&
+        en_arch_ok(p)) {
       usnprintf(out, out_size, "%s", p);
       return true;
     }
   }
   return false;
+}
+
+bool en_find_lib(const char *soname, char *out, size_t out_size) {
+  if (!en_soname_ok(soname, strlen(soname))) return false;
+  en_dirs_t ds;
+  en_dirs(&ds);
+  return en_find_in(&ds, soname, out, out_size);
 }
 
 /* ---- The version-definition table -------------------------------------- */
@@ -238,6 +280,8 @@ bool en_check(const char *needs, char *why, size_t why_size) {
   char (*defs)[EN_NAME_MAX + 1] = calloc(EN_DEFS_MAX, sizeof(*defs));
   if (!defs) return true;
   bool ok = true;
+  en_dirs_t ds; /* the loader's search list, built once for the whole list (EN-2) */
+  en_dirs(&ds);
   for (const char *p = needs; *p && ok;) {
     const char *end = strchr(p, ',');
     size_t len = end ? (size_t)(end - p) : strlen(p);
@@ -248,7 +292,7 @@ bool en_check(const char *needs, char *why, size_t why_size) {
     memcpy(soname, p, sl);
     soname[sl] = '\0';
     char path[EN_DIR_MAX + EN_NAME_MAX + 2];
-    if (!en_find_lib(soname, path, sizeof(path))) {
+    if (!en_find_in(&ds, soname, path, sizeof(path))) {
       if (why) usnprintf(why, why_size, "%s (not found on this host)", soname);
       ok = false;
       break;

@@ -215,69 +215,6 @@ bool hub_ip_is_loopback(const char *ip) {
   return fam == AF_INET6 && memcmp(a, one, 16) == 0;
 }
 
-/* 1-5 decimal digits, no sign or leading zero, 1..65535. */
-static bool port_ok(const char *s, int *out) {
-  size_t n = strnlen(s, 6);
-  if (n == 0 || n > 5 || s[0] == '0') return false;
-  int v = 0;
-  for (size_t i = 0; i < n; i++) {
-    if (s[i] < '0' || s[i] > '9') return false;
-    v = v * 10 + (s[i] - '0');
-  }
-  if (v < 1 || v > 65535) return false;
-  *out = v;
-  return true;
-}
-
-bool hub_hostport_parse(const char *in, char *host, size_t hcap, int *port, int defport) {
-  if (!in || !host || !port || hcap == 0) return false;
-  host[0] = '\0';
-  size_t n = strnlen(in, HUB_HOSTPORT_MAX);
-  if (n == 0 || n >= HUB_HOSTPORT_MAX) return false;
-  const char *h, *rest;   /* the host text and what follows it */
-  size_t hl;
-  if (in[0] == '[') {
-    const char *rb = memchr(in, ']', n);
-    if (!rb) return false;                       /* "[::1" */
-    h = in + 1;
-    hl = (size_t)(rb - h);
-    bool colon = false;
-    for (size_t i = 0; i < hl; i++) {
-      char c = h[i];
-      if (c == ':') colon = true;
-      else if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
-                 (c >= 'A' && c <= 'F') || c == '.'))
-        return false;
-    }
-    if (!colon) return false;                    /* "[]", "[1.2.3.4]" */
-    rest = rb + 1;
-    if (*rest && *rest != ':') return false;     /* "[::1]x" */
-  } else {
-    const char *c1 = memchr(in, ':', n);
-    if (c1 && memchr(c1 + 1, ':', n - (size_t)(c1 + 1 - in)))
-      return false;                              /* "::1:80": needs [ ] */
-    h = in;
-    hl = c1 ? (size_t)(c1 - in) : n;
-    for (size_t i = 0; i < hl; i++) {
-      char c = h[i];
-      if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-            c == '.' || c == '-' || c == '_'))
-        return false;
-    }
-    rest = in + hl;
-  }
-  if (hl == 0 || hl >= hcap) return false;
-  if (*rest == ':') {
-    if (!port_ok(rest + 1, port)) return false;  /* "[::1]:", ":0", ":65536" */
-  } else {
-    if (defport < 1 || defport > 65535) return false;
-    *port = defport;
-  }
-  memcpy(host, h, hl);
-  host[hl] = '\0';
-  return true;
-}
-
 /* ==========================================================================
  * IP allow/deny lists (moved here from hub_logic.c for H4)
  * ========================================================================== */
@@ -359,20 +296,24 @@ static int ip_acl_first_match(const hub_ip_acl_t *list, int count, int fam,
   return -1;
 }
 
-/* Does entry e cover address ip (scope not compared)? */
-bool hub_ip_acl_covers(const hub_ip_acl_t *e, const char *ip) {
-  uint8_t a[16] = {0};
+/* ip as the ACL compares it: an IPv4-mapped IPv6 address as IPv4 (never
+ * stored so; be sure).  0 when it does not parse. */
+static int ip_acl_norm(const char *ip, uint8_t a[16]) {
+  memset(a, 0, 16);
   int fam = hub_ip_parse(ip, a);
   if (fam == AF_INET6 && hub_ip6_mapped(a)) {
     memmove(a, a + 12, 4);
+    memset(a + 4, 0, 12);
     fam = AF_INET;
   }
-  return fam && fam == e->family && prefix_eq(a, e->net, e->prefix);
+  return fam;
 }
 
-static bool ip_acl_match(const hub_ip_acl_t *list, int count, int fam, const uint8_t a[16],
-                         bool console) {
-  return ip_acl_first_match(list, count, fam, a, console) >= 0;
+/* Does entry e cover address ip (scope not compared)? */
+bool hub_ip_acl_covers(const hub_ip_acl_t *e, const char *ip) {
+  uint8_t a[16];
+  int fam = ip_acl_norm(ip, a);
+  return fam && fam == e->family && prefix_eq(a, e->net, e->prefix);
 }
 
 int hub_ip_acl_scope_count(const hub_ip_acl_t *list, int count, bool console) {
@@ -394,53 +335,60 @@ static int gacl_first_match(const hub_state_t *state, int fam, const uint8_t a[1
   return -1;
 }
 
-int hub_ip_acl_verdict(const hub_state_t *state, const char *ip, bool console) {
-  uint8_t a[16] = {0};
-  int fam = hub_ip_parse(ip, a);
-  if (fam == AF_INET6 && hub_ip6_mapped(a)) {  /* never stored so; be sure */
-    memmove(a, a + 12, 4);
-    fam = AF_INET;
-  }
+/* The verdict for an address parsed once (review AD-2); *hit is the entry
+ * that decided it -- gacl index for 3, deny index for 1, allow index for a
+ * pass through the allow list -- or -1. */
+static int ip_acl_verdict_at(const hub_state_t *state, const char *ip, int fam,
+                             const uint8_t a[16], bool console, int *hit) {
   bool parsed = fam != 0;
-
+  *hit = -1;
   /* 2.5.7: a live global deny wins over everything local (plan D4); never
    * over this hub's own peers or loopback (D3).  3 = refused by it. */
-  if (parsed && gacl_first_match(state, fam, a, console) >= 0 && !hub_gacl_exempt(state, ip))
-    return 3;
-  if (hub_ip_acl_scope_count(state->ip_deny, state->ip_deny_count, console) > 0 &&
-      (!parsed || ip_acl_match(state->ip_deny, state->ip_deny_count, fam, a, console)))
-    return 1;
-  if (hub_ip_acl_scope_count(state->ip_allow, state->ip_allow_count, console) > 0 &&
-      (!parsed || !ip_acl_match(state->ip_allow, state->ip_allow_count, fam, a, console)))
-    return 2;
+  if (parsed) {
+    int g = gacl_first_match(state, fam, a, console);
+    if (g >= 0 && !hub_gacl_exempt(state, ip)) {
+      *hit = g;
+      return 3;
+    }
+  }
+  if (hub_ip_acl_scope_count(state->ip_deny, state->ip_deny_count, console) > 0) {
+    if (!parsed) return 1;
+    int d = ip_acl_first_match(state->ip_deny, state->ip_deny_count, fam, a, console);
+    if (d >= 0) {
+      *hit = d;
+      return 1;
+    }
+  }
+  if (hub_ip_acl_scope_count(state->ip_allow, state->ip_allow_count, console) > 0) {
+    if (!parsed) return 2;
+    int w = ip_acl_first_match(state->ip_allow, state->ip_allow_count, fam, a, console);
+    if (w < 0) return 2;
+    *hit = w;
+  }
   return 0;
 }
 
+int hub_ip_acl_verdict(const hub_state_t *state, const char *ip, bool console) {
+  uint8_t a[16];
+  int fam = ip_acl_norm(ip, a);
+  int hit;
+  return ip_acl_verdict_at(state, ip, fam, a, console, &hit);
+}
+
 int hub_ip_acl_check(hub_state_t *state, const char *ip, bool console) {
-  int v = hub_ip_acl_verdict(state, ip, console);
-  if (v == 2) return v;                  /* not in the allow list: no entry */
-  uint8_t a[16] = {0};
-  int fam = hub_ip_parse(ip, a);
-  if (fam == AF_INET6 && hub_ip6_mapped(a)) {
-    memmove(a, a + 12, 4);
-    fam = AF_INET;
-  }
-  if (!fam) return v;
+  uint8_t a[16];
+  int fam = ip_acl_norm(ip, a);
+  int hit;
+  int v = ip_acl_verdict_at(state, ip, fam, a, console, &hit);
+  if (hit < 0) return v;                 /* no entry decided it */
   if (v == 3) {
-    int g = gacl_first_match(state, fam, a, console);
-    if (g >= 0) {
-      state->gacl[g].e.last_hit = time(NULL);
-      if (state->gacl[g].e.hits < ULLONG_MAX) state->gacl[g].e.hits++;
-      state->acl_hits_dirty = true;
-    }
-    return v;
+    state->gacl[hit].e.last_hit = time(NULL);
+    if (state->gacl[hit].e.hits < ULLONG_MAX) state->gacl[hit].e.hits++;
+  } else {
+    hub_ip_acl_t *l = v == 1 ? state->ip_deny : state->ip_allow;
+    l[hit].last_hit = time(NULL);
+    if (l[hit].hits < ULLONG_MAX) l[hit].hits++;
   }
-  hub_ip_acl_t *l = v == 1 ? state->ip_deny : state->ip_allow;
-  int i = ip_acl_first_match(l, v == 1 ? state->ip_deny_count : state->ip_allow_count, fam,
-                             a, console);
-  if (i < 0) return v;                   /* passed with no allow list in scope */
-  l[i].last_hit = time(NULL);
-  if (l[i].hits < ULLONG_MAX) l[i].hits++;
   state->acl_hits_dirty = true;
   return v;
 }

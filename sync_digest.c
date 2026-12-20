@@ -232,7 +232,7 @@ long sdg_select(const char *packet, size_t len, char kinds[][SDG_KIND_MAX + 1], 
     size_t kl = sdg_klen(line, l);
     bool want = all;
     for (int i = 0; !want && i < nk; i++)
-      want = strlen(kinds[i]) == kl && memcmp(kinds[i], line, kl) == 0;
+      want = kl <= SDG_KIND_MAX && memcmp(kinds[i], line, kl) == 0 && kinds[i][kl] == '\0'; /* SD-1 */
     if (!want) continue;
     if (l + 2 > cap - w) return -1;
     memcpy(out + w, line, l);

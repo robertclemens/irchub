@@ -62,6 +62,7 @@ static char *clean_dup(const char *s, size_t n) {
 }
 
 static void rec_add(crec_t *r, char *k, char *v) {
+  if (!k || !v) { free(k); free(v); return; }   /* FM1-3: out of memory: skip the pair */
   char **nk = realloc(r->k, sizeof(char *) * (size_t)(r->n + 1));
   if (!nk) { free(k); free(v); return; }
   r->k = nk;
@@ -278,7 +279,11 @@ static void sb_addf(sb_t *b, const char *fmt, ...) {
 }
 
 static void sb_pad(sb_t *b, int col) {
-  while (b->w < col) sb_addn(b, " ", 1);
+  while (b->w < col) {
+    int before = b->w;
+    sb_addn(b, " ", 1);
+    if (b->w <= before) break;   /* FM1-3: out of memory: no growth, no spin */
+  }
 }
 
 static void sb_rep(sb_t *b, const char *g, int n) {
@@ -433,10 +438,12 @@ static void fmt_dur3(long long s, char *out, size_t cap) {
 }
 
 /* 512 B, 86.2 KiB, 12.0 MiB, 1.31 GiB */
-void fmt_bytes(unsigned long long n, char *out, size_t cap) {
+__extension__ typedef unsigned __int128 traffic_count_t;
+
+static void fmt_bytes_wide(traffic_count_t n, char *out, size_t cap) {
   static const char *const U[] = {"KiB", "MiB", "GiB", "TiB"};
   if (n < 1024) {
-    usnprintf(out, cap, "%llu B", n);
+    usnprintf(out, cap, "%llu B", (unsigned long long)n);
     return;
   }
   int u = 0;
@@ -446,7 +453,8 @@ void fmt_bytes(unsigned long long n, char *out, size_t cap) {
     u++;
   }
   if (u >= 2) {
-    unsigned long long v = n / d * 100 + ((n % d) * 100 + d / 2) / d;
+    /* The sum has at most INT_MAX rows; at GiB/TiB scale it fits here. */
+    unsigned long long v = (unsigned long long)(n / d * 100 + ((n % d) * 100 + d / 2) / d);
     usnprintf(out, cap, "%llu.%02llu %s", v / 100, v % 100, U[u]);
   } else {
     unsigned long long v = n / d * 10 + ((n % d) * 10 + d / 2) / d;
@@ -454,16 +462,28 @@ void fmt_bytes(unsigned long long n, char *out, size_t cap) {
   }
 }
 
+void fmt_bytes(unsigned long long n, char *out, size_t cap) {
+  fmt_bytes_wide(n, out, cap);
+}
+
 /* 1,402,881 */
-void fmt_count(unsigned long long n, char *out, size_t cap) {
-  char d[32];
-  int l = usnprintf(d, sizeof(d), "%llu", n);
-  size_t o = 0;
-  for (int i = 0; i < l && o + 2 < cap; i++) {
-    if (i > 0 && (l - i) % 3 == 0) out[o++] = ',';
-    out[o++] = d[i];
+static void fmt_count_wide(traffic_count_t n, char *out, size_t cap) {
+  char digits[39];
+  size_t i = sizeof(digits), o = 0;
+  do {
+    digits[--i] = '0' + (char)(n % 10);
+    n /= 10;
+  } while (n);
+  size_t start = i;
+  while (i < sizeof(digits) && o + 2 < cap) {
+    if (i > start && (sizeof(digits) - i) % 3 == 0) out[o++] = ',';
+    out[o++] = digits[i++];
   }
   out[o] = '\0';
+}
+
+void fmt_count(unsigned long long n, char *out, size_t cap) {
+  fmt_count_wide(n, out, cap);
 }
 
 static const char *const LEVEL_NAME[] = {"none", "error", "warning", "info", "debug"};
@@ -667,7 +687,12 @@ static void tbl_row(const fmt_ctx_t *ctx, tbl_t *t, int role, const char *right,
   }
   for (int c = 0; c < t->nc; c++) {
     const char *s = cells[c] && *cells[c] ? cells[c] : GL(G_DASH);
-    t->cells[t->nr * t->nc + c] = dupn(s, strlen(s));
+    char *d = dupn(s, strlen(s));
+    if (!d) {   /* FM1-3: out of memory: drop the row, never store a NULL cell */
+      for (int k = 0; k < c; k++) free(t->cells[t->nr * t->nc + k]);
+      return;
+    }
+    t->cells[t->nr * t->nc + c] = d;
   }
   t->roles[t->nr] = role;
   t->right[t->nr] = right ? dupn(right, strlen(right)) : NULL;
@@ -854,15 +879,17 @@ static void tbl_render(const fmt_ctx_t *ctx, flines_t *out, const tbl_t *t) {
 /* ==========================================================================
  * Shared value phrases
  * ========================================================================== */
-static void peers_phrase(char *out, size_t cap, long long peers) {
-  if (peers <= 0) usnprintf(out, cap, "no other hub is linked now; they catch up on their next sync");
-  else usnprintf(out, cap, "synced to %lld other hub%s", peers, peers == 1 ? "" : "s");
+/* "synced to N other hub(s)"; with none linked the brief form (inside a
+ * longer phrase) or the full sentence (an effect line of its own). */
+static void peers_phrase(char *out, size_t cap, long long peers, bool brief) {
+  if (peers > 0) usnprintf(out, cap, "synced to %lld other hub%s", peers, peers == 1 ? "" : "s");
+  else if (brief) usnprintf(out, cap, "no other hub linked");
+  else usnprintf(out, cap, "no other hub is linked now; they catch up on their next sync");
 }
 
 static void sync_push_phrase(char *out, size_t cap, long long peers, long long bots) {
   char p[96];
-  if (peers <= 0) usnprintf(p, sizeof(p), "no other hub linked");
-  else usnprintf(p, sizeof(p), "synced to %lld other hub%s", peers, peers == 1 ? "" : "s");
+  peers_phrase(p, sizeof(p), peers, true);
   usnprintf(out, cap, "%s; pushed to %lld bot%s", p, bots, bots == 1 ? "" : "s");
 }
 
@@ -977,7 +1004,7 @@ static void render_bot_list(const fmt_ctx_t *ctx, const creply_t *rep, flines_t 
   tbl_init(&t, cols, 12, 0, 1, 1);
   int here = 0, via = 0;
   /* version and code-base breakdowns, in first-seen order then sorted */
-  char vers[64][24];
+  const char *vers[64];
   int vcnt[64], nv = 0, cc = 0, crs = 0;
   for (int i = 0; i < n; i++) {
     const crec_t *r = v[i].r;
@@ -1001,7 +1028,7 @@ static void render_bot_list(const fmt_ctx_t *ctx, const creply_t *rep, flines_t 
         int k = 0;
         while (k < nv && strcmp(vers[k], ver)) k++;
         if (k == nv && nv < 64) {
-          usnprintf(vers[nv], sizeof(vers[0]), "%.*s", console_uprec(ver, 23), ver);
+          vers[nv] = ver;
           vcnt[nv++] = 0;
         }
         if (k < nv) vcnt[k]++;
@@ -1018,10 +1045,9 @@ static void render_bot_list(const fmt_ctx_t *ctx, const creply_t *rep, flines_t 
   for (int i = 1; i < nv; i++)
     for (int j = i; j > 0 && (vcnt[j] > vcnt[j - 1] ||
                               (vcnt[j] == vcnt[j - 1] && strcmp(vers[j], vers[j - 1]) > 0)); j--) {
-      char tv[24];
-      memcpy(tv, vers[j], sizeof(tv));
-      memcpy(vers[j], vers[j - 1], sizeof(tv));
-      memcpy(vers[j - 1], tv, sizeof(tv));
+      const char *tv = vers[j];
+      vers[j] = vers[j - 1];
+      vers[j - 1] = tv;
       int tc = vcnt[j];
       vcnt[j] = vcnt[j - 1];
       vcnt[j - 1] = tc;
@@ -1029,7 +1055,8 @@ static void render_bot_list(const fmt_ctx_t *ctx, const creply_t *rep, flines_t 
   sb_t b = {0};
   sb_addf(&b, "  online %lld %s offline %lld %s on this hub %d %s via other hubs %d", online,
           GL(G_DOT), total - online, GL(G_DOT), here, GL(G_DOT), via);
-  for (int i = 0; i < nv; i++) sb_addf(&b, " %s %s %s%d", GL(G_DOT), vers[i], GL(G_TIMES), vcnt[i]);
+  for (int i = 0; i < nv; i++)
+    sb_addf(&b, " %s %.*s %s%d", GL(G_DOT), console_uprec(vers[i], 23), vers[i], GL(G_TIMES), vcnt[i]);
   if (cc) sb_addf(&b, " %s c %d", GL(G_DOT), cc);
   if (crs) sb_addf(&b, " %s rs %d", GL(G_DOT), crs);
   sb_emit(&b, out, RL_DIM);
@@ -1242,6 +1269,62 @@ static void render_bot_revoked(const fmt_ctx_t *ctx, const creply_t *rep, flines
   tbl_free(&t);
   rule_line(ctx, out);
   line(out, RL_DIM, "  one that ever connects to any hub is told to wipe its config and exit");
+}
+
+/* flood list (2.5.7, BF-3): every bot-wide ignore the bots reported. */
+static void render_flood_list(const fmt_ctx_t *ctx, const creply_t *rep, flines_t *out) {
+  static const col_t cols[] = {{"BOT", 'L', 1},   {"KIND", 'L', 1},  {"SOURCE", 'L', 1},
+                               {"LIMIT", 'R', 1}, {"SINCE", 'L', 1}, {"UNTIL", 'L', 1}};
+  tbl_t t;
+  tbl_init(&t, cols, 6, -1, 1, 1);
+  for (int i = 0; i < rep->n; i++) {
+    const crec_t *r = &rep->r[i];
+    if (strcmp(r->type, "flood")) continue;
+    char lim[48], since[48], until[48];
+    usnprintf(lim, sizeof(lim), "%lld:%lld", rvi(r, "n", 0), rvi(r, "s", 0));
+    fmt_when(rvi(r, "since", 0), ctx->now, since, sizeof(since));
+    fmt_when(rvi(r, "until", 0), ctx->now, until, sizeof(until));
+    const char *cells[6] = {rvs(r, "nick") ? rv(r, "nick") : rvs(r, "uuid") ? rv(r, "uuid") : "?",
+                            rvs(r, "kind") ? rv(r, "kind") : "?",
+                            rvs(r, "source") ? rv(r, "source") : "?", lim, since, until};
+    tbl_row(ctx, &t, RL_NORMAL, NULL, cells);
+  }
+  char right[48];
+  usnprintf(right, sizeof(right), "%d live", t.nr);
+  fmt_title(ctx, out, "Bot flood ignores", right);
+  if (!t.nr) {
+    empty_note(out, "no bot holds an ignore now", NULL);
+    tbl_free(&t);
+    return;
+  }
+  tbl_render(ctx, out, &t);
+  tbl_free(&t);
+  rule_line(ctx, out);
+  line(out, RL_DIM, "  flood clear <bot> <host|user|all> has a bot drop them");
+}
+
+/* flood clear (2.5.7, BF-3): sent to the bot, here or through the other hubs. */
+static void render_flood_clear(const fmt_ctx_t *ctx, const creply_t *rep, flines_t *out) {
+  const crec_t *r = &rep->res;
+  char subj[200], e[200];
+  usnprintf(subj, sizeof(subj), "%s  %s", rvs(r, "nick") ? rv(r, "nick") : "?",
+            rvs(r, "uuid") ? rv(r, "uuid") : "?");
+  fmt_ok(ctx, "Flood clear sent", subj, out);
+  const char *src = rvs(r, "source") ? rv(r, "source") : "?";
+  long long hubs = rvi(r, "hubs", 0);
+  if (!strcmp(src, "all"))
+    usnprintf(e, sizeof(e), "every ignore, and quiet mode ends");
+  else
+    usnprintf(e, sizeof(e), "the ignores of %s", src);
+  effect(ctx, out, e);
+  if (rvb(r, "here"))
+    usnprintf(e, sizeof(e), "it is connected to this hub: it drops them now and reports back");
+  else if (hubs)
+    usnprintf(e, sizeof(e), "it is not on this hub: %lld other hub%s asked to pass it on", hubs,
+              hubs == 1 ? "" : "s");
+  else
+    usnprintf(e, sizeof(e), "no other hub is linked now: nothing was sent");
+  effect(ctx, out, e);
 }
 
 /* ==========================================================================
@@ -1596,15 +1679,27 @@ static int mesh_topology(const creply_t *rep, char *layout, size_t lcap, char *s
   }
   if (miss > 2) usnprintf(partial + o, pcap - o, " +%d", miss - 2);
   if (parts > 1) {
+    /* FM1-5: the first hub that does not fit ends the list, and " +N" says
+     * how many were left out -- never a cut name, never a skipped middle.
+     * 5 bytes stay free for " +64". */
     o = (size_t)usnprintf(split, scap, "split into %d parts:", parts);
-    for (int c = 0; c < parts && o < scap; c++)
-      for (int a = 0, first = 1; a < nn && o < scap; a++) {
+    int shown = 0;
+    bool full = o + 5 >= scap;
+    for (int c = 0; c < parts && !full; c++)
+      for (int a = 0, first = 1; a < nn && !full; a++) {
         if (comp[a] != c) continue;
         int w = usnprintf(split + o, scap - o, "%s%s", first ? (c ? " | " : " ") : " ", nodes[a].name);
-        if (w < 0 || (size_t)w >= scap - o) break;
+        if (w < 0 || o + (size_t)w + 5 >= scap) {
+          split[o] = '\0';
+          full = true;
+          break;
+        }
         o += (size_t)w;
         first = 0;
+        shown++;
       }
+    /* every hub is in exactly one part */
+    if (full && nn > shown) usnprintf(split + o, scap - o, " +%d", nn - shown);
   }
   return parts;
 }
@@ -1652,6 +1747,9 @@ static void render_mesh(const fmt_ctx_t *ctx, const creply_t *rep, flines_t *out
             if (m == j) continue;
             if (grp[m]) ok = strcmp(cand[j], cand[m]) != 0;
             else if (!clash[m]) ok = strcmp(cand[j], base[m]) != 0;
+            /* FM1-2: another clash group's head: its settled short head when
+             * it is done, else its (unsettled) base */
+            else ok = strcmp(cand[j], done[m] ? nodes[m].shrt : base[m]) != 0;
           }
         }
         if (ok) break;
@@ -1666,8 +1764,15 @@ static void render_mesh(const fmt_ctx_t *ctx, const creply_t *rep, flines_t *out
           continue;
         }
         char h[20]; /* at most 4 characters of 4 bytes */
-        mesh_head(base[j], ord < 10 ? 4 : 3, 0, h, sizeof(h));
-        usnprintf(nodes[j].shrt, sizeof(nodes[j].shrt), "%s%d", h, ord);
+        for (;;) {
+          mesh_head(base[j], ord < 10 ? 4 : ord < 100 ? 3 : 2, 0, h, sizeof(h));
+          usnprintf(nodes[j].shrt, sizeof(nodes[j].shrt), "%s%d", h, ord);
+          int m = 0;
+          for (; m < nn; m++)
+            if (m != j && !strcmp(nodes[j].shrt, done[m] ? nodes[m].shrt : base[m])) break;
+          if (m == nn) break;
+          ord++;
+        }
       }
     }
   }
@@ -1838,7 +1943,7 @@ static void render_peer_list(const fmt_ctx_t *ctx, const creply_t *rep, flines_t
            rvs(r, "via_name") ? rv(r, "via_name") : rv(r, "via") ? rv(r, "via") : "?",
            rvs(r, "name") ? rv(r, "name") : rv(r, "uuid") ? rv(r, "uuid") : "?");
     } else {
-      line(out, RL_WARN, "  %s %s", GL(G_WARN), r->line);
+      line(out, RL_WARN, "  %s %s", GL(G_WARN), r->line ? r->line : "");
     }
   }
 }
@@ -2188,7 +2293,7 @@ static void render_hub_set(const fmt_ctx_t *ctx, const creply_t *rep, flines_t *
     }
   }
   if (rv(r, "peers") && strcmp(setting, "name")) {
-    peers_phrase(ph, sizeof(ph), rvi(r, "peers", 0));
+    peers_phrase(ph, sizeof(ph), rvi(r, "peers", 0), false);
     effect(ctx, out, ph);
   }
 }
@@ -2273,19 +2378,18 @@ static const char *const OPNAME[256] = {
  [0x01] = "CMD_PING", [0x02] = "CMD_CONFIG_PUSH", [0x03] = "CMD_CONFIG_PULL",
  [0x04] = "CMD_CONFIG_DATA", [0x05] = "CMD_UPDATE_PUBKEY", [0x06] = "CMD_PEER_SYNC",
  [0x07] = "CMD_MESH_STATE", [0x08] = "CMD_SYNC_REQUEST",
- [0x10] = "CMD_ADMIN_AUTH", [0x11] = "CMD_ADMIN_LIST_FULL", [0x12] = "CMD_ADMIN_ADD",
+ [0x10] = "CMD_ADMIN_AUTH", [0x11] = "CMD_ADMIN_LIST_FULL",
  [0x13] = "CMD_ADMIN_DEL", [0x14] = "CMD_ADMIN_REGEN_KEYS", [0x15] = "CMD_ADMIN_LIST_SUMMARY",
- [0x16] = "CMD_ADMIN_GET_PENDING", [0x17] = "CMD_ADMIN_APPROVE", [0x18] = "CMD_ADMIN_ADD_PEER",
+ [0x18] = "CMD_ADMIN_ADD_PEER",
  [0x19] = "CMD_ADMIN_LIST_PEERS", [0x1A] = "CMD_ADMIN_DEL_PEER", [0x1B] = "CMD_ADMIN_GET_PUBKEY",
- [0x1C] = "CMD_ADMIN_SET_PRIVKEY", [0x1D] = "CMD_ADMIN_GET_PRIVKEY",
  [0x1E] = "CMD_ADMIN_SET_PUBKEY", [0x1F] = "CMD_ADMIN_SYNC_MESH", [0x20] = "CMD_ADMIN_REKEY_BOT",
- [0x21] = "CMD_ADMIN_DISCONNECT_BOT", [0x22] = "CMD_ADMIN_BOT_STATUS",
+ [0x22] = "CMD_ADMIN_BOT_STATUS",
  [0x23] = "CMD_ADMIN_LIST_CHANNELS", [0x24] = "CMD_ADMIN_ADD_CHANNEL",
  [0x25] = "CMD_ADMIN_DEL_CHANNEL", [0x26] = "CMD_ADMIN_LIST_MASKS", [0x27] = "CMD_ADMIN_ADD_MASK",
  [0x28] = "CMD_OP_REQUEST", [0x29] = "CMD_OP_GRANT", [0x2A] = "CMD_OP_FAILED",
  [0x2B] = "CMD_ADMIN_DEL_MASK", [0x2C] = "CMD_ADMIN_LIST_OPERS", [0x2D] = "CMD_ADMIN_ADD_OPER",
- [0x2E] = "CMD_ADMIN_DEL_OPER", [0x2F] = "CMD_ADMIN_SET_ADMIN_PASS",
- [0x30] = "CMD_ADMIN_SET_BOT_PASS", [0x31] = "CMD_ADMIN_OP_USER", [0x32] = "CMD_ADMIN_CREATE_BOT",
+ [0x2E] = "CMD_ADMIN_DEL_OPER",
+ [0x31] = "CMD_ADMIN_OP_USER", [0x32] = "CMD_ADMIN_CREATE_BOT",
  [0x33] = "CMD_OP_FORWARD_REQUEST", [0x34] = "CMD_OP_FORWARD_GRANT",
  [0x35] = "CMD_OP_FORWARD_FAILED", [0x36] = "CMD_ADMIN_PURGE_TOMBSTONES",
  [0x37] = "CMD_ADMIN_SET_BIND_IP", [0x38] = "CMD_ADMIN_LIST_ALLOWLIST",
@@ -2298,7 +2402,7 @@ static const char *const OPNAME[256] = {
  [0x46] = "CMD_ADMIN_ADD_ADMIN", [0x47] = "CMD_ADMIN_DEL_ADMIN",
  [0x48] = "CMD_ADMIN_ADD_OPER_RECORD", [0x49] = "CMD_ADMIN_DEL_OPER_RECORD",
  [0x4A] = "CMD_ADMIN_ADD_USERMASK", [0x4B] = "CMD_ADMIN_DEL_USERMASK",
- [0x4C] = "CMD_ADMIN_SET_USERPASS", [0x4D] = "CMD_ADMIN_MATCH", [0x4E] = "CMD_ADMIN_LIST_ADMINS",
+ [0x4D] = "CMD_ADMIN_MATCH", [0x4E] = "CMD_ADMIN_LIST_ADMINS",
  [0x4F] = "CMD_ADMIN_LIST_OPERS_V2", [0x50] = "CMD_BOT_RELAY", [0x51] = "CMD_BOT_MSG",
  [0x52] = "CMD_ADMIN_SET_PEER_PUBKEY", [0x53] = "CMD_ADMIN_SET_OPT_FLAGS",
  [0x54] = "CMD_ADMIN_GET_OPT_FLAGS", [0x55] = "CMD_ADMIN_SET_USERKEY", [0x56] = "CMD_BOT_PRESENCE",
@@ -2322,12 +2426,14 @@ static const char *const OPNAME[256] = {
  [0x92] = "CMD_CFG_RESYNC", [0x93] = "CMD_ADMIN_BOT_RESYNC", [0x94] = "CMD_SYNC_DIGEST",
  [0x96] = "CMD_BOT_IRC_LINK", [0x97] = "CMD_ADMIN_POOL", [0x98] = "CMD_BOT_MOVE", [0x99] = "CMD_CHAN_ELECT_END", [0x9A] = "CMD_BOT_CHAN_STATE", [0x9B] = "CMD_BOT_HUB_MOVE", [0x9C] = "CMD_ADMIN_BOT_MOVE", [0x9D] = "CMD_BOT_MOVE_REQ", [0x9E] = "CMD_BOT_MOVE_ANS", [0x95] = "CMD_CHAN_WHO",
     [0xA0] = "CMD_PEER_NETID", [0xA1] = "CMD_NET_ID", [0xA2] = "CMD_NET_HELD",
-    [0xA4] = "CMD_BOT_IRC_SRC",
+    [0xA4] = "CMD_BOT_IRC_SRC", [0xA6] = "CMD_REKEY_ACK", [0xA7] = "CMD_BOT_FLOOD",
+    [0xA8] = "CMD_FLOOD_CLEAR", [0xA9] = "CMD_ADMIN_FLOOD",
 };
 
 /* The NAME cell for a stats "code" (0x%02X).  Every opcode a supported
- * version sends is in OPNAME; anything else (a retired value, a test's probe,
- * a hostile peer) is "unknown": match it by its code. */
+ * version sends is in OPNAME (0x57 CMD_BOT_ROSTER stays while 2.5.5 is the
+ * floor); anything else (a retired value such as 0x1C, a test's probe, a
+ * hostile peer) is "unknown": match it by its code (review FM1-4). */
 static const char *stats_op_name(const char *code) {
   if (!code) return "unknown";
   const char *d = (code[0] == '0' && (code[1] == 'x' || code[1] == 'X')) ? code + 2 : code;
@@ -2543,11 +2649,14 @@ static void render_stats(const fmt_ctx_t *ctx, const creply_t *rep, flines_t *ou
     if (!strcmp(rep->r[i].type, "pool")) pl = &rep->r[i];
   }
   if (ctx->width >= STATS_GRID_MIN) {
-    ssec_t secs[8];
+    #define STATS_SECS_MAX 8
+    /* index of the next section; the last one is reused rather than overflow */
+#define SECS_NEXT() (ns < STATS_SECS_MAX ? ns++ : STATS_SECS_MAX - 1)
+    ssec_t secs[STATS_SECS_MAX];
     int ns = 0;
     memset(secs, 0, sizeof(secs));
     if (cfg) {
-      ssec_t *s = &secs[ns++];
+      ssec_t *s = &secs[SECS_NEXT()];
       usnprintf(s->title, sizeof(s->title), "Config pushes to bots");
       ssec_count(s, "full", rvu(cfg, "full"));
       ssec_count(s, "delta", rvu(cfg, "delta"));
@@ -2559,7 +2668,7 @@ static void render_stats(const fmt_ctx_t *ctx, const creply_t *rep, flines_t *ou
       }
     }
     if (tr) {
-      ssec_t *s = &secs[ns++];
+      ssec_t *s = &secs[SECS_NEXT()];
       usnprintf(s->title, sizeof(s->title), "Bot tree pushes");
       ssec_count(s, "full", rvu(tr, "full"));
       ssec_count(s, "delta", rvu(tr, "delta"));
@@ -2567,7 +2676,7 @@ static void render_stats(const fmt_ctx_t *ctx, const creply_t *rep, flines_t *ou
       ssec_delta(s, tr);
     }
     if (sy) {
-      ssec_t *s = &secs[ns++];
+      ssec_t *s = &secs[SECS_NEXT()];
       usnprintf(s->title, sizeof(s->title), "Sync frames from other hubs");
       ssec_count(s, "frames", rvu(sy, "frames"));
       ssec_count(s, "no-op", rvu(sy, "noop"));
@@ -2582,7 +2691,7 @@ static void render_stats(const fmt_ctx_t *ctx, const creply_t *rep, flines_t *ou
       }
     }
     if (p2) {
-      ssec_t *s = &secs[ns++];
+      ssec_t *s = &secs[SECS_NEXT()];
       usnprintf(s->title, sizeof(s->title), "%s",
                rvi(p2, "ready", 0) ? "Presence v2" : "Presence v2 (waiting for a hub's record)");
       ssec_count(s, "deltas", rvu(p2, "deltas"));
@@ -2597,7 +2706,7 @@ static void render_stats(const fmt_ctx_t *ctx, const creply_t *rep, flines_t *ou
       ssec_count(s, "drops", rvu(p2, "drops"));
     }
     if (p2d) {
-      ssec_t *s = &secs[ns++];
+      ssec_t *s = &secs[SECS_NEXT()];
       usnprintf(s->title, sizeof(s->title), "Presence v2 detail");
       ssec_count(s, "items", rvu(p2d, "items"));
       ssec_count(s, "applied", rvu(p2d, "applied"));
@@ -2613,7 +2722,7 @@ static void render_stats(const fmt_ctx_t *ctx, const creply_t *rep, flines_t *ou
       ssec_count(s, "storms", rvu(p2d, "storms"));
     }
     if (pl) {
-      ssec_t *s = &secs[ns++];
+      ssec_t *s = &secs[SECS_NEXT()];
       usnprintf(s->title, sizeof(s->title), "Server pool");
       ssec_count(s, "servers", rvu(pl, "servers"));
       ssec_count(s, "usable", rvu(pl, "usable"));
@@ -2625,7 +2734,7 @@ static void render_stats(const fmt_ctx_t *ctx, const creply_t *rep, flines_t *ou
       s->role = rvu(pl, "usable") || !rvu(pl, "servers") ? RL_NORMAL : RL_WARN;
     }
     if (el) {
-      ssec_t *s = &secs[ns++];
+      ssec_t *s = &secs[SECS_NEXT()];
       usnprintf(s->title, sizeof(s->title), "Channel requests");
       ssec_count(s, "in flight", rvu(el, "in_flight"));
       ssec_count(s, "slots", rvu(el, "slots"));
@@ -2635,7 +2744,7 @@ static void render_stats(const fmt_ctx_t *ctx, const creply_t *rep, flines_t *ou
       ssec_count(s, "ended early", rvu(el, "ended"));
     }
     if (ld) {
-      ssec_t *s = &secs[ns++];
+      ssec_t *s = &secs[SECS_NEXT()];
       usnprintf(s->title, sizeof(s->title), "Connections");
       ssec_count(s, "total", rvu(ld, "clients"));
       ssec_count(s, "bots", rvu(ld, "bots"));
@@ -2644,6 +2753,8 @@ static void render_stats(const fmt_ctx_t *ctx, const creply_t *rep, flines_t *ou
       ssec_count(s, "authing", rvu(ld, "authing"));
     }
     render_stats_grid(secs, ns, out);
+#undef SECS_NEXT
+#undef STATS_SECS_MAX
   } else {
   sb_t b = {0};
   if (cfg) {
@@ -2762,25 +2873,45 @@ static void render_stats(const fmt_ctx_t *ctx, const creply_t *rep, flines_t *ou
   fmt_title(ctx, out, "Traffic by message", "sorted by bytes");
   int n = 0;
   int *ix = calloc((size_t)rep->n + 1, sizeof(int));
-  if (!ix) return;
+  /* FM2-6 (review 2026-12-13): each row's bytes and code read once, not
+   * again for both sides of every comparison */
+  traffic_count_t *obytes = calloc((size_t)rep->n + 1, sizeof(*obytes));
+  const char **okey = calloc((size_t)rep->n + 1, sizeof(*okey));
+  if (!ix || !obytes || !okey) {
+    free(ix);
+    free(obytes);
+    free(okey);
+    return;
+  }
   for (int i = 0; i < rep->n; i++)
-    if (!strcmp(rep->r[i].type, "op")) ix[n++] = i;
+    if (!strcmp(rep->r[i].type, "op")) {
+      obytes[n] = (traffic_count_t)rvu(&rep->r[i], "rx_b") + rvu(&rep->r[i], "tx_b");
+      okey[n] = rv(&rep->r[i], "code");
+      ix[n++] = i;
+    }
   /* most bytes first, then the opcode */
   for (int i = 1; i < n; i++) {
     int x = ix[i], j = i - 1;
-    unsigned long long bx = rvu(&rep->r[x], "rx_b") + rvu(&rep->r[x], "tx_b");
+    traffic_count_t bx = obytes[i];
+    const char *cx = okey[i];
     while (j >= 0) {
-      unsigned long long bj = rvu(&rep->r[ix[j]], "rx_b") + rvu(&rep->r[ix[j]], "tx_b");
-      const char *cx = rv(&rep->r[x], "code"), *cj = rv(&rep->r[ix[j]], "code");
+      traffic_count_t bj = obytes[j];
+      const char *cj = okey[j];
       if (bx > bj || (bx == bj && cx && cj && strcmp(cx, cj) < 0)) {
         ix[j + 1] = ix[j];
+        obytes[j + 1] = obytes[j];
+        okey[j + 1] = okey[j];
         j--;
       } else {
         break;
       }
     }
     ix[j + 1] = x;
+    obytes[j + 1] = bx;
+    okey[j + 1] = cx;
   }
+  free(obytes);
+  free(okey);
   static const col_t cols[] = {{"OPCODE", 'L', 1}, {"NAME", 'L', 1}, {"IN FRAMES", 'R', 1},
                                {"IN BYTES", 'R', 1}, {"OUT FRAMES", 'R', 2}, {"OUT BYTES", 'R', 2}};
   if (!n) {
@@ -2789,18 +2920,18 @@ static void render_stats(const fmt_ctx_t *ctx, const creply_t *rep, flines_t *ou
     return;
   }
   /* The rows once, as text: the table is laid out one-up or two-up below. */
-  char (*cell)[6][40] = calloc((size_t)n + 1, sizeof(*cell));
+  char (*cell)[6][56] = calloc((size_t)n + 1, sizeof(*cell));
   if (!cell) {
     free(ix);
     return;
   }
-  unsigned long long tot[4] = {0, 0, 0, 0};
+  traffic_count_t tot[4] = {0, 0, 0, 0};
   for (int k = 0; k <= n; k++) {
-    unsigned long long v[4];
+    traffic_count_t v[4];
     if (k < n) {
       const crec_t *r = &rep->r[ix[k]];
       const char *code = rv(r, "code") ? rv(r, "code") : "?";
-      usnprintf(cell[k][0], sizeof(cell[k][0]), "%s", code);
+      usnprintf(cell[k][0], 40, "%s", code);
       usnprintf(cell[k][1], sizeof(cell[k][1]), "%s", stats_op_name(code));
       v[0] = rvu(r, "rx_f");
       v[1] = rvu(r, "rx_b");
@@ -2813,8 +2944,8 @@ static void render_stats(const fmt_ctx_t *ctx, const creply_t *rep, flines_t *ou
       memcpy(v, tot, sizeof(v));
     }
     for (int q = 0; q < 4; q++) {
-      if (q % 2) fmt_bytes(v[q], cell[k][2 + q], sizeof(cell[k][2 + q]));
-      else fmt_count(v[q], cell[k][2 + q], sizeof(cell[k][2 + q]));
+      if (q % 2) fmt_bytes_wide(v[q], cell[k][2 + q], sizeof(cell[k][2 + q]));
+      else fmt_count_wide(v[q], cell[k][2 + q], sizeof(cell[k][2 + q]));
     }
   }
   /* Rows [a, b) as one table; with_total adds the total row. */
@@ -3678,8 +3809,7 @@ static void render_channel_change(const fmt_ctx_t *ctx, const creply_t *rep, fli
   char subj[256], ph[160];
   long long bots = rvi(r, "bots", 0), peers = rvi(r, "peers", 0);
   char pp[96];
-  if (peers > 0) usnprintf(pp, sizeof(pp), "synced to %lld other hub%s", peers, peers == 1 ? "" : "s");
-  else usnprintf(pp, sizeof(pp), "no other hub linked");
+  peers_phrase(pp, sizeof(pp), peers, true);
   if (!strcmp(code, "channel.added")) {
     if (rvb(r, "existed")) {
       usnprintf(subj, sizeof(subj), "%s   key %s %s %s", name, rvs(r, "old_key") ? rv(r, "old_key") : "(none)",
@@ -3848,8 +3978,7 @@ static const char *modes_source_phrase(const char *src) {
 static void push_effects(const fmt_ctx_t *ctx, const crec_t *r, flines_t *out) {
   char ph[160], pp[96];
   long long bots = rvi(r, "bots", 0), peers = rvi(r, "peers", 0);
-  if (peers > 0) usnprintf(pp, sizeof(pp), "synced to %lld other hub%s", peers, peers == 1 ? "" : "s");
-  else usnprintf(pp, sizeof(pp), "no other hub linked");
+  peers_phrase(pp, sizeof(pp), peers, true);
   usnprintf(ph, sizeof(ph), "pushed to %lld bot%s; %s", bots, bots == 1 ? "" : "s", pp);
   effect(ctx, out, ph);
 }
@@ -4060,8 +4189,9 @@ static void render_pool_list(const fmt_ctx_t *ctx, const creply_t *rep, flines_t
            rvs(r, "name") ? rv(r, "name") : "(name not learned yet)");
   fmt_title(ctx, out, "Servers", right);
   const crec_t **rows = calloc((size_t)rep->n + 1, sizeof(*rows));
+  if (!rows) return;   /* FM2-3: out of memory is not "empty"; as the other renderers, no body */
   int nr = 0;
-  for (int i = 0; rows && i < rep->n; i++)
+  for (int i = 0; i < rep->n; i++)
     if (!strcmp(rep->r[i].type, "server")) rows[nr++] = &rep->r[i];
   if (!nr) {
     empty_note(out, "no servers: hub-managed bots cannot connect to IRC",
@@ -4359,28 +4489,28 @@ static void render_pool_rebalance(const fmt_ctx_t *ctx, const creply_t *rep, fli
   const crec_t *r = &rep->res;
   const char *st = rv(r, "state") ? rv(r, "state") : "";
   long long off = rvi(r, "off", 0), bots = rvi(r, "bots", 0);
-  char line[200];
+  char msg[200];
   long long leave = rvi(r, "leave", 0);
   if (leave)
-    usnprintf(line, sizeof(line), "%lld of %lld bot%s off their assigned server (%lld unplaced: "
+    usnprintf(msg, sizeof(msg), "%lld of %lld bot%s off their assigned server (%lld unplaced: "
              "they leave IRC)", off, bots, bots == 1 ? "" : "s", leave);
   else
-    usnprintf(line, sizeof(line), "%lld of %lld bot%s off their assigned server", off, bots,
+    usnprintf(msg, sizeof(msg), "%lld of %lld bot%s off their assigned server", off, bots,
              bots == 1 ? "" : "s");
   if (!strcmp(st, "started")) {
-    fmt_ok(ctx, "Rebalance started", line, out);
+    fmt_ok(ctx, "Rebalance started", msg, out);
     effect(ctx, out, "moving them in waves: at most 5 bots and a quarter of those up at once, "
                      "one per host");
   } else if (!strcmp(st, "balanced")) {
     fmt_ok(ctx, "Nothing to move", "every bot up is on its assigned server", out);
   } else if (!strcmp(st, "stopped")) {
-    fmt_ok(ctx, "Rebalance stopped", line, out);
+    fmt_ok(ctx, "Rebalance stopped", msg, out);
   } else if (!strcmp(st, "idle")) {
-    fmt_ok(ctx, "No rebalance running", line, out);
+    fmt_ok(ctx, "No rebalance running", msg, out);
   } else {
     fmt_title(ctx, out, "Rebalance", !strcmp(st, "running") ? "running" : "preview");
     const int L = 7;
-    fmt_card_line(ctx, out, L, "off", line, off ? RL_WARN : RL_NORMAL);
+    fmt_card_line(ctx, out, L, "off", msg, off ? RL_WARN : RL_NORMAL);
     if (!strcmp(st, "running")) {
       char m[96];
       usnprintf(m, sizeof(m), "%lld moved in %lld wave%s", rvi(r, "moved", 0), rvi(r, "waves", 0),
@@ -4459,8 +4589,9 @@ static void render_ban_list(const fmt_ctx_t *ctx, const creply_t *rep, flines_t 
   else usnprintf(right, sizeof(right), "%lld ban%s", count, count == 1 ? "" : "s");
   fmt_title(ctx, out, "Bans", right);
   const crec_t **rows = calloc((size_t)rep->n + 1, sizeof(*rows));
+  if (!rows) return;   /* FM2-3: out of memory is not "empty"; as the other renderers, no body */
   int nr = 0;
-  for (int i = 0; rows && i < rep->n; i++)
+  for (int i = 0; i < rep->n; i++)
     if (!strcmp(rep->r[i].type, "ban")) rows[nr++] = &rep->r[i];
   if (!nr) {
     empty_note(out, "no bans listed", "ban add <#chan|*> <mask> [<min>|perm] [sticky] [reason]");
@@ -4703,6 +4834,11 @@ static void upg_rolled(const fmt_ctx_t *ctx, const creply_t *rep, int L, flines_
   }
 }
 
+static void upgrade_span(long long end, long long start, char *out, size_t cap) {
+  if (end <= 0 || start <= 0) usnprintf(out, cap, "n/a");
+  else fmt_span(end > start ? end - start : 0, out, cap);
+}
+
 static void render_upg_plan(const fmt_ctx_t *ctx, const crec_t *pl, int L, flines_t *out) {
   char v[512], a[48], b[48];
   long long step = rvi(pl, "step", 0), steps = rvi(pl, "steps", 0);
@@ -4713,14 +4849,13 @@ static void render_upg_plan(const fmt_ctx_t *ctx, const crec_t *pl, int L, fline
   else if (active && !strcmp(st, "running"))
     usnprintf(v, sizeof(v), "step %lld/%lld running", step, steps);
   else if (active) {
-    long long nx = rvi(pl, "next", 0) - ctx->now;
-    fmt_span(nx > 0 ? nx : 0, b, sizeof(b));
+    upgrade_span(rvi(pl, "next", 0), ctx->now, b, sizeof(b));
     usnprintf(v, sizeof(v), "step %lld/%lld starts in %s", step, steps, b);
   } else
     usnprintf(v, sizeof(v), "stopped at step %lld/%lld", step, steps);
   fmt_card_line(ctx, out, L, "multi-step", v, active ? RL_NORMAL : RL_DIM);
   if (rvs(pl, "driver_name")) {
-    fmt_span(ctx->now - rvi(pl, "heard", 0), b, sizeof(b));
+    upgrade_span(ctx->now, rvi(pl, "heard", 0), b, sizeof(b));
     usnprintf(v, sizeof(v), "%s, last heard %s ago", rv(pl, "driver_name"), b);
     fmt_card_line(ctx, out, L, "  driver", v, RL_NORMAL);
   }
@@ -4733,7 +4868,7 @@ static void render_upg_plan(const fmt_ctx_t *ctx, const crec_t *pl, int L, fline
     fmt_card_line(ctx, out, L, "  hubs", v, RL_NORMAL);
   }
   fmt_when_dated(rvi(pl, "started", 0), ctx->now, a, sizeof(a));
-  fmt_span(ctx->now - rvi(pl, "started", 0), b, sizeof(b));
+  upgrade_span(ctx->now, rvi(pl, "started", 0), b, sizeof(b));
   usnprintf(v, sizeof(v), "%s %s %s ago", a, GL(G_DOT), b);
   fmt_card_line(ctx, out, L, "  started", v, RL_DIM);
   if (rvs(pl, "summary")) fmt_card_line(ctx, out, L, "  ended", rv(pl, "summary"), RL_DIM);
@@ -4766,13 +4901,12 @@ static void render_upg_current(const fmt_ctx_t *ctx, const creply_t *rep, flines
     if (pl) render_upg_plan(ctx, pl, L, out);
     if (ru) {
       fmt_when_dated(rvi(ru, "set", 0), ctx->now, a, sizeof(a));
-      fmt_span(ctx->now - rvi(ru, "set", 0), b, sizeof(b));
+      upgrade_span(ctx->now, rvi(ru, "set", 0), b, sizeof(b));
       usnprintf(v, sizeof(v), "%s  (set %s %s %s ago)", plan, a, GL(G_DOT), b);
       fmt_card_line(ctx, out, L, "roll-up plan", v, RL_NORMAL);
       /* Kept only for nodes that were down when the run went through. */
       if (rvi(ru, "expires", 0) > 0) {
-        long long left = rvi(ru, "expires", 0) - ctx->now;
-        fmt_span(left > 0 ? left : 0, b, sizeof(b));
+        upgrade_span(rvi(ru, "expires", 0), ctx->now, b, sizeof(b));
         usnprintf(v, sizeof(v), "waiting for nodes that missed the run; dropped in %s", b);
         fmt_card_line(ctx, out, L, "", v, RL_DIM);
       }
@@ -4793,7 +4927,7 @@ static void render_upg_current(const fmt_ctx_t *ctx, const creply_t *rep, flines
              GL(G_DOT), rv(r, "phase") ? rv(r, "phase") : "?");
   fmt_title(ctx, out, title, right);
   fmt_when_dated(rvi(r, "started", 0), ctx->now, a, sizeof(a));
-  fmt_span(ctx->now - rvi(r, "started", 0), b, sizeof(b));
+  upgrade_span(ctx->now, rvi(r, "started", 0), b, sizeof(b));
   usnprintf(v, sizeof(v), "%s %s %s ago", a, GL(G_DOT), b);
   fmt_card_line(ctx, out, L, "started", v, RL_NORMAL);
   if (pl) render_upg_plan(ctx, pl, L, out);
@@ -4985,11 +5119,11 @@ static void render_upg_run(const fmt_ctx_t *ctx, const creply_t *rep, flines_t *
            upg_run_result(r));
   fmt_title(ctx, out, title, right);
   fmt_when_dated(rvi(r, "started", 0), ctx->now, a, sizeof(a));
-  fmt_span(ctx->now - rvi(r, "started", 0), b, sizeof(b));
+  upgrade_span(ctx->now, rvi(r, "started", 0), b, sizeof(b));
   usnprintf(v, sizeof(v), "%s %s %s ago", a, GL(G_DOT), b);
   fmt_card_line(ctx, out, L, "started", v, RL_NORMAL);
   if (rvi(r, "ended", 0) > 0) {
-    fmt_span(rvi(r, "ended", 0) - rvi(r, "started", 0), b, sizeof(b));
+    upgrade_span(rvi(r, "ended", 0), rvi(r, "started", 0), b, sizeof(b));
     fmt_card_line(ctx, out, L, "took", b, RL_NORMAL);
   }
   usnprintf(v, sizeof(v), "%s on %s", rvs(r, "by") ? rv(r, "by") : "(not known)",
@@ -5025,7 +5159,7 @@ static void render_upg_run(const fmt_ctx_t *ctx, const creply_t *rep, flines_t *
                rv(n, "want"));
     else usnprintf(code, sizeof(code), "%s", rvs(n, "base") ? rv(n, "base") : "");
     if (rvi(n, "done", 0) > 0 && rvi(n, "committed", 0) > 0)
-      fmt_span(rvi(n, "done", 0) - rvi(n, "committed", 0), took, sizeof(took));
+      upgrade_span(rvi(n, "done", 0), rvi(n, "committed", 0), took, sizeof(took));
     const char *cells[11] = {rv(n, "kind"), rvs(n, "name") ? rv(n, "name") : rv(n, "uuid"), st,
                              rv(n, "from"), rv(n, "to"), code, rv(n, "arch"), rv(n, "libc"), took,
                              rv(n, "reason"), rv(n, "uuid")};
@@ -5301,12 +5435,12 @@ static void render_network_tree(const fmt_ctx_t *ctx, const creply_t *rep, fline
 /* ==========================================================================
  * Results of bot / peer changes
  * ========================================================================== */
+static void render_generic(const fmt_ctx_t *ctx, const creply_t *rep, flines_t *out);
 static void render_bot_change(const fmt_ctx_t *ctx, const creply_t *rep, flines_t *out) {
   const crec_t *r = &rep->res;
   const char *code = rep->code;
   const char *uuid = rv(r, "uuid") ? rv(r, "uuid") : "?";
   char subj[256], ph[256];
-  peers_phrase(ph, sizeof(ph), rvi(r, "peers", 0));
   if (!strcmp(code, "bot.added")) {
     usnprintf(subj, sizeof(subj), "%s  %s", rv(r, "nick") ? rv(r, "nick") : "?", uuid);
     fmt_ok(ctx, "Bot registered", subj, out);
@@ -5370,6 +5504,18 @@ static void render_bot_change(const fmt_ctx_t *ctx, const creply_t *rep, flines_
     line(out, RL_NORMAL, "   2. the bot makes a new key pair, sends its new public key here and reconnects");
     line(out, RL_NORMAL, "   3. other hubs pick up the new key with the next sync %s nothing else to do", GL(G_DASH));
     fmt_card_line(ctx, out, 12, "current key", rvs(r, "fp") ? rv(r, "fp") : "(no key)", RL_NORMAL);
+  } else if (!strcmp(code, "bot.moved")) {
+    /* "<bot>  <from> -> <to>" (hub) or "<bot>  -> <to>" (server: no from) */
+    const char *bot = rvs(r, "bot") ? rv(r, "bot") : "?";
+    const char *to = rvs(r, "to") ? rv(r, "to") : "?";
+    if (rvs(r, "from"))
+      usnprintf(subj, sizeof(subj), "%s  %s %s %s", bot, rv(r, "from"), GL(G_ARROW), to);
+    else
+      usnprintf(subj, sizeof(subj), "%s  %s %s", bot, GL(G_ARROW), to);
+    fmt_ok(ctx, "Bot moved", subj, out);
+    if (rvs(r, "note")) effect(ctx, out, rv(r, "note"));
+  } else {
+    render_generic(ctx, rep, out);
   }
 }
 
@@ -5564,6 +5710,8 @@ void fmt_reply(const fmt_ctx_t *ctx, const creply_t *rep, const char *words, fli
   else if (!strcmp(c, "bot.show")) render_bot_show(ctx, rep, out);
   else if (!strcmp(c, "bot.summary")) render_bot_summary(ctx, rep, out);
   else if (!strcmp(c, "bot.revoked")) render_bot_revoked(ctx, rep, out);
+  else if (!strcmp(c, "flood.list")) render_flood_list(ctx, rep, out);
+  else if (!strcmp(c, "flood.clear")) render_flood_clear(ctx, rep, out);
   else if (!strncmp(c, "bot.", 4)) render_bot_change(ctx, rep, out);
   else if (!strcmp(c, "peer.list")) render_peer_list(ctx, rep, out);
   else if (!strcmp(c, "peer.show")) render_peer_show(ctx, rep, out);
@@ -5604,7 +5752,7 @@ void fmt_reply(const fmt_ctx_t *ctx, const creply_t *rep, const char *words, fli
   else if (!strcmp(c, "upg.releases")) render_upg_releases(ctx, rep, out);
   else if (!strcmp(c, "upg.history")) render_upg_history(ctx, rep, out);
   else if (!strcmp(c, "upg.run")) render_upg_run(ctx, rep, out);
-  else if (!strncmp(c, "upg.", 4)) render_upg_change(ctx, rep, out);
+  else if (!strncmp(c, "upg.", 4) || !strcmp(c, "cron.set")) render_upg_change(ctx, rep, out); /* FM2-2 */
   else if (!strcmp(c, "network.tree")) render_network_tree(ctx, rep, out);
   else if (!strcmp(c, "network.show")) render_network_show(ctx, rep, out);
   else if (!strcmp(c, "network.join")) render_network_join(ctx, rep, out);

@@ -321,9 +321,10 @@ bool hub_storage_update_global_entry(hub_state_t *state, const char *key,
 
   int i = found_idx;
   if (i >= 0) {
-    if (hub_lww_accepts(ts, hub_global_value_active(combined_value),
-                        state->global_entries[i].timestamp,
-                        hub_global_value_active(state->global_entries[i].value))) {
+    if (hub_lww_accepts_val(key, ts, hub_global_value_active(combined_value), combined_value,
+                            state->global_entries[i].timestamp,
+                            hub_global_value_active(state->global_entries[i].value),
+                            state->global_entries[i].value)) {
       hub_log_debug("[STORAGE] Global %s=%s: incoming_ts=%ld %s stored_ts=%ld -> UPDATED\n",
               key, value, (long)ts,
               ts > state->global_entries[i].timestamp ? ">" : "== (del beats add)",
@@ -362,6 +363,8 @@ bool hub_storage_update_global_entry(hub_state_t *state, const char *key,
     e->value[len] = 0;
     e->timestamp = ts;
     hub_global_note_new(state, state->global_entry_count - 1);
+    if (strcmp(key, "c") == 0 && !hub_global_value_active(combined_value))
+      hub_chan_cascade_del(state, value, ts, false);
     return true;
   }
   hub_log_warning("[STORAGE] Global %s=%s: REJECTED (max entries reached)\n", key, value);
@@ -385,6 +388,17 @@ static bool storage_update_entry(hub_state_t *state, const char *uuid,
                                  const char *key, const char *value,
                                  const char *extra, const char *op, time_t ts);
 
+/* HC2-2: set while the config file loads.  A bot's lines are stored in entry
+ * order (t first, d last), so a revoked bot's t/n/h/pub/seen lines come before
+ * its d and must still create the record; the refusal below is for the wire. */
+static bool g_storage_loading;
+void hub_storage_set_loading(bool on) { g_storage_loading = on; }
+
+static bool per_bot_key(const char *key) {
+  return !strcmp(key, "d") || !strcmp(key, "pub") || !strcmp(key, "n") ||
+         !strcmp(key, "h") || !strcmp(key, "t") || !strcmp(key, "seen") || !strcmp(key, "hl");
+}
+
 /* A revoked uuid never comes back: no record is created for it but its
  * tombstone, and one that exists stays deleted.  A bot that becomes deleted
  * with a key on file joins the revoke list (hub_revoke.c). */
@@ -392,14 +406,16 @@ bool hub_storage_update_entry(hub_state_t *state, const char *uuid,
                               const char *key, const char *value,
                               const char *extra, const char *op, time_t ts) {
   if (!uuid || !key || !value) return false;
-  bool per_bot = strcmp(key, "d") == 0 || strcmp(key, "pub") == 0 ||
-                 strcmp(key, "n") == 0 || strcmp(key, "h") == 0 ||
-                 strcmp(key, "t") == 0 || strcmp(key, "seen") == 0;
+  bool per_bot = per_bot_key(key);
+  if (per_bot && strlen(uuid) >= 64) return false;
   bot_config_t *b = NULL;
   if (per_bot && hub_revoke_find(state, uuid)) {
     for (int i = 0; i < state->bot_count && !b; i++)
       if (strcmp(state->bots[i].uuid, uuid) == 0) b = &state->bots[i];
-    if (!b && strcmp(key, "d") != 0) return false;
+    if (!b && strcmp(key, "d") != 0 && !g_storage_loading) return false;
+    /* Only the tombstone: a d|0 (or anything else) must not create or
+     * revive a record of a revoked uuid (a stale peer's old state). */
+    if (strcmp(key, "d") == 0 && strcmp(value, "1") != 0) return false;
   }
   /* A deleted bot purged here is not re-created from a sync built before the
    * purge (a revoked one can only come back through its d entry). */
@@ -501,10 +517,7 @@ static bool storage_update_entry(hub_state_t *state, const char *uuid,
                   hub_who(state, 'b', uuid));
     return false;
   }
-  if (strcmp(key, "t") != 0 && strcmp(key, "n") != 0 &&
-      strcmp(key, "h") != 0 && strcmp(key, "pub") != 0 &&
-      strcmp(key, "seen") != 0 && strcmp(key, "d") != 0 &&
-      strcmp(key, "hl") != 0) {
+  if (!per_bot_key(key)) {
     hub_log_warning("[STORAGE] REJECTED per-bot key '%s' for %s (not in whitelist)\n",
             key, hub_who(state, 'b', uuid));
     return false;
@@ -553,72 +566,12 @@ static bool storage_update_entry(hub_state_t *state, const char *uuid,
     return false;
   }
 
-  // Build combined value for storage
-  // Format depends on type:
-  // c| → "chan_name|key|add" or "chan_name||del"
-  // m| → "mask|add" or "mask|del"
-  // o| → "mask|password|add" or "mask|password|del"
-  // a|, p|, h| → just the value (no op)
-
+  /* Every key that reaches here is a per-bot singleton (the whitelist above is
+   * t, n, h, pub, seen, d, hl; t returned already): the value is stored as
+   * is.  c/m/o globals went to hub_storage_update_global_entry, which is the
+   * only place their "<value>|<extra>|<op>" form is composed (ST-3). */
   char combined_value[1024];
-
-  // Sanitize op parameter - strip leading and trailing pipes from malformed input
-  char clean_op[16] = "";
-  if (op) {
-    /* an over-long op is cut, never inside a UTF-8 sequence (Rust trunc) */
-    size_t ol = strlen(op);
-    if (ol >= sizeof(clean_op)) {
-      ol = sizeof(clean_op) - 1;
-      while (ol > 0 && ((unsigned char)op[ol] & 0xC0) == 0x80) ol--;
-    }
-    memcpy(clean_op, op, ol);
-    clean_op[ol] = '\0';
-    // Strip leading pipes
-    char *op_start = clean_op;
-    while (*op_start == '|') {
-      op_start++;
-    }
-    // Strip trailing pipes
-    char *op_end = op_start + strlen(op_start);
-    while (op_end > op_start && *(op_end - 1) == '|') {
-      *(--op_end) = '\0';
-    }
-    // Move cleaned string to beginning if needed
-    if (op_start != clean_op && *op_start) {
-      memmove(clean_op, op_start, strlen(op_start) + 1);
-    } else if (!*op_start) {
-      clean_op[0] = '\0';
-    }
-  }
-  const char *safe_op = clean_op[0] ? clean_op : "add";
-
-  if (strcmp(key, "c") == 0) {
-    // Channel: value|extra|op
-    if (extra && extra[0]) {
-      usnprintf(combined_value, sizeof(combined_value), "%s|%s|%s", value, extra,
-               safe_op);
-    } else {
-      usnprintf(combined_value, sizeof(combined_value), "%s||%s", value,
-               safe_op);
-    }
-  } else if (strcmp(key, "m") == 0) {
-    // Mask: value|op
-    usnprintf(combined_value, sizeof(combined_value), "%s|%s", value,
-             safe_op);
-  } else if (strcmp(key, "o") == 0) {
-    // Oper: value|extra|op
-    usnprintf(combined_value, sizeof(combined_value), "%s|%s|%s", value,
-             extra ? extra : "", safe_op);
-  } else {
-    // Simple value (a, p, h)
-    usnprintf(combined_value, sizeof(combined_value), "%s", value);
-  }
-
-  // Determine Type: Singleton or List
-  bool is_singleton = (strcmp(key, "n") == 0 || strcmp(key, "a") == 0 ||
-                       strcmp(key, "p") == 0 || strcmp(key, "h") == 0 ||
-                       strcmp(key, "d") == 0 || strcmp(key, "pub") == 0 ||
-                       strcmp(key, "seen") == 0 || strcmp(key, "hl") == 0);
+  usnprintf(combined_value, sizeof(combined_value), "%s", value);
 
   /* is_active follows the 'd' entry alone.  An 'n' or 's' entry used to set
    * it back to true ("auto-undelete on check-in"): a peer still holding a
@@ -628,33 +581,7 @@ static bool storage_update_entry(hub_state_t *state, const char *uuid,
 
   // Check for existing entry
   for (int i = 0; i < b->entry_count; i++) {
-    bool match = false;
-
-    if (is_singleton) {
-      if (strcmp(b->entries[i].key, key) == 0) {
-        match = true;
-      }
-    } else {
-      // For lists (c, m, o, s), key AND value must match
-      // Extract just the first part (before first |) for matching
-      char stored_first[256];
-      const char *pipe = strchr(b->entries[i].value, '|');
-      if (pipe) {
-        size_t len = (size_t)(pipe - b->entries[i].value);
-        if (len >= sizeof(stored_first))
-          len = sizeof(stored_first) - 1;
-        memcpy(stored_first, b->entries[i].value, len);
-        stored_first[len] = 0;
-      } else {
-        usnprintf(stored_first, sizeof(stored_first), "%.*s",
-                 (int)(sizeof(stored_first) - 1), b->entries[i].value);
-      }
-
-      if (strcmp(b->entries[i].key, key) == 0 &&
-          strcmp(stored_first, value) == 0) {
-        match = true;
-      }
-    }
+    bool match = strcmp(b->entries[i].key, key) == 0;
 
     if (match) {
       // Timestamp comparison
@@ -798,6 +725,23 @@ void hub_generate_bot_payload(hub_state_t *state, const char *uuid, char *buffer
     const char *ord = hub_pool_order_line(state, uuid);
     if (ord) {
       written = usnprintf(buffer + offset, (size_t)(max_len - offset), "R|%s|0\n", ord);
+      if (written > 0 && written < (max_len - offset)) offset += written;
+      /* U| (2.5.7 HP-1): why an empty R| is empty -- 1 unplaced, 0 placed
+       * and waiting for a seat.  2.5.6 bots skip the letter. */
+      bool unplaced = false;
+      if (hub_pool_order_unplaced(uuid, &unplaced)) {
+        written = usnprintf(buffer + offset, (size_t)(max_len - offset), "U|%d|0\n",
+                            unplaced ? 1 : 0);
+        if (written > 0 && written < (max_len - offset)) offset += written;
+      }
+    }
+  }
+  /* I| (2.5.7 PL-2): the addresses this hub knows for the bot outside IRC,
+   * for its network proof; only while it is linked here, stamp 0. */
+  {
+    char iv[POOL_I_LINE_MAX];
+    if (hub_pool_addr_value(state, uuid, iv, sizeof(iv))) {
+      written = usnprintf(buffer + offset, (size_t)(max_len - offset), "I|%s|0\n", iv);
       if (written > 0 && written < (max_len - offset)) offset += written;
     }
   }
@@ -962,14 +906,15 @@ static bool rec_split(const char *value, int want, char *buf, size_t cap,
   return cnt == want;
 }
 
-/* A channel name the bots can JOIN (# or &, no blank/comma/control), or "*". */
+/* A channel name the bots can JOIN (# or &, no blank/comma/':'/control; ':'
+ * since AC-4, RFC 2812), or "*". */
 static bool rec_chan_ok(const char *s, bool star_ok) {
   if (star_ok && s[0] == '*' && !s[1]) return true;
   size_t n = strlen(s);
   if (n < 2 || n >= MAX_CHAN || (s[0] != '#' && s[0] != '&')) return false;
   for (size_t i = 0; i < n; i++) {
     unsigned char c = (unsigned char)s[i];
-    if (c <= 0x20 || c == ',' || c == 0x7f || c == '|') return false;
+    if (c <= 0x20 || c == ',' || c == 0x7f || c == '|' || c == ':') return false;
   }
   return true;
 }
@@ -1078,8 +1023,8 @@ bool hub_record_valid(const char *key, const char *value) {
     if (!rec_split(head, 5, buf, sizeof(buf), f)) return false;
     if (!rec_chan_ok(f[0], true) || !rec_mask_ok(f[1]) || !rec_num_ok(f[2]))
       return false;
-    for (const char *p = f[3]; *p; p++)  /* flags: "s" or nothing */
-      if (*p != 's' || p - f[3] >= 4) return false;
+    /* flags: "s" or nothing -- the only two forms hub_modes.c writes (ST-4) */
+    if (f[3][0] && (f[3][0] != 's' || f[3][1])) return false;
     size_t sl = strlen(f[4]);
     if (sl >= BAN_SETTER_MAX) return false;
     for (size_t i = 0; i < sl; i++) {
@@ -1441,8 +1386,12 @@ bool hub_learned_put(hub_state_t *state, const char *chan, const char *key, int 
       char in[MAX_KEY + 16], cur[MAX_KEY + 16];
       usnprintf(in, sizeof(in), "%s|%d", key, modes);
       usnprintf(cur, sizeof(cur), "%s|%d", l->key, l->modes);
-      if (strcmp(in, cur) <= 0) return false;
+      int order = strcmp(in, cur);
+      secure_wipe(in, sizeof(in));
+      secure_wipe(cur, sizeof(cur));
+      if (order <= 0) return false;
     }
+    secure_wipe(l->key, sizeof(l->key));
     usnprintf(l->key, sizeof(l->key), "%s", key);
     l->modes = modes;
     l->ts = ts;
@@ -1482,7 +1431,9 @@ void hub_learned_drop(hub_state_t *state, const char *chan) {
   int i = chan ? learned_index(state, chan) : -1;
   if (i < 0) return;
   secure_wipe(state->chan_learned[i].key, sizeof(state->chan_learned[i].key));
-  state->chan_learned[i] = state->chan_learned[--state->chan_learned_count];
+  int last = --state->chan_learned_count;
+  if (i != last) state->chan_learned[i] = state->chan_learned[last];
+  secure_wipe(state->chan_learned[last].key, sizeof(state->chan_learned[last].key));
 }
 
 int hub_learned_format(const hub_chan_learned_t *l, char *buf, size_t cap) {

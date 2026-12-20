@@ -38,7 +38,7 @@ bool hub_uflags_canon(const char *in, char *out, size_t cap) {
   bool have[sizeof(k_flag_letters)] = {false};
   for (const char *p = in; *p; p++) {
     const char *at = strchr(k_flag_letters, *p);
-    if (!at || !*p) return false;
+    if (!at) return false;
     have[at - k_flag_letters] = true;
   }
   size_t o = 0;
@@ -458,6 +458,18 @@ int hub_access_chan_change(hub_state_t *state, const char *uuid, bool add, const
                            char *out, size_t cap) {
   time_t ts = hub_access_next_ts(state, uuid);
   bool star = strcmp(chan, "*") == 0;
+  /* HA-1: decide before the first record is stored, so a failure leaves the
+   * local table as it was: a stamp that cannot be written, or not enough
+   * room for the records this change creates (the channel's own, and the
+   * "*" a channel-bound oper carries). */
+  if (hub_ts_ahead(ts)) return -1;
+  {
+    int need = 0;
+    if (!hub_uchan_find(state, uuid, chan)) need++;
+    if (add && !star && !hub_uchan_find(state, uuid, "*")) need++;
+    if (!add && star && !hub_uchan_find(state, uuid, "*") && strcmp(chan, "*") != 0) need++;
+    if (state->uchan_record_count + need > MAX_HUB_CHAN_BINDS) return -1;
+  }
   int n = 0;
   size_t o = strlen(out);
 #define UC_EMIT(c_, act_)                                                     \
@@ -516,6 +528,7 @@ static bool adrop_match(const hub_state_t *state, const char *uuid, time_t ts) {
  * known only from adrop[] (the uf| no longer says it held 'a'). */
 char *hub_admin_floor_restore(hub_state_t *state, const char *from_label, int *restored) {
   *restored = 0;
+  state->floor_retry = false;
   char from[HUB_WHO_MAX];   /* hub_who's rotating slots must not overwrite it */
   usnprintf(from, sizeof(from), "%s", from_label ? from_label : "?");
   int cand[MAX_HUB_USER_RECORDS];
@@ -549,14 +562,30 @@ char *hub_admin_floor_restore(hub_state_t *state, const char *from_label, int *r
   size_t cap = (size_t)nc * (USER_LINE_MAX + UF_LINE_MAX) +
                (size_t)MAX_HUB_USER_MASKS * MASK_LINE_MAX + 1;
   char *out = malloc(cap);
-  if (!out) return NULL;
+  if (!out) {
+    state->floor_retry = true;
+    return NULL;
+  }
   size_t o = 0;
   out[0] = '\0';
   for (int c = 0; c < nc; c++) {
     if (cts[c] < newest - ADMIN_FLOOR_WINDOW) continue;
     hub_user_record_t *u = &state->user_records[cand[c]];
     const bool was_del = !u->is_active;
-    bool lost_a = false;
+    bool lost_a = !strchr(hub_user_flags(state, u->uuid), 'a');
+    bool defer = was_del && hub_ts_ahead(hub_ts_add(u->timestamp, 1));
+    for (int m = 0; was_del && !defer && m < state->mask_record_count; m++) {
+      const hub_mask_record_t *mr = &state->mask_records[m];
+      if (!mr->is_active && !strcmp(mr->uuid, u->uuid) && mr->timestamp >= u->timestamp - 2 &&
+          mr->timestamp <= hub_ts_add(u->timestamp, 2))
+        defer = hub_ts_ahead(hub_ts_add(mr->timestamp, 1));
+    }
+    /* Apply the only fallible write before reviving the user or masks. */
+    hub_uflag_record_t *fr = hub_uflag_find(state, u->uuid);
+    if (defer || (lost_a && (!fr || !hub_uflag_put(state, u->uuid, "a", hub_ts_add(fr->timestamp, 1))))) {
+      state->floor_retry = true;
+      continue;
+    }
     if (was_del) {
       const time_t del_ts = u->timestamp;
       u->is_active = true;
@@ -580,17 +609,12 @@ char *hub_admin_floor_restore(hub_state_t *state, const char *from_label, int *r
         if (w > 0 && (size_t)w < cap - o) o += (size_t)w;
       }
     }
-    if (!strchr(hub_user_flags(state, u->uuid), 'a')) {
-      /* back to "a": it held 'a', which covers every other letter */
-      hub_uflag_record_t *fr = hub_uflag_find(state, u->uuid);
-      if (fr && hub_uflag_put(state, u->uuid, "a", hub_ts_add(fr->timestamp, 1))) {
-        lost_a = true;
-        char line[UF_LINE_MAX];
-        int w = hub_format_uflag(fr, line, sizeof(line));
-        if (w > 0 && (size_t)w < sizeof(line) && o + (size_t)w < cap) {
-          memcpy(out + o, line, (size_t)w);
-          o += (size_t)w;
-        }
+    if (lost_a) {
+      char line[UF_LINE_MAX];
+      int w = hub_format_uflag(fr, line, sizeof(line));
+      if (w > 0 && (size_t)w < sizeof(line) && o + (size_t)w < cap) {
+        memcpy(out + o, line, (size_t)w);
+        o += (size_t)w;
       }
     }
     out[o] = '\0';
@@ -598,6 +622,10 @@ char *hub_admin_floor_restore(hub_state_t *state, const char *from_label, int *r
     hub_log_warning("[ADMIN] No full admin (+a) was left after %s: restored %s (%s)\n", from,
                     hub_who(state, 'u', u->uuid),
                     was_del && lost_a ? "deleted, lost +a" : was_del ? "deleted" : "lost +a");
+  }
+  if (!*restored) {
+    free(out);
+    return NULL;
   }
   state->config_dirty = true;
   state->floor_warned = false;
