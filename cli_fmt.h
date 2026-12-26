@@ -35,9 +35,20 @@ void cli_kv(const char *label, const char *fmt, ...) __attribute__((format(print
 void cli_ok(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void cli_err(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void cli_ask(const char *label, char *buf, size_t len);
-/* False when the answer was longer than len - 1 bytes (CF2-1: the caller
+/* Result of a read: CLI_INPUT_OK is 0 (compare with the enum, never as a boolean).
+ * CLI_INPUT_LONG = the answer was longer than len - 1 bytes (CF2-1: the caller
  * refuses it, never uses the cut start). */
-bool cli_ask_secret(const char *label, char *buf, size_t len);
+typedef enum {
+    CLI_INPUT_OK, CLI_INPUT_LONG, CLI_INPUT_INVALID, CLI_INPUT_END, CLI_INPUT_ERROR
+} cli_input_t;
+bool cli_input_ended(void);
+/* While on, an over-long hidden read still returns CLI_INPUT_LONG but leaves the
+ * cut text (len - 1 bytes) in buf, for the one caller that must reproduce 2.5.6's
+ * cut password (hub start).  Every other reader wipes it. */
+void cli_keep_cut(bool on);
+bool cli_valid_input(const char *buf, size_t len, bool legacy);
+cli_input_t cli_read_hidden(char *buf, size_t len, bool legacy);
+cli_input_t cli_ask_secret(const char *label, char *buf, size_t len);
 bool cli_ask_yes(const char *label, bool dflt);
 void cli_summary(const char *title);
 void cli_skv(const char *label, const char *fmt, ...) __attribute__((format(printf, 2, 3)));

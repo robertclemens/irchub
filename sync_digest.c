@@ -59,6 +59,8 @@ static int sdg_line_cmp(const void *x, const void *y) {
   return c ? c : sdg_bytes_cmp(a->norm, a->nlen, b->norm, b->nlen);
 }
 
+static bool sdg_kindok(const char *s, size_t n);
+
 long sdg_digest(const char *packet, size_t len, char *out, size_t cap) {
   long rc = -1;
   size_t n = 0;
@@ -75,7 +77,7 @@ long sdg_digest(const char *packet, size_t len, char *out, size_t cap) {
     if (l > 0) {
       const char *line = packet + at;
       size_t kl = sdg_klen(line, l);
-      if (kl > SDG_KIND_MAX) goto out;
+      if (!sdg_kindok(line, kl)) goto out;
       ls[cnt].norm = sdg_norm(line, l, sdg_kind_blank(line, kl), &ls[cnt].nlen);
       if (!ls[cnt].norm) goto out;
       ls[cnt].kind = ls[cnt].norm; /* the kind survives normalising: field 0 */

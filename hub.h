@@ -20,6 +20,14 @@
 #include <time.h>
 #include <unistd.h>
 
+#ifdef IRC_TEST_HOOKS
+/* 2.5.7 test hook (hub_clock.c): the testnet steps a hub's wall clock by
+ * writing seconds to .irchub.test_clock in its directory.  Every time() of the
+ * hub then reads the stepped clock, as an NTP step or a VM resume would. */
+time_t hub_test_time(time_t *t);
+#define time(t) hub_test_time(t)
+#endif
+
 #include "pool_rec.h"   /* N| / S| server pool records (shared with ircbot) */
 #include "hub_addr.h"   /* IP literals, [v6]:port text (2.5.5 H4) */
 #include "hub_resolve.h" /* peer host-name lookups (2.5.6) */
@@ -40,7 +48,7 @@ static inline bool fd_isset(int fd, const fd_set *set) {
 }
 
 #define HUB_CONFIG_FILE ".irchub.cnf"
-#define MAX_CLIENTS 100
+#define MAX_CLIENTS 192
 #define MAX_BOTS 100
 #define MAX_PEERS 10
 #define MAX_OPT_FLAGS 32
@@ -49,12 +57,27 @@ static inline bool fd_isset(int fd, const fd_set *set) {
  * Each option is a single [a-zA-Z0-9] character; the active set lives in
  * hub_state_t.opt_flags and replicates to bots in CMD_CONFIG_DATA / sync. */
 #define OPT_HUB_ONLY_MUTATIONS 'h'
+/* 2.5.7: -setup of the first hub of a NEW network writes opt|h at this stamp,
+ * the oldest a stamp can be, so any real admin choice anywhere wins over it.  An
+ * upgrade keeps the opt| its config has (none stays none).  opt| is plain LWW in
+ * process_peer_sync.  The one exception is network-id adoption
+ * (hub_netid_peer_rx): a hub that gives up a network of its own (users or bots,
+ * no option stamp) for a peer's sealed id records an explicit clear at stamp 2. */
+#define HUB_OPT_DEFAULT_TS 1
+static inline bool hub_opt_is_default(const char *flags, long long ts) {
+  return ts == HUB_OPT_DEFAULT_TS && flags[0] == OPT_HUB_ONLY_MUTATIONS && flags[1] == '\0';
+}
 /* Set for the duration of a network upgrade window: config mutations (admin
  * commands + bot deltas) are refused until every node reports success and the
  * verification pass completes, or the run aborts.  Task 6 (upgrade freeze). */
 #define OPT_CONFIG_FROZEN 'F'
 #define MAX_CHAN 65
 #define MAX_NICK 32
+/* A nick on the election and request paths stays %XX-escaped ('|' is %7C): up to 39
+ * characters (what the bots hold, MAX_MEMBER_NICK - 1), three bytes each, and the NUL.
+ * A longer one is refused, never cut. */
+#define NICK_ESC_MAX_CHARS 39
+#define ESC_NICK_MAX (3 * NICK_ESC_MAX_CHARS + 1)
 #define MAX_KEY 31
 #define MAX_MASK_LEN 256
 #define MAX_PASS 128
@@ -80,8 +103,10 @@ static inline bool fd_isset(int fd, const fd_set *set) {
  * and the hub roll call, and every bot takes tree deltas; 2.5.5 to 2.5.4:
  * every node speaks the server pool, sync digests, config deltas and
  * request-id channel requests; 2.5.6 to 2.5.5: every hub carries presence
- * detail (G1, caps d) and the network id, every bot sends IRC_LINK field 5. */
-#define MESH_MIN_VERSION "2.5.5"
+ * detail (G1, caps d) and the network id, every bot sends IRC_LINK field 5;
+ * 2.5.7 to 2.5.6: every node writes the config version line and speaks the
+ * 2.5.6 wire (the 2.5.6 fallbacks stay until 2.5.8). */
+#define MESH_MIN_VERSION "2.5.6"
 /* Config version line (docs/plans/2026-12-06_config_version_plan.md): every
  * .irchub.cnf starts "cv|<product>|<writer>|<min_reader>" and config_load checks it
  * before any line is parsed.  CFG_READ_FLOOR is the oldest writer this build
@@ -89,7 +114,10 @@ static inline bool fd_isset(int fd, const fd_set *set) {
  * removal.  CFG_MIN_READER goes into every config this build writes and never
  * exceeds CFG_READ_FLOOR, so a build an upgrade fails back to reads it.
  * CFG_VERSION_LINE_SINCE: the first version that writes the line; a config
- * without one predates it and is refused once the floor reaches it. */
+ * without one predates it and is refused once the floor reaches it.
+ * 2.5.7 keeps CFG_READ_FLOOR at 2.5.5 on purpose: a 2.5.6 node writes the
+ * line only with its first config write after it starts (no write at load),
+ * so it can still hold a config without one when 2.5.7 replaces it. */
 #define CFG_READ_FLOOR "2.5.5"
 #define CFG_MIN_READER "2.5.5"
 #define CFG_VERSION_LINE_SINCE "2.5.6"
@@ -154,6 +182,7 @@ static inline bool fd_isset(int fd, const fd_set *set) {
 #define STARTUPS_DEF_START 20
 #define STARTUPS_DEF_RATE  30
 #define STARTUPS_DEF_FULL  50
+#define STARTUPS_MAX       64     /* the most S or F may be set to (R is a percentage) */
 #define MAX_KNOWN_IPS      256
 #define KNOWN_IP_MEMORY    86400
 #define STARTUP_LOG_EVERY  60     /* one refusal warning per this, with a count */
@@ -198,7 +227,7 @@ static inline bool fd_isset(int fd, const fd_set *set) {
  * the Makefile; -D-overridable so a release build can stamp its own version
  * without editing the tree (mirrors BOT_VERSION in ircbot/bot.h). */
 #ifndef HUB_VERSION
-#define HUB_VERSION "2.5.6"
+#define HUB_VERSION "2.5.7"
 #endif
 
 /* Signed-release channel for the hub (irchub-releases).  Same Ed25519 key as
@@ -284,7 +313,8 @@ static inline bool fd_isset(int fd, const fd_set *set) {
 #define UPGRADE_BUILD_FLOOR  300   /* the least a known source build gets */
 #define UPGRADE_STOP_PERCENT 25    /* more than this share failing stops everything */
 #define UPGRADE_SWAP_BACK    90    /* a staged node must be back by now */
-#define UPGRADE_STAGE_KEEP   900   /* a stage no COMMIT came for is removed */
+#define UPGRADE_STAGE_KEEP   UPGRADE_PREPARE_MAX /* a stage no COMMIT came for is removed: kept as long as
+                                    * its PREPARE can still be committed (M-12) */
 #define CRON_STATUS_MAX     31   /* yes, silent, manual, no, busy, failed:<why> */
 #define CRON_HELPER_TIMEOUT 60   /* a crontab edit that takes longer is killed */
 #define CRON_CHECK_SECS     3600 /* how often a node looks at its line */
@@ -421,9 +451,9 @@ static inline bool fd_isset(int fd, const fd_set *set) {
 #define CMD_BOT_DELTA           0x45    // Bot -> Hub: single-key change (mesh.md Phase 4)
 
 // Named Admin/Oper/Usermask Commands (v2)
-#define CMD_ADMIN_ADD_ADMIN      0x46   // Create admin record + first mask (payload: name|pass|mask)
+#define CMD_ADMIN_ADD_ADMIN      0x46   // Create admin record + first mask (payload: name|pubkey_b64|mask|access)
 #define CMD_ADMIN_DEL_ADMIN      0x47   // Soft-delete admin + all its m| lines (payload: name)
-#define CMD_ADMIN_ADD_OPER_RECORD 0x48  // Create oper record + first mask (payload: name|pass|mask)
+#define CMD_ADMIN_ADD_OPER_RECORD 0x48  // Create oper record + first mask (payload: name|pubkey_b64|mask|access)
 #define CMD_ADMIN_DEL_OPER_RECORD 0x49  // Soft-delete oper + all its m| lines (payload: name)
 #define CMD_ADMIN_ADD_USERMASK   0x4A   // Add mask to admin or oper by name (payload: name|mask)
 #define CMD_ADMIN_DEL_USERMASK   0x4B   // Soft-delete one mask for named user (payload: name|mask)
@@ -533,8 +563,9 @@ static inline bool fd_isset(int fd, const fd_set *set) {
  *   <bot_uuid>|<entry_uuid>|<kind>|<network>|<server> */
 #define CMD_SERVER_REPORT    0x86
 /* Bot -> hub, volatile, gated like CMD_SERVER_REPORT:
- *   <net_id>|<entry_uuid>|<link>|<vs>   link connecting/up/down/idle; vs is
- *   the servers the bot sees friends on (split detection, 2.5.5: empty now).
+ *   net|entry|link|network|why (link: connecting/up/down/idle).
+ * Entry may be empty or "-", and network and why may be empty, "-" or
+ * omitted (unknown network or no reason).
  * Gossiped hub <-> hub as a roster i| line after the bot's b| row (2.5.3 hubs
  * skip unknown roster tags). */
 #define CMD_BOT_IRC_LINK     0x96
@@ -840,12 +871,12 @@ static inline bool fd_isset(int fd, const fd_set *set) {
  * origin_fd (like a channel request), then COMMIT node-by-node and await RESULT.  Mirror
  * in ircbot/bot.h, irchub.rs/consts.rs, ircbot.rs/consts.rs and
  * docs/ARCHITECTURE.md.  Payloads are '|'-delimited text. */
-#define CMD_UPGRADE_PREPARE      0x5E // Hub -> Bot/Hub: id|ver|variant|kind|min_from|base
+#define CMD_UPGRADE_PREPARE      0x5E // Hub -> Bot: id|ver|variant|kind|min_from|base; Hub -> Hub: id|ver|variant|kind|min_from||hub_ver[|selection]
 #define CMD_UPGRADE_READY        0x5F // Bot/Hub -> Hub: id|uuid|cur|variant|arch|libc|ok|reason
-#define CMD_UPGRADE_COMMIT       0x60 // Hub -> node: id|ver|variant
+#define CMD_UPGRADE_COMMIT       0x60 // Hub -> node: id|ver|variant; between hubs a 4th field names the node addressed (empty = the hub itself)
 #define CMD_UPGRADE_RESULT       0x61 // node -> Hub: id|uuid|status|new_ver|detail
-#define CMD_UPGRADE_ABORT        0x62 // Hub -> all: id|reason
-#define CMD_ADMIN_UPGRADE_NET    0x63 // console -> Hub: ver|variant|kind|min_from|base
+#define CMD_UPGRADE_ABORT        0x62 // Hub -> bot: id|reason; between hubs id|uuid|reason (empty uuid = the hub itself)
+#define CMD_ADMIN_UPGRADE_NET    0x63 // console -> Hub: ver|variant|kind|min_from|base|hub_ver|hub_base|selection
 #define CMD_ADMIN_UPGRADE_STATUS 0x64 // console -> Hub: ""=poll, "abort"=stop+roll back
 
 /* Sealed bot-to-bot relay across hubs.  CMD_BOT_RELAY names its target by
@@ -1015,6 +1046,11 @@ static inline bool fd_isset(int fd, const fd_set *set) {
  * driver that stalls mid-roll has to ask again rather than commit against a
  * stale plan.  Mirrors UPGRADE_PREPARE_TTL in ircbot/bot.h. */
 #define UPGRADE_PREPARE_TTL 900
+/* The absolute bound on one PREPARE: however alive the run is, a COMMIT this
+ * long after the PREPARE is refused.  UPGRADE_PREPARE_TTL then counts only the
+ * silence of the run (hub: the director's plan beat for this run id; bot: the
+ * link the PREPARE came over), not the age of the PREPARE.  Mirrors ircbot/bot.h. */
+#define UPGRADE_PREPARE_MAX 21600
 /* A selective run (CMD_ADMIN_UPGRADE_NET's 8th field) names at most this many
  * nodes; an empty selection is the whole network. */
 #define MAX_UPGRADE_SELECT 16
@@ -1052,8 +1088,10 @@ static inline bool fd_isset(int fd, const fd_set *set) {
 
 /* ---- Upgrade history (hub_uhist.c) --------------------------------------
  * The last runs, one uhist| line each, replicated hub to hub.  UHIST_NODE_MAX
- * holds a node with every string field fully %XX-escaped; the 6144 holds the
- * header the same way (the selection is the only long field). */
+ * holds a node with its string fields escaped as they come in practice (every
+ * field fully %XX-escaped could reach about 1450 bytes); only the whole record
+ * is bounded, by UHIST_LINE_MAX, and one that does not fit is not kept.  The
+ * 6144 holds the header (the selection is the only long field). */
 #define MAX_UPGRADE_HISTORY 20
 #define UHIST_DEFAULT_KEEP  10
 #define UHIST_NODE_FIELDS   14
@@ -1061,7 +1099,7 @@ static inline bool fd_isset(int fd, const fd_set *set) {
 #define UHIST_NODE_MAX      1280
 #define UHIST_LINE_MAX ((size_t)6144 + (size_t)MAX_UPGRADE_NODES * UHIST_NODE_MAX)
 /* D|keep| plus id:rev:started for every record. */
-#define UHIST_DIGEST_MAX (32 + MAX_UPGRADE_HISTORY * (64 + 20 + 20 + 3))
+#define UHIST_DIGEST_MAX (32 + MAX_UPGRADE_HISTORY * (64 + 20 + 20 + 17 + 3))
 #define UHIST_MIN_PREFIX    4   /* upgrade history <run>: shortest id prefix */
 
 /* ---- Multi-step upgrades (2.5.1) ---------------------------------------
@@ -1299,11 +1337,13 @@ typedef struct {
 #define POOL_RECORDS_MAX \
   ( MAX_NETWORKS * POOL_N_LINE_MAX + \
     (MAX_POOL_SERVERS + MAX_POOL_TOMBS) * POOL_S_LINE_MAX + \
+    (MAX_POOL_SERVERS + MAX_POOL_TOMBS) * POOL_J_LINE_MAX + /* 2.5.7: one J| per S| */ \
     POOL_R_LINE_MAX )  /* a bot's R| order (in its payload only) */
-/* global_entries[]: the old c/m/o rows (MAX_BOT_ENTRIES), then C, D, B, N, S. */
+/* global_entries[]: the old c/m/o rows (MAX_BOT_ENTRIES), then C, D, B, N, S,
+ * and (2.5.7) J: the TLS setting of a server, one per S| entry. */
 #define MAX_GLOBAL_ENTRIES \
   ( MAX_BOT_ENTRIES + MAX_CHANNELS + 1 + MAX_BANS_TOTAL + MAX_NETWORKS + \
-    MAX_POOL_SERVERS + MAX_POOL_TOMBS )
+    MAX_POOL_SERVERS + MAX_POOL_TOMBS + MAX_POOL_SERVERS + MAX_POOL_TOMBS )
 #define GLOBAL_IDX_SLOTS    ( 2 * MAX_GLOBAL_ENTRIES )  /* open addressing, load <= 0.5 */
 /* Live bans of one channel: rep = index + 1 of a B entry that names it. */
 typedef struct { int rep; int live; } global_ban_slot_t;
@@ -1355,16 +1395,13 @@ typedef struct { int rep; int live; } global_ban_slot_t;
 /* The persisted roll-up plan (see pending_rollup_t): rollup| + target,
  * variant, kind, min_from, hub_target, plan_set and two empty base slots. */
 #define ROLLUP_LINE_MAX 1536
-/* The persisted multi-step plan (see upgrade_plan_t): uplan| + the fixed
- * fields, both paths (MAX_UPGRADE_STEPS versions each) and the selection. */
-#define PLAN_LINE_MAX \
-  ( (size_t)512 + (size_t)2 * MAX_UPGRADE_STEPS * 65 + \
-    (size_t)MAX_UPGRADE_SELECT * 80 )
 /* net_id| + every hubkey| line (hub_netid_format). */
 #define HUB_NETID_LINES_MAX \
   ((size_t)64 + (size_t)MAX_KNOWN_HUBS * (8 + HL_FP_LEN + 64 + 24))
 #define HUB_CONFIG_FIXED_MAX \
-  ( (size_t)8192 + HUB_NETID_LINES_MAX + (size_t)ROLLUP_LINE_MAX + (size_t)PLAN_LINE_MAX + \
+  ( (size_t)8192 + HUB_NETID_LINES_MAX + (size_t)ROLLUP_LINE_MAX + \
+    /* the multi-step plan: uplan| and uplanr| lines, each up to HUB_PLAN_LINE_MAX */ \
+    (size_t)2 * HUB_PLAN_LINE_MAX + \
     (size_t)MAX_UPGRADE_HISTORY * UHIST_LINE_MAX + \
     (size_t)MAX_BOT_ENTRIES      * GLOBAK_LINE_MAX + \
     (size_t)MAX_HUB_USER_RECORDS * USER_LINE_MAX   + \
@@ -1459,6 +1496,8 @@ _Static_assert(TREE_USET_SLOTS >= 2 * MAX_TREE_ROWS &&
  * byte budget, else a full config/sync could never be enqueued.  Compile-time
  * so a future macro change that breaks the relationship fails the build rather
  * than silently dropping payloads at runtime. */
+_Static_assert(UHIST_DIGEST_MAX + 16 <= MAX_SYNC_PAYLOAD,
+               "upgrade history digest must fit a peer frame");
 _Static_assert(UHIST_LINE_MAX + 16 <= MAX_SYNC_PAYLOAD,
                "one upgrade history record must fit a peer frame");
 _Static_assert(MAX_QUEUED_BYTES_PER_PEER >= MAX_BULK_PAYLOAD,
@@ -1578,6 +1617,7 @@ typedef struct {
   char kind;            /* 'b' bot, 'h' peer hub, 's' this hub           */
   char via[64];         /* peer hub a remote bot is reached through, else "" */
   int  fd;              /* the connection it was reached on, -1 if gone  */
+  uint64_t conn_serial; /* a local bot's: tells a new link from an old one on the same fd */
   char cur_version[ROSTER_VERSION_MAX + 1]; /* what it ran when the run found it (status "from"; never moved to the target) */
   char variant[8];      /* "c" / "rs"                                    */
   /* The variant a selective run asked for THIS node ("name=c"), "" = the
@@ -1595,6 +1635,7 @@ typedef struct {
   char reason[128];
   time_t committed_at;
   time_t done_at;       /* when it ended in the run (upgrade history)     */
+  bool commit_timed_out; /* only a timed-out bot may recover from presence */
   /* A hub node's READY says how many of ITS local bots it relayed PREPARE
    * to; the driver holds PREPARE open until that many relayed READYs are in,
    * so a peer's bots are never missed for answering a moment after it. */
@@ -1614,6 +1655,10 @@ typedef struct {
   int build_limit;      /* and for a source build */
   char cls;             /* f fast, s slow, p problem, u unknown */
   bool counted;         /* this failure has been weighed */
+  /* Put back, or kept from moving, because its build was stopped: not a
+   * failure of its own, so the next failure percentage leaves it out (the
+   * state and reason still say what happened to it). */
+  bool put_back;
 } upgrade_node_t;
 
 /* One downstream node a FOLLOWER relays for.  A run reaches every hub in the
@@ -1860,6 +1905,15 @@ typedef struct {
 } hub_flood_t;
 enum { GACL_SAME, GACL_STORED, GACL_ADDED, GACL_REMOVED };
 
+/* The hub a delayed `hub set address` is for: its uuid, else the address it
+ * had when the lookup began (an old config's hub has no uuid yet). */
+typedef struct {
+  bool set;
+  char uuid[64];
+  char ip[HUB_ADDR_MAX];
+  int  port;
+} hub_addr_pin_t;
+
 typedef struct {
   /* The address as configured: an IP literal (canonical text) or, since
    * 2.5.6, a lowercase host name (hub_addr_canon), looked up per dial. */
@@ -1965,6 +2019,30 @@ typedef enum {
   BOT_AUTH_QUARANTINE   /* revoked bot proved its key, told to retire */
 } bot_auth_state_t;
 
+/* 2.5.7 clock check (hub_clock.c): what one linked peer's clock looks like
+ * from here.  Volatile, per link: it dies with the connection.  Never used to
+ * set anything: only the warning, hub stats and the console guard read it. */
+#define SKEW_RING 5
+typedef struct {
+  long long ring[SKEW_RING]; /* last offsets, ms: peer clock minus ours      */
+  int n;                     /* samples held (<= SKEW_RING)                  */
+  int head;                  /* next slot to write                           */
+  long long med_ms;          /* median of the ring, once `known`             */
+  bool known;                /* SKEW_MIN_SAMPLES held                        */
+  bool warned;               /* above SKEW_WARN_MS, not yet below SKEW_CLEAR_MS */
+  bool q_out;                /* a query is outstanding                       */
+  uint32_t q_nonce;          /* ... its nonce                                */
+  long long q_mono_ms;       /* ... sent at (monotonic ms)                   */
+  long long q_wall_ms;       /* ... sent at (our wall clock, ms)             */
+  uint32_t nonce_ctr;
+  int warm;                  /* queries sent since the ring was empty        */
+  long long next_q;          /* next query due (monotonic s; 0 = in 2 s)     */
+  long long last_reply;      /* last query answered (monotonic s, rate limit) */
+  long long last_ok_mono_ms; /* newest kept sample (monotonic ms)            */
+  uint32_t taken, dropped;   /* samples kept / refused (late or odd)         */
+} hub_skew_t;
+
+#define P2_Y_SLOTS        8     /* origins remembered per link for the Y| rate limit */
 typedef struct {
   int fd;
   char ip[64];
@@ -1974,6 +2052,7 @@ typedef struct {
   client_type_t type;
   time_t last_seen;
   time_t last_pong_sent;
+  hub_skew_t skew;              /* 2.5.7: a peer link: its clock against ours */
   time_t relay_window;          /* second the relay count is for         */
   int relay_count;              /* CMD_BOT_RELAY in that second           */
   time_t write_wait_since;      /* output queued, no byte taken since     */
@@ -1984,8 +2063,12 @@ typedef struct {
   bool superseded;              /* a newer session of this bot replaced it */
   bool p2_seen;                 /* peer: it sent a CMD_PRESENCE2 record     */
   bool p2_d;                    /* peer: its own S said caps d (G1 detail)   */
+  bool p2_h;                    /* peer supports history body fingerprints */
   bool p2_g;                    /* peer: its own S said caps g (2.5.7 gx|)   */
+  bool p2_t;                    /* peer: its own S said caps t (2.5.7 J|, a server's TLS) */
   bool p2_dsent;                /* ... and our detail snapshot went to it    */
+  char p2_y_o[P2_Y_SLOTS][64];  /* CL-13: origins this peer's Y| was answered for, */
+  int64_t p2_y_ms[P2_Y_SLOTS];  /* ... and when (monotonic ms)               */
   bool peer_heard;              /* peer: a frame from it opened (a dialled  */
                                 /* link is not up until the far end speaks) */
   bool result_relayed;          /* this link's one relayed UPGRADE_RESULT  */
@@ -2010,6 +2093,8 @@ typedef struct {
    * after RETIRE_GRACE_SEC. */
   bool retiring;
   time_t retire_sent;
+  /* CMD_BOT_RETIRE could not be queued: closed at the next maintenance pass. */
+  bool retire_unsent;
   /* Its uuid is on the revoke list: the handshake checks the revoke list's
    * key and ends in BOT_AUTH_QUARANTINE (CMD_BOT_RETIRE as the ACK). */
   bool quarantine;
@@ -2033,6 +2118,7 @@ typedef struct {
   bool dialing;
   time_t dial_started;
   char dial_uuid[64];
+  char dial_hp[HUB_HOSTPORT_MAX];             /* CL-02: that peer's "address:port" (tells apart peers with no uuid yet) */
   /* Set by a handler that found this bot or peer below MESH_MIN_VERSION (or
    * a push below BOT_PROTO_USER_FLAGS): the dispatch then drops the link. */
   bool refused;
@@ -2248,7 +2334,7 @@ typedef struct {
  * current bot / hub, o opped, x denied (+bitch).  reply_fd -1 on a relay. */
 typedef struct {
   char   uuid[64];
-  char   nick[MAX_NICK];
+  char   nick[ESC_NICK_MAX];
   char   hostmask[MAX_MASK_LEN];
   char   rid[USER_CHAN_RID_MAX + 1];
   int    reply_fd;
@@ -2268,7 +2354,7 @@ typedef struct {
   char   kind[8];
   char   channel[MAX_CHAN];
   char   requester[64];
-  char   nick[MAX_NICK];
+  char   nick[ESC_NICK_MAX];
   char   hostmask[MAX_MASK_LEN];
   chan_elect_phase_t phase;
   time_t phase_at, created;
@@ -2429,8 +2515,9 @@ typedef struct {
  *   K|count|fnv64|ownfnv                    replaces H on a d-link
  *   V|o:e:i,... / U|...                     detail digest (V asks for U back)
  *   Y|origin                                pull: answered with that origin's N at ttl 0 */
-#define P2_CAPS_SELF       "d,g,v" /* d: detail (G1); g: global ACL (2.5.7);
-                                      v: HUBv4 hello (2.5.7, pins the peer) */
+#define P2_CAPS_SELF       "d,g,v,h,t" /* h: history fingerprints; d: detail (G1); g: global ACL (2.5.7);
+                                      v: HUBv4 hello (2.5.7, pins the peer);
+                                      t: J| records, a server's TLS setting (2.5.7) */
 #define P2_BODY_FIELDS_MAX 12                    /* b has 9; room for later fields */
 #define P2_BODY_MAX        (CHAN_STATE_MAX + 64) /* the longest: a j body          */
 #define P2_MAX_ITEMS       (1 + MAX_PEERS + 3 * P2_MAX_BOTS)
@@ -2466,6 +2553,7 @@ typedef struct {
   uint64_t   seen_epoch, seen_hi, seen_mask; /* I seen window (P2_SEEN_WINDOW) */
   int64_t    pull_next_ms;
   bool       dreach;                   /* reached over detail hubs only      */
+  uint64_t   repair_epoch, repair_iseq, repair_hash, repair_serial; /* matched K */
   bool       sn_on;                    /* a snapshot is being collected      */
   uint64_t   sn_epoch, sn_iseq, sn_mask;
   int        sn_parts;
@@ -2483,6 +2571,7 @@ typedef struct {
   char      origin[P2_ID_MAX + 1];
   uint64_t  epoch, seq;                /* epoch 0 = known name, no record yet */
   char      caps[P2_CAPS_MAX + 1];
+  bool      caps_missing;              /* epoch first seen in a delta        */
   char      links[P2_MAX_LINKS][P2_ID_MAX + 1];
   int       nlinks;
   p2_bot_t *bots;                      /* heap, nbots entries                */
@@ -2532,10 +2621,12 @@ typedef struct {
    * refresh skips the rebuild while it holds (own_dg_ok) */
   uint64_t  own_dg;
   bool      own_dg_ok;
+  bool      epoch_keep;  /* the epoch file could not be read at start: never replaced */
 } p2_state_t;
 
-/* Traffic counters since start, answered by CMD_ADMIN_STATS.  Monotonic:
- * whoever reads them diffs two snapshots. */
+/* Traffic counters since start, answered by CMD_ADMIN_STATS.  Readers diff two snapshots.
+ * elect.started counts committed starts; provisional increments may be
+ * undone within request handling. */
 typedef struct {
   uint64_t rx_frames[256], rx_bytes[256];  /* by opcode, decrypted frames   */
   uint64_t tx_frames[256], tx_bytes[256];  /* by opcode, queued frames sent */
@@ -2660,6 +2751,7 @@ typedef struct {
   global_ban_slot_t global_ban_chan[GLOBAL_IDX_SLOTS];
   int global_n_old, global_n_C, global_n_D, global_n_B;
   int global_n_N, global_n_S, global_n_S_live; /* pool: networks, entries, live entries */
+  int global_n_J;               /* 2.5.7: TLS settings of servers (live and deleted) */
   /* K|: what the bots saw on IRC, one per live channel (never a tombstone). */
   hub_chan_learned_t chan_learned[MAX_CHANNELS];
   int chan_learned_count;
@@ -2708,7 +2800,12 @@ typedef struct {
     int      cmd;
     char     payload[ADDR_WAIT_PAYLOAD];
     time_t   deadline;
+    /* hub set address: the hub the lookup is for (its uuid, else the address
+     * it had), so the re-run cannot land on another hub after a delete */
+    hub_addr_pin_t pin;
   } addr_wait[ADDR_WAIT_SLOTS];
+  /* set around the re-run of a hub set address (points into addr_wait) */
+  const hub_addr_pin_t *addr_pin;
   /* the finished lookup a re-run hub add / network join may use, else NULL */
   const hub_resolve_result_t *addr_ok;
   hub_rollcall_t rollcalls[MAX_ROLLCALLS];
@@ -2719,6 +2816,7 @@ typedef struct {
     char rc[ROLLCALL_ID_LEN];
     int admin_fd;
     uint64_t admin_serial;
+    time_t asked;  /* when the console asked: an abort typed after it cancels it */
     char payload[MAX_UPGRADE_SELECT * 80 + 512];
   } upg_start_wait;
   /* A plan step's roll call: rc while it runs, then the outcome until the step
@@ -2994,11 +3092,11 @@ static inline time_t hub_lww_next_ts(time_t prev) {
 
 /* A replicated record's stamp may run at most LWW_MAX_FUTURE past this
  * node's clock.  Linked nodes agree within the 60 s handshake window, so a
- * stamp beyond it is hostile or broken: refused on every store, it can neither
+ * stamp beyond it (2.5.7: 300 s, was 3600) is hostile or broken: refused on every store, it can neither
  * win LWW for good nor run the stamp arithmetic past LLONG_MAX.  The margin
  * leaves room for hub_lww_next_ts stepping past now under a burst of edits.
  * Hub-side only: bots take records from their hub, which already refused. */
-#define LWW_MAX_FUTURE 3600
+#define LWW_MAX_FUTURE 300
 static inline bool hub_ts_ahead(time_t ts) {
   return !g_hub_config_loading && ts > time(NULL) + LWW_MAX_FUTURE;
 }
@@ -3186,6 +3284,7 @@ bool hub_parse_uint(const char *s, unsigned long max, unsigned long *out);
  * a whole record ("x|203.0.113.77|0" after a newline).  Applied to
  * SET_HUB_NAME, the setup wizard and names learned from peers. */
 bool hub_name_valid(const char *name);
+bool hub_user_name_valid(const char *name);
 bool hub_uuid_valid(const char *s);
 bool hub_peer_key_decode(const char *b64, unsigned char key[COMBINED_KEY_LEN]);
 bool hub_peer_add(hub_state_t *state, const char *ip, int port, const char *uuid,
@@ -3503,6 +3602,39 @@ bool hub_pool_net_put(hub_state_t *state, const pool_net_t *n);
 bool hub_pool_srv_put(hub_state_t *state, const pool_srv_t *s);
 bool hub_pool_srv_get(const hub_state_t *state, const char *uuid, pool_srv_t *out);
 void hub_pool_strikes_clear(const char *uuid);
+/* 2.5.7 J| (a server's TLS setting): the live record of `uuid` (false when
+ * none or deleted; *ts its stamp), store + announce one (the stamp is
+ * hub_lww_next_ts for an admin record, POOL_AUTO_TS for an automatic one),
+ * an admin write / delete, and the per-server certificate-check state the
+ * bots reported (volatile, never stored).  The check state of the server list
+ * row of `uuid`: hub_pool_tls_view. */
+bool hub_pool_tls_get(const hub_state_t *state, const char *uuid, pool_tls_t *out, time_t *ts);
+bool hub_pool_tls_put(hub_state_t *state, const pool_tls_t *t, time_t ts);
+bool hub_pool_tls_admin(hub_state_t *state, const char *uuid, pool_tlsmode_t mode);
+bool hub_pool_tls_forget(hub_state_t *state, const char *uuid);
+bool hub_pool_tls_move(hub_state_t *state, const char *old_uuid, const char *new_uuid, bool given,
+                       pool_tlsmode_t mode);
+typedef struct {
+  bool have;                   /* a live J record                            */
+  pool_tlsmode_t mode;         /* the record's (off when none)                */
+  bool by_auto;
+  bool checking;               /* no record, on the TLS default port          */
+  char last[8];                /* "", ok, bad, noca, err: the last check       */
+  char reason[POOL_TLS_REASON_MAX + 1];
+  char names[POOL_TLS_NAMES_MAX + 1];
+  time_t last_at;
+  bool needs;                  /* a bot's plain connect got a TLS alert        */
+  time_t first_ok;             /* start of an unbroken run of passes (0 none)  */
+  bool bad_seen;               /* a real failure was reported                  */
+} hub_pool_tlsview_t;
+void hub_pool_tls_view(const hub_state_t *state, const pool_srv_t *s, hub_pool_tlsview_t *v);
+void hub_pool_tls_tick(hub_state_t *state, time_t now);
+void hub_pool_tls_reset(void);
+/* A bot's J|<value>|<ts> push (bot console `+server <host> verify`).  Same
+ * rules as hub_pool_bot_write: opt h refuses, never over an existing live
+ * record, the server must be live. */
+bool hub_pool_tls_bot_write(hub_state_t *state, const char *who, const char *data,
+                            bool hub_only, char *out, size_t cap, time_t *out_ts);
 /* HP-3: an input of the server orders may have moved (a bot link, the
  * roster, a strike): the next order tick looks again. */
 void hub_pool_order_touch(void);
@@ -3514,6 +3646,7 @@ bool hub_pool_irc_src(hub_state_t *state, hub_client_t *client, const char *payl
 /* CMD_BOT_IRC_LINK: store the bot's link state; true when it changed. */
 bool hub_pool_irc_link(hub_state_t *state, hub_client_t *client, const char *payload);
 bool hub_chan_state_ok(const char *s);
+bool hub_chan_state_clean(const char *s, char *out, size_t cap);
 bool hub_bot_chan_state(hub_state_t *state, hub_client_t *client, const char *payload);
 const char *hub_pool_bot_link_why(const hub_state_t *state, const char *bot_uuid);
 bool hub_pool_link_why_ok(const char *w);
@@ -3525,7 +3658,7 @@ void hub_pool_order_tick(hub_state_t *state, time_t now);
 /* The pace gap of a network with no N| stored (POOL_PACE_GAP_DEFAULT; test
  * hook IRCHUB_TEST_POOL_PACE). */
 int hub_pool_default_pace(void);
-/* The order a bot keeps to (empty when unplaced). */
+/* The order a bot keeps to (empty list when there are no current candidates; see U). */
 const char *hub_pool_order_line(const hub_state_t *state, const char *bot_uuid);
 /* 2.5.7 HP-1: a bot's order left it unplaced (its U| line); false = no order. */
 bool hub_pool_order_unplaced(const char *bot_uuid, bool *unplaced);
@@ -3583,6 +3716,8 @@ void hub_pool_net_get(const hub_state_t *state, const char *net_id, pool_net_t *
 bool hub_hostmask_literal(const char *h);
 bool hub_pool_bot_write(hub_state_t *state, const char *who, const char *data,
                         bool hub_only, char *out, size_t cap, time_t *out_ts);
+int  hub_broadcast_sync_report(hub_state_t *state, const char *payload, int exclude_fd,
+                               int *ok_fds);
 void hub_broadcast_sync_to_peers(hub_state_t *state, const char *payload,
                                  int exclude_fd);
 
@@ -3613,6 +3748,7 @@ int hub_gacl_format(const hub_gacl_t *g, char *buf, size_t cap);
 hub_gacl_t *hub_gacl_merge(hub_state_t *state, const hub_gacl_t *in, int *change);
 bool hub_gacl_append(hub_state_t *state, char *buf, int max_len, int *off);
 int hub_gacl_purge(hub_state_t *state, time_t cutoff);
+void hub_gacl_reset(hub_state_t *state);
 int hub_p2_hubs_without(hub_state_t *state, char cap, char *out, size_t outcap);
 /* A configured peer of this hub, or 127.0.0.1 / ::1: never refused by a
  * global entry. */
@@ -3650,8 +3786,10 @@ bool hub_revoke_mark_wiped(hub_state_t *state, const char *uuid, time_t now, cha
                            size_t cap);
 int  hub_gsetting_format(hub_state_t *state, const char *name, char *buf, size_t cap);
 bool hub_gsetting_set(hub_state_t *state, const char *name, int value);
+bool hub_gsetting_set_auto(hub_state_t *state, const char *name, int value);
 bool hub_gsetting_ingest(hub_state_t *state, const char *rest, bool *changed);
 bool hub_gsetting_append(hub_state_t *state, char *buf, int max_len, int *off);
+void hub_gsettings_reset(hub_state_t *state);
 int hub_plan_format(const upgrade_plan_t *pl, char *out, size_t cap);
 bool hub_plan_parse(const char *body, upgrade_plan_t *pl);
 void hub_plan_boot(hub_state_t *state);
@@ -3661,7 +3799,7 @@ void hub_cron_prune(hub_state_t *state, char kind);
 
 /* Send PURGE|<cutoff>|<id> to every peer hub, under a fresh random id that
  * this hub records as seen.  False (nothing sent) if no id could be drawn. */
-bool hub_broadcast_purge(hub_state_t *state, time_t cutoff);
+int hub_broadcast_purge(hub_state_t *state, time_t cutoff, int *linked, int *held);
 
 // Leader election: Check if this hub should initiate scheduled purges
 // (Hub with smallest UUID in connected mesh leads)
@@ -3738,6 +3876,9 @@ bool hub_update_commit(hub_state_t *state, const char *upgrade_id,
  * them.  False when there is nothing retained to go back to. */
 bool hub_update_rollback(hub_state_t *state, const char *reason);
 void hub_update_failback_confirm(void);
+void hub_update_failback_confirm_retry(void);
+void hub_upgrade_flush_aborts(hub_state_t *state);
+bool hub_upgrade_follow_fresh(const hub_state_t *state, time_t now);
 const char *hub_update_cron_status(void);
 time_t hub_update_cron_next(void); /* hub stats: when it looks at its line next */
 time_t hub_update_tidy_due(const char *exe);  /* 0: nothing to tidy */
@@ -3751,6 +3892,7 @@ bool hub_update_has_build(const char *root, const char *variant, const char *ver
                           const char *libc);
 void hub_update_stage_start(const char *exe, const char *id, const char *ver, const char *variant);
 void hub_update_stage_clear(void);
+void hub_update_stage_clear_for(const char *id);
 int hub_update_stage_state(const char *id, const char *ver, const char *variant, char *code,
                            size_t code_size, char *note, size_t note_size);
 void hub_update_stage_boot_clean(void);
@@ -3788,6 +3930,51 @@ bool hub_update_take_pending(char *id_out, size_t id_size, char *ver_out,
                              size_t variant_size);
 /* Compare two version strings, tolerating a leading 'v' on either side. */
 int hub_update_version_cmp(const char *a, const char *b);
+/* ---- 2.5.7 clock check (hub_clock.c) --------------------------------------
+ * Linked hubs measure each other's wall clock over CMD_PING: "Q|<nonce>" asks,
+ * "T|<nonce>|<unix ms>" answers (a 2.5.6 hub ignores a PING payload and
+ * answers with an empty PING, which gives only a round trip).  The number is
+ * used for the warning, hub stats and the console guard and nothing else. */
+#define SKEW_WARN_MS      30000LL   /* warn above                            */
+#define SKEW_CLEAR_MS     20000LL   /* ... clear below (hysteresis)          */
+#define SKEW_REFUSE_MS    60000LL   /* console changes refused above (as the handshake) */
+#define SKEW_MIN_SAMPLES  3         /* samples before a value counts         */
+#define SKEW_QUERY_SECS   20        /* between queries on a link             */
+#define SKEW_WARM_SECS    2         /* ... while the ring is filling (first SKEW_WARM_MAX) */
+#define SKEW_WARM_MAX     8
+#define SKEW_RTT_MAX_MS   3000LL    /* a slower round trip is not a sample   */
+#define SKEW_STALE_MS     150000LL  /* no sample for this long: forgotten    */
+#define SKEW_MAX_MS       (10LL * 366 * 86400 * 1000) /* clamp: ten years   */
+void hub_skew_init(hub_skew_t *k);
+/* "T|<nonce>|<ms>" -> nonce, ms; false for anything else (length, digits, range). */
+bool hub_skew_parse_reply(const char *payload, uint32_t *nonce, long long *peer_ms);
+/* "Q|<nonce>" -> nonce; false for anything else. */
+bool hub_skew_parse_query(const char *payload, uint32_t *nonce);
+/* One answered query: our wall clock at send and at receipt, the monotonic
+ * round trip, the peer's wall clock.  false = not a sample (late, or our own
+ * clock stepped meanwhile). */
+bool hub_skew_add(hub_skew_t *k, long long wall_send_ms, long long wall_recv_ms,
+                  long long mono_rtt_ms, long long peer_ms);
+/* A link that stopped answering: after SKEW_STALE_MS without a kept sample the
+ * ring is forgotten (also when a step already emptied it: the warning still goes) (the value must not outlive what was measured) and the
+ * warning is cleared.  true = something was forgotten. */
+void hub_skew_forget(hub_skew_t *k);
+bool hub_clock_stepped(long long wall_ms, long long mono_ms);
+bool hub_skew_expire(hub_skew_t *k, long long now_mono_ms);
+/* Hysteresis: +1 when the value crosses above SKEW_WARN_MS, -1 when it falls
+ * below SKEW_CLEAR_MS, else 0.  Needs `known`. */
+int hub_skew_cross(hub_skew_t *k);
+/* Guard: refuse when more than half of the `linked` peers, and at least two of
+ * them, are off by more than SKEW_REFUSE_MS (so one peer alone never can).  *mid_ms = the median of
+ * the known values (the peers' view of us is its negative). */
+bool hub_skew_guard(const long long *known_ms, int nknown, int linked, long long *mid_ms);
+long long hub_wall_ms(void);
+long long hub_mono_ms(void);
+/* This hub's guard: the per-link values of hub_state, see hub_logic.c. */
+bool hub_clock_refused(const hub_state_t *state, long long *mid_ms, int *known, int *linked);
+void hub_clock_tick(hub_state_t *state);
+bool hub_clock_rx(hub_state_t *state, hub_client_t *c, const char *payload, size_t len);
+bool hub_clock_guard_on(void);
 /* Keepalive PING payload for `c`: "t|<tree fnv64>", then for a 2.5.4+ bot
  * "\nc|<config sha256>", either left out when not current; "" for neither
  * (hub_logic.c).  128 bytes hold both. */
@@ -3836,7 +4023,9 @@ void hub_bot_move_tick(hub_state_t *state, time_t now);
 
 /* Build a queued message from an opcode + plaintext payload.  Caller passes
  * payload data which is copied; ownership of the returned struct is
- * transferred to peer_enqueue.  Returns NULL on alloc failure. */
+ * transferred to peer_enqueue, which consumes it even when it refuses (the
+ * caller must not free or read it after the call).  Returns NULL on alloc
+ * failure. */
 queued_msg_t *queued_msg_new(uint8_t cmd, lane_t lane,
                              const unsigned char *payload, int payload_len);
 void queued_msg_set_coalesce(queued_msg_t *m, const char *origin_hub_uuid,
@@ -3861,6 +4050,8 @@ void peer_drain_writable(hub_state_t *state, hub_client_t *peer);
 /* True if peer has anything pending — either a partial in-flight write or
  * any non-empty lane.  Used by main loop to decide whether to set POLLOUT. */
 bool peer_has_pending_writes(hub_client_t *peer);
+bool peer_wants_write_now(hub_client_t *peer, time_t now);
+long hub_budget_wake_us(hub_state_t *state, time_t now, long usec);
 
 /* True when recv_buf already holds a whole frame (or a length prefix the pump
  * will refuse).  hub_handle_client_data takes at most 8 frames per call for
@@ -3904,6 +4095,7 @@ void hub_console_drain(hub_state_t *state, hub_client_t *c);
 void hub_console_link_free(hub_client_t *c);
 /* Allocate the log ring (mmap'd, mlock'd, MADV_DONTDUMP); false = no ring. */
 bool hub_console_log_ring_init(void);
+void hub_console_log_ring_relock(void);   /* M-22: lock it again after fork */
 /* hub_log_at feeds every line at or under console_log_level in here. */
 void hub_console_log_append(int level, const char *line, size_t len);
 /* Snapshots the core takes of itself (hub_logic.c). */
@@ -3922,6 +4114,7 @@ bool hub_link_seq_overdue(hub_state_t *state, hub_client_t *c, time_t now);
 void hub_config_key_forget(hub_state_t *s);
 void secure_wipe(void *ptr, size_t len);
 bool fsync_parent(const char *path);
+bool hub_try_uuid_v4(char *buffer, size_t len);
 void generate_uuid_v4(char *buffer, size_t len);
 
 char *base64_encode(const unsigned char *input, int length);

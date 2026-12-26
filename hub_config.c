@@ -155,7 +155,10 @@ bool hub_parse_user_record(const char *data, char type, hub_user_record_t *out) 
     out->has_pubkey = true;
   }
   out->type = type;
-  out->is_active = (fl[3] == 3 && strncmp(f[3], "add", 3) == 0);
+  /* only an exact add or del: any other word is not a deletion */
+  if (fl[3] == 3 && strncmp(f[3], "del", 3) == 0) out->is_active = false;
+  else if (fl[3] == 3 && strncmp(f[3], "add", 3) == 0) out->is_active = true;
+  else return false;
   out->last_seen = (time_t)strtoll(f[4], NULL, 10);
   out->timestamp = (time_t)strtoll(f[5], NULL, 10);
   return true;
@@ -259,7 +262,12 @@ bool hub_plan_parse(const char *body, upgrade_plan_t *pl) {
 static unsigned long g_config_saves = 0;
 unsigned long hub_config_saves(void) { return g_config_saves; }
 
-bool hub_config_write(hub_state_t *state) {
+/* A save that fails keeps config_dirty set, whoever called: the change lives only in
+ * memory until a write lands.  One log line when saving starts failing and one when it
+ * works again; the maintenance tick retries after its debounce, not every turn. */
+static bool g_config_failing = false;
+
+static bool config_write_once(hub_state_t *state) {
   if (g_hub_config_readonly) return true;   /* nothing to write: not a failure */
   int estimated_size = (int)(HUB_CONFIG_FIXED_MAX +
                              (size_t)state->bot_count * HUB_CONFIG_PER_BOT_MAX);
@@ -414,6 +422,11 @@ bool hub_config_write(hub_state_t *state) {
 
     char *priv_b64 = base64_encode(priv64, 64);
     char *pub_b64  = base64_encode(pub64,  64);
+    /* CL-06: no memory for the encoding fails the save, never a config without its key */
+    if (!priv_b64 || !pub_b64) {
+      overflow = true;
+      hub_log_error("[CONFIG] cannot encode the hub key (out of memory)\n");
+    }
     if (priv_b64) {
       SAFE_WRITE("key|%s\n", priv_b64);
       secure_wipe(priv_b64, strlen(priv_b64));
@@ -667,7 +680,7 @@ bool hub_config_write(hub_state_t *state) {
       state->acl_hits_dirty = false;   /* the ah| lines are on disk */
     }
   }
-  if (!saved)
+  if (!saved && !g_config_failing)
     hub_log_error("[HUB] Config write failed: the previous config is kept\n");
 
   // ADDED: Secure cleanup
@@ -677,6 +690,18 @@ bool hub_config_write(hub_state_t *state) {
   secure_wipe(buffer, (size_t)offset);
   free(buffer);
   return saved;
+}
+
+bool hub_config_write(hub_state_t *state) {
+  bool ok = config_write_once(state);
+  if (!ok) {
+    state->config_dirty = true;
+    g_config_failing = true;
+  } else if (g_config_failing) {
+    g_config_failing = false;
+    hub_log_info("[CONFIG] Saving the config works again\n");
+  }
+  return ok;
 }
 
 /* Body of a w|/x| line, "<pattern>|<ts>", into the local IP list ('w' allow,
@@ -978,24 +1003,28 @@ static bool config_load(hub_state_t *state, const char *password) {
   }
   FILE *fp = fopen(HUB_CONFIG_FILE, "rb");
   if (!fp) {
-    hub_log_error("[HUB] Config file not found\n");
+    if (errno == ENOENT) hub_log_error("[HUB] Config file not found\n");
+    else hub_log_error("[HUB] Failed to read %s: %s\n", HUB_CONFIG_FILE, strerror(errno));
     return false;
   }
 
   unsigned char salt[SALT_SIZE], iv[GCM_IV_LEN], tag[GCM_TAG_LEN];
 
   if (fread(salt, 1, SALT_SIZE, fp) != SALT_SIZE) {
-    hub_log_error("[HUB] Failed to read salt\n");
+    if (ferror(fp)) hub_log_error("[HUB] Failed to read %s: %s\n", HUB_CONFIG_FILE, strerror(errno));
+    else hub_log_error("[HUB] Failed to read salt\n");
     fclose(fp);
     return false;
   }
   if (fread(iv, 1, GCM_IV_LEN, fp) != GCM_IV_LEN) {
-    hub_log_error("[HUB] Failed to read IV\n");
+    if (ferror(fp)) hub_log_error("[HUB] Failed to read %s: %s\n", HUB_CONFIG_FILE, strerror(errno));
+    else hub_log_error("[HUB] Failed to read IV\n");
     fclose(fp);
     return false;
   }
   if (fread(tag, 1, GCM_TAG_LEN, fp) != GCM_TAG_LEN) {
-    hub_log_error("[HUB] Failed to read tag\n");
+    if (ferror(fp)) hub_log_error("[HUB] Failed to read %s: %s\n", HUB_CONFIG_FILE, strerror(errno));
+    else hub_log_error("[HUB] Failed to read tag\n");
     fclose(fp);
     return false;
   }
@@ -1020,7 +1049,8 @@ static bool config_load(hub_state_t *state, const char *password) {
   }
 
   if (fread(ciphertext, 1, (size_t)cipher_len, fp) != (size_t)cipher_len) {
-    hub_log_error("[HUB] Failed to read ciphertext\n");
+    if (ferror(fp)) hub_log_error("[HUB] Failed to read %s: %s\n", HUB_CONFIG_FILE, strerror(errno));
+    else hub_log_error("[HUB] Failed to read ciphertext\n");
     free(ciphertext);
     fclose(fp);
     return false;
@@ -1081,6 +1111,7 @@ static bool config_load(hub_state_t *state, const char *password) {
   char *saveptr;
   char *line = strtok_r((char *)plaintext, "\n", &saveptr);
 
+  hub_uhist_load_begin();
   hub_storage_set_loading(true);   /* HC2-2: a revoked bot's lines load whatever their order */
   while (line) {
     char *sep = strchr(line, '|');
@@ -1451,7 +1482,7 @@ static bool config_load(hub_state_t *state, const char *password) {
           }
         }
       } else if (strcmp(k, "C") == 0 || strcmp(k, "D") == 0 || strcmp(k, "B") == 0 ||
-                 strcmp(k, "N") == 0 || strcmp(k, "S") == 0) {
+                 strcmp(k, "N") == 0 || strcmp(k, "S") == 0 || strcmp(k, "J") == 0) {
         /* 2.4.5 records: key|value|ts.  The same ingest point as the wire, so a
          * hand-edited or damaged line is dropped, not trusted.  Case variants
          * of one channel / mask (from an older c|-style store) merge there,
@@ -1495,12 +1526,12 @@ static bool config_load(hub_state_t *state, const char *password) {
          * a limit below its floor */
         if (!hub_conn_cfg_load(&state->conn_cfg, k[0] == 's' ? HUB_CONN_SSH : HUB_CONN_CONN, v))
           hub_log_warning("[CONFIG] Ignoring invalid %s setting '%.40s'\n", k, v);
-        hub_conn_cfg_fix(&state->conn_cfg);
       }
     }
     line = strtok_r(NULL, "\n", &saveptr);
   }
   hub_storage_set_loading(false);
+  hub_uhist_load_end(state);
 
   /* Deduplicate user records by name: for each name, keep the record with the
    * highest last_seen (ties: highest timestamp; further ties: first loaded).
@@ -1603,8 +1634,16 @@ static bool config_load(hub_state_t *state, const char *password) {
       for (int j = 0; j < dedup_mask_count; j++) {
         if (strcmp(dedup_masks[j].uuid, m->uuid) == 0 &&
             strcasecmp(dedup_masks[j].mask, m->mask) == 0) {
-          if (m->last_used > dedup_masks[j].last_used)
+          /* CL-19: the newer change wins (LWW; a delete beats an add on a
+           * tie), last_used is the maximum of both; the later last_used
+           * alone must not bring a deleted mask back. */
+          time_t lu = m->last_used > dedup_masks[j].last_used ? m->last_used
+                                                              : dedup_masks[j].last_used;
+          if (m->timestamp > dedup_masks[j].timestamp ||
+              (m->timestamp == dedup_masks[j].timestamp && dedup_masks[j].is_active &&
+               !m->is_active))
             dedup_masks[j] = *m;
+          dedup_masks[j].last_used = lu;
           dup = true;
           break;
         }
@@ -1613,8 +1652,9 @@ static bool config_load(hub_state_t *state, const char *password) {
         dedup_masks[dedup_mask_count++] = *m;
     }
 
-    if (dedup_user_count != state->user_record_count ||
-        dedup_mask_count  != state->mask_record_count) {
+    bool dedup_changed = dedup_user_count != state->user_record_count ||
+                         dedup_mask_count != state->mask_record_count;
+    if (dedup_changed) {
       hub_log_info("[HUB] Config dedup: users %d->%d, masks %d->%d\n",
               state->user_record_count, dedup_user_count,
               state->mask_record_count, dedup_mask_count);
@@ -1624,7 +1664,6 @@ static bool config_load(hub_state_t *state, const char *password) {
       memcpy(state->mask_records, dedup_masks,
              sizeof(hub_mask_record_t) * (size_t)dedup_mask_count);
       state->mask_record_count = dedup_mask_count;
-      hub_config_write(state);
     }
     /* Drop flag / binding records with no user, then give every user that
      * has none what they could do before flags (admins +a, opers *). */
@@ -1632,13 +1671,12 @@ static bool config_load(hub_state_t *state, const char *password) {
     hub_access_prune(state);
     bool access_changed = state->uflag_record_count + state->uchan_record_count != access_before;
     access_changed |= hub_access_migrate(state) > 0;
-    if (access_changed) {
-      hub_config_write(state);
-    } else if (cfg_bad_users > 0 || cfg_acl_fixed > 0) {
-      /* Rewrite once so unparseable user lines and IP-list lines that were
-       * dropped or canonicalised leave the file for good. */
-      hub_config_write(state);
-    }
+    /* One rewrite for all of it: dedup, access migration, and unparseable user
+     * lines or IP-list lines that were dropped or canonicalised. */
+    if ((dedup_changed || access_changed || cfg_bad_users > 0 || cfg_acl_fixed > 0) &&
+        !hub_config_write(state))
+      hub_log_warning("[HUB] Config was changed while loading but could not be saved; "
+                      "the changes are in memory only and are redone at the next start\n");
   }
   for (int i = 0; i < state->user_record_count; i++) {
     const hub_user_record_t *u = &state->user_records[i];

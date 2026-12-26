@@ -27,7 +27,12 @@ bool glob_overlap(const char *a, const char *b);
  * address; one with any other symbol (a letter, '-', '/') is a name; an
  * address pattern never overlaps a name pattern ("*aol.com" vs
  * "149.76.*.*"), since no admin writes a name host as bare digits.
- * Everything else ("*", "*1*", "*.5*", "2?") overlaps both. */
+ * Everything else ("*", "*1*", "*.5*", "2?") overlaps both.
+ * A CIDR host ("10.0.0.0/8", "2001:db8::/32") is compared by its real prefix
+ * with a literal address or another CIDR on the other side: different families
+ * never overlap, an IPv4-mapped IPv6 one (prefix >= 96) counts as IPv4.  A
+ * wildcard host, or a prefix that is not 1-3 digits within 32 / 128, makes it
+ * unknown and it overlaps (fails closed); a name never overlaps a CIDR. */
 bool hostmask_overlap(const char *a, const char *b);
 
 #endif

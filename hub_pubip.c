@@ -27,6 +27,7 @@
 #include <netinet/in.h>
 #include <openssl/rand.h>
 #include <poll.h>
+#include <strings.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -119,22 +120,43 @@ static size_t pubip_build(int i, unsigned short id, unsigned char *buf, size_t c
   return n;
 }
 
-/* Skip a (possibly compressed) name at *off; false when it runs off the end. */
-static bool pubip_skip_name(const unsigned char *b, size_t n, size_t *off) {
-  size_t o = *off;
-  for (int guard = 0; guard < 128; guard++) {
-    if (o >= n) return false;
-    unsigned char l = b[o];
-    if (l == 0) { *off = o + 1; return true; }
-    if ((l & 0xc0) == 0xc0) {
-      if (o + 2 > n) return false;
-      *off = o + 2;
-      return true;
+#define PUBIP_NAME_MAX 255
+#define PUBIP_NAME_JUMPS 16
+
+/* Decode the (possibly compressed) name at o into lowercase dotted text (no
+ * trailing dot) and set *next just past the name where it started.  Bounded:
+ * 255 bytes, 63 per label, 16 pointer jumps, a pointer must point backward.
+ * Returns the length, or -1 on anything else. */
+static int pubip_read_name(const unsigned char *b, size_t n, size_t o, char out[PUBIP_NAME_MAX + 1],
+                           size_t *next) {
+  size_t len = 0, end = 0;
+  int jumps = 0;
+  for (;;) {
+    if (o >= n) return -1;
+    unsigned l = b[o];
+    if (l == 0) {
+      out[len] = '\0';
+      *next = end ? end : o + 1;
+      return (int)len;
     }
-    if (l & 0xc0) return false;
+    if ((l & 0xc0) == 0xc0) {
+      if (o + 2 > n) return -1;
+      size_t t = ((size_t)(l & 0x3f) << 8) | b[o + 1];
+      if (t >= o || jumps >= PUBIP_NAME_JUMPS) return -1;
+      jumps++;
+      if (!end) end = o + 2;
+      o = t;
+      continue;
+    }
+    if (l > 63 || len + l + 1 > PUBIP_NAME_MAX || o + 1 + l > n) return -1;
+    if (len) out[len++] = '.';
+    for (unsigned k = 0; k < l; k++) {
+      unsigned char c = b[o + 1 + k];
+      if (c == '\0' || c == '.') return -1; /* could pass for another name as text */
+      out[len++] = (char)(c >= 'A' && c <= 'Z' ? c + 32 : c);
+    }
     o += 1u + l;
   }
-  return false;
 }
 
 /* The reply to query id for source i: the first global IPv4 answer, into out. */
@@ -144,28 +166,43 @@ bool hub_pubip_parse(int i, unsigned short id, const unsigned char *b, size_t n,
     return false;
   const pubip_src_t *s = &g_src[i];
   if ((unsigned short)((b[0] << 8) | b[1]) != id) return false;
-  if (!(b[2] & 0x80) || (b[2] & 0x78) || (b[3] & 0x0f)) return false; /* QR, opcode, rcode */
+  if (!(b[2] & 0x80) || (b[2] & 0x78) || (b[3] & 0x0f) || (b[2] & 0x02))
+    return false; /* QR, opcode, rcode, TC */
   unsigned qd = (unsigned)((b[4] << 8) | b[5]), an = (unsigned)((b[6] << 8) | b[7]);
   if (qd != 1 || an == 0 || an > PUBIP_MAX_ANSWERS) return false;
+  /* The question must be the one we asked. */
+  char want[PUBIP_NAME_MAX + 1], owner[PUBIP_NAME_MAX + 1];
   size_t o = 12;
-  if (!pubip_skip_name(b, n, &o) || o + 4 > n) return false;
+  if (pubip_read_name(b, n, o, want, &o) < 0 || o + 4 > n || strcasecmp(want, s->qname) != 0 ||
+      (unsigned)((b[o] << 8) | b[o + 1]) != s->qtype ||
+      (unsigned)((b[o + 2] << 8) | b[o + 3]) != s->qclass)
+    return false;
   o += 4;
+  /* The name an answer must be owned by: ours, then each CNAME target. */
   for (unsigned a = 0; a < an; a++) {
-    if (!pubip_skip_name(b, n, &o) || o + 10 > n) return false;
+    if (pubip_read_name(b, n, o, owner, &o) < 0 || o + 10 > n) return false;
     unsigned type = (unsigned)((b[o] << 8) | b[o + 1]);
     unsigned cls = (unsigned)((b[o + 2] << 8) | b[o + 3]);
     size_t rdlen = (size_t)((b[o + 8] << 8) | b[o + 9]);
     o += 10;
     if (rdlen > n - o) return false;
     char ip[INET_ADDRSTRLEN] = "";
-    if (type == s->qtype && cls == s->qclass) {
-      if (type == 1 && rdlen == 4) {
-        inet_ntop(AF_INET, b + o, ip, sizeof(ip));
-      } else if (type == 16 && rdlen >= 1) {
-        size_t sl = b[o]; /* the first character-string */
-        if (sl >= 7 && sl <= 15 && sl + 1 <= rdlen) {
-          memcpy(ip, b + o + 1, sl);
-          ip[sl] = '\0';
+    if (strcmp(owner, want) == 0) {
+      if (type == 5 && cls == s->qclass) {
+        /* CNAME: the answers that follow belong to its target */
+        char target[PUBIP_NAME_MAX + 1];
+        size_t end;
+        if (pubip_read_name(b, n, o, target, &end) < 0 || end > o + rdlen) return false;
+        memcpy(want, target, sizeof(want));
+      } else if (type == s->qtype && cls == s->qclass) {
+        if (type == 1 && rdlen == 4) {
+          inet_ntop(AF_INET, b + o, ip, sizeof(ip));
+        } else if (type == 16 && rdlen >= 1) {
+          size_t sl = b[o]; /* the first character-string */
+          if (sl >= 7 && sl <= 15 && sl + 1 <= rdlen && !memchr(b + o + 1, '\0', sl)) {
+            memcpy(ip, b + o + 1, sl);
+            ip[sl] = '\0';
+          }
         }
       }
     }

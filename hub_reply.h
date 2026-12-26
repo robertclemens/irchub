@@ -28,6 +28,7 @@ typedef struct reply {
   size_t line_len, line_cap;
   bool   in_line;
   bool   oom;
+  bool   over;       /* the record being built outgrew the reply budget  */
   int    dropped;    /* records that did not fit                         */
 } reply_t;
 

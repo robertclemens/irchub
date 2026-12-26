@@ -1,7 +1,9 @@
 #include "hub_uhist.h"
 #include "utf8_cut.h"
+#include "ca_certs.h"
 #include "hub_console.h"
 #include "cli_fmt.h"
+#include "field_codec.h"
 #if defined(__GLIBC__)
 #include <malloc.h>   /* for mallopt(); glibc-only, guarded like its use in main() */
 #endif
@@ -35,15 +37,40 @@ hub_state_t *g_state = NULL;  // Global state pointer for use in hub_log() and o
  * fopen("a") so the mode never depends on the caller's umask, and the fchmod
  * tightens a log that already exists with looser permissions — mode= only
  * applies on creation, so an inherited 0644 file would otherwise stay 0644.
- * Same guard the codebase documents in keygen.c. */
+ * Same guard the codebase documents in keygen.c.  The handle is used only if
+ * it is a regular file and its mode is 0600 (or could be made so); a
+ * truncating open empties it only after that check, so a FIFO, device or a
+ * file of someone else's is never written to or cut.  Silent on failure:
+ * the logger must not log about itself. */
+static void hub_log_refused(void) {
+    /* The refusal stays (a symlinked or foreign log is never followed); it is
+     * said once on stderr, the logger itself cannot log about it. */
+    static bool said;
+    if (said) return;
+    said = true;
+    fprintf(stderr, "[WARN] %s: cannot be used as the log (a symlink, not a regular file, or not "
+            "writable: %s); logging is off until it is removed\n", HUB_LOG_FILE,
+            strerror(errno));
+}
+
 static FILE *hub_log_open(bool truncate) {
-    int flags = O_CREAT | O_WRONLY | (truncate ? O_TRUNC : O_APPEND);
-    int fd = open(HUB_LOG_FILE, flags | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (fd < 0) return NULL;
+    /* O_NONBLOCK: a FIFO in the log's place must not block the open. */
+    int fd = open(HUB_LOG_FILE, O_CREAT | O_WRONLY | O_APPEND | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK,
+                  0600);
+    if (fd < 0) {
+        hub_log_refused();
+        return NULL;
+    }
     struct stat st;
-    if (fstat(fd, &st) == 0 && (st.st_mode & 0777) != 0600)
-        (void)fchmod(fd, 0600);
-    FILE *fp = fdopen(fd, "a");   /* "a" even after O_TRUNC: fd carries the flags */
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        ((st.st_mode & 0777) != 0600 && fchmod(fd, 0600) != 0) ||
+        (truncate && ftruncate(fd, 0) != 0)) {
+        if (!S_ISREG(st.st_mode)) errno = EINVAL;
+        close(fd);
+        hub_log_refused();
+        return NULL;
+    }
+    FILE *fp = fdopen(fd, "a");
     if (!fp) close(fd);
     return fp;
 }
@@ -245,6 +272,36 @@ void hub_log(const char *format, ...) {
     va_start(ap, format);
     hub_log_v(LOG_ERROR, format, ap);
     va_end(ap);
+}
+
+/* M-23: a usermask as the record stores it.  The record line is '|'-
+ * separated, so a '|' (or a literal %7C spelling) is written escaped, as
+ * `user mask add` stores it.  False when the stored form does not fit. */
+static bool setup_mask_store(const char *mask, char *out, size_t cap, bool *changed) {
+    *changed = field_needs_escape(mask);
+    if (!*changed) {
+        usnprintf(out, cap, "%s", mask);
+        return strlen(mask) < cap;
+    }
+    return field_escape(mask, out, cap);
+}
+
+
+/* Lock the secret-bearing fields of the state into RAM.  Memory locks are
+ * not inherited across fork, so main() calls this before and again after
+ * daemonize() (M-22); warn = the one-time stderr warning of the first call
+ * (stderr is /dev/null once detached). */
+static void lock_state_secrets(hub_state_t *st, bool warn) {
+    struct { void *p; size_t n; const char *what; } locks[] = {
+        { st->config_pass,      sizeof(st->config_pass),      "config_pass"      },
+        { st->hub_ed25519_priv, sizeof(st->hub_ed25519_priv), "hub_ed25519_priv" },
+        { st->hub_x25519_priv,  sizeof(st->hub_x25519_priv),  "hub_x25519_priv"  },
+        { st->user_records,     sizeof(st->user_records),     "user_records"     },
+    };
+    for (size_t i = 0; i < sizeof(locks)/sizeof(locks[0]); i++)
+        if (mlock(locks[i].p, locks[i].n) != 0 && warn)
+            fprintf(stderr, "Warning: mlock(%s) failed - "
+                            "secrets may reach swap.\n", locks[i].what);
 }
 
 static void daemonize(void) {
@@ -580,6 +637,7 @@ static void hub_peer_handshake(hub_state_t *state, hub_client_t *c,
             hub_generate_sync_packet(state, full_sync, MAX_SYNC_PAYLOAD);
             hub_peer_enqueue_sync(state, c, CMD_PEER_SYNC, LANE_BULK, full_sync,
                                   "handshake_sync", hub_next_lamport_seq(state));
+            secure_wipe(full_sync, strlen(full_sync)); /* it carries join keys */
             free(full_sync);
         }
     }
@@ -594,8 +652,163 @@ static bool send_ping(hub_state_t *state, hub_client_t *c) {
     return hub_client_send(state, c, CMD_PING, tp[0] ? tp : NULL);
 }
 
+/* Interval timers of the main loop.  The wall-clock fields in the state stay
+ * (the stats view shows them, purge_last| persists one), but whether a timer is
+ * due is decided on the monotonic clock: after the wall clock is set back,
+ * `now - last` stays negative until real time catches up and a timer judged on
+ * it stalls (no config write, no anti-entropy, no peer redial) for as long as
+ * the correction was.  A slot starts from the age its wall field shows. */
+enum { TM_GOSSIP, TM_ENTROPY, TM_CONFIG, TM_IPCLEAN, TM_SCAN, TM_PEERS, TM_N };
+static long long g_tm_at[TM_N];
+static bool g_tm_set[TM_N];
+
+static bool timer_due(int slot, time_t wall_last, time_t now, long long secs) {
+    long long m = hub_mono_ms();
+    if (!g_tm_set[slot]) {
+        long long age = now > wall_last ? (long long)(now - wall_last) : 0;
+        g_tm_at[slot] = m - age * 1000;
+        g_tm_set[slot] = true;
+    }
+    return m - g_tm_at[slot] >= secs * 1000;
+}
+
+static void timer_fire(int slot) {
+    g_tm_at[slot] = hub_mono_ms();
+    g_tm_set[slot] = true;
+}
+
+/* The wall clock was set (stepped) when it moved by something other than the
+ * time the monotonic clock says passed.  The per-client stamps (last_seen,
+ * connected_at, the write-stall and dial starts) and the timer stamps shown in
+ * the stats are wall-clock values that other code sends or stores, so they stay
+ * wall clock: on a step they are moved by the step, which keeps every age as it
+ * was.  Without it a step back keeps dead clients (their age goes negative) and
+ * a step forward drops healthy ones (their age jumps).  0 means "never" and is
+ * left alone.  Steps under HUB_STEP_MIN_S are second-rounding, not steps. */
+#define HUB_STEP_MIN_S 3
+#define SHIFT_STAMP(t) do { if ((t) > 0) (t) += (time_t)d; } while (0)
+static void hub_clock_rebase(hub_state_t *state, time_t now) {
+    static bool seeded;
+    static time_t prev_wall;
+    static long long prev_mono;
+    long long m = hub_mono_ms();
+    long long d = 0;
+    if (seeded) d = (long long)(now - prev_wall) - (m - prev_mono) / 1000;
+    seeded = true;
+    prev_wall = now;
+    prev_mono = m;
+    if (d > -HUB_STEP_MIN_S && d < HUB_STEP_MIN_S) return;
+    for (int i = 0; i < state->client_count; i++) {
+        hub_client_t *c = state->clients[i];
+        SHIFT_STAMP(c->last_seen);
+        SHIFT_STAMP(c->connected_at);
+        SHIFT_STAMP(c->write_wait_since);
+        SHIFT_STAMP(c->overflow_at);
+        SHIFT_STAMP(c->dial_started);
+    }
+    SHIFT_STAMP(state->last_mesh_gossip);
+    SHIFT_STAMP(state->last_anti_entropy);
+    SHIFT_STAMP(state->last_client_scan);
+    SHIFT_STAMP(state->last_ip_cleanup);
+    SHIFT_STAMP(state->last_peer_check);
+    SHIFT_STAMP(state->last_config_write);
+    SHIFT_STAMP(state->last_purge);
+    /* The rest: stamps that only live in memory and only mean "how long ago".
+     * Not moved: stored, gossiped, shown or peer-compared ones (records' stamps,
+     * hub_started, bot_started, peers' last_mesh_report / link_down_at /
+     * resolved_at, public_ip_at, ban_expires, adrop ts, upgrade run and node
+     * stamps that go to the history, upg_start_wait.asked / upgrade_cancel_issued
+     * which meet a peer's stamp), and the bw / relay one-second windows (equality
+     * only, a step just starts a new window). */
+    for (int i = 0; i < state->client_count; i++) {
+        hub_client_t *c = state->clients[i];
+        SHIFT_STAMP(c->last_pong_sent);
+        SHIFT_STAMP(c->drop_logged);
+        SHIFT_STAMP(c->replace_window);
+        SHIFT_STAMP(c->retire_sent);
+        SHIFT_STAMP(c->chan_ev_window);
+        SHIFT_STAMP(c->flood_ev_window);
+        SHIFT_STAMP(c->uchan_req_window);
+        SHIFT_STAMP(c->cfg_hold_at);
+        SHIFT_STAMP(c->sd_warned);
+        SHIFT_STAMP(c->tree_pull_at);
+        SHIFT_STAMP(c->auth_at); /* is compared with recent_purges received_at: both move */
+    }
+    for (int i = 0; i < state->ip_limits_count; i++) {
+        ip_rate_limit_t *e = &state->ip_limits[i];
+        SHIFT_STAMP(e->first_seen);
+        SHIFT_STAMP(e->last_failed_auth);
+        SHIFT_STAMP(e->churn_window_start);
+        SHIFT_STAMP(e->blocked_until);
+        SHIFT_STAMP(e->block_start);
+        SHIFT_STAMP(e->last_block);
+    }
+    for (int i = 0; i < state->ssh_ip_count; i++) {
+        ssh_ip_t *e = &state->ssh_ips[i];
+        SHIFT_STAMP(e->win_start);
+        SHIFT_STAMP(e->fail_last);
+        SHIFT_STAMP(e->blocked_until);
+        SHIFT_STAMP(e->last_block);
+        SHIFT_STAMP(e->last_seen);
+        SHIFT_STAMP(e->last_success);
+    }
+    for (int i = 0; i < state->known_ip_count; i++) SHIFT_STAMP(state->known_ips[i].last_ok);
+    for (int i = 0; i < state->recent_purge_count; i++)
+        SHIFT_STAMP(state->recent_purges[i].received_at);
+    for (int i = 0; i < MAX_SEEN_FORWARD_IDS; i++) SHIFT_STAMP(state->seen_forwards[i].seen_at);
+    for (int i = 0; i < HELLO_SEEN_MAX; i++) SHIFT_STAMP(state->hello_seen_at[i]);
+    for (int i = 0; i < state->roster_count; i++) SHIFT_STAMP(state->roster[i].reported_at);
+    for (int i = 0; i < state->mesh_hub_count; i++) {
+        SHIFT_STAMP(state->mesh_hubs[i].reported_at);
+        SHIFT_STAMP(state->mesh_hubs[i].links_at); /* is compared with connected_at: both move */
+    }
+    for (int i = 0; i < MAX_PENDING_CHAN_REQUESTS; i++)
+        SHIFT_STAMP(state->pending_chan_requests[i].timestamp);
+    for (int i = 0; i < MAX_CHAN_ELECTIONS; i++) {
+        SHIFT_STAMP(state->chan_elections[i].phase_at);
+        SHIFT_STAMP(state->chan_elections[i].created);
+    }
+    for (int i = 0; i < MAX_ROLLCALLS; i++) SHIFT_STAMP(state->rollcalls[i].started);
+    for (int i = 0; i < BOT_MOVE_SLOTS; i++) SHIFT_STAMP(state->bot_move_wait[i].deadline);
+    for (int i = 0; i < ADDR_WAIT_SLOTS; i++) SHIFT_STAMP(state->addr_wait[i].deadline);
+    for (int i = 0; i < state->peer_count; i++) SHIFT_STAMP(state->peers[i].resolve_started);
+    SHIFT_STAMP(state->last_bot_config_push);
+    SHIFT_STAMP(state->last_tree_change_push);
+    SHIFT_STAMP(state->resync_due_at);
+    SHIFT_STAMP(state->startup_logged);
+    SHIFT_STAMP(state->known_restamp_at);
+    SHIFT_STAMP(state->net_changed_at);
+    SHIFT_STAMP(state->step_rollcall.at);
+    /* upgrade: only what stays in memory and meets no peer's stamp */
+    SHIFT_STAMP(state->follow_prepared);
+    SHIFT_STAMP(state->upgrade_report_until);
+    SHIFT_STAMP(state->upgrade_cancel_seen);
+    SHIFT_STAMP(state->splan_seen);
+    SHIFT_STAMP(state->plan_beat);
+    SHIFT_STAMP(state->splan.next_at);
+    SHIFT_STAMP(state->splan.mesh_until);
+    SHIFT_STAMP(state->plan.next_at);
+    SHIFT_STAMP(state->plan.mesh_until);
+    SHIFT_STAMP(state->upgrade.phase_started);
+    SHIFT_STAMP(state->upgrade.last_added);
+    SHIFT_STAMP(state->rollup.owed_at);
+    SHIFT_STAMP(state->rollup.started);
+    SHIFT_STAMP(state->rollup.ready_at);
+    SHIFT_STAMP(state->rollup.stage_last);
+    for (int i = 0; i < state->rollup_try_count; i++) SHIFT_STAMP(state->rollup_tries[i].last_try);
+    hub_log_info("[CLOCK] The system clock was set %s by %lld s; timers and ages are kept\n",
+                 d < 0 ? "back" : "forward", d < 0 ? -d : d);
+}
+
+/* CL-01: when the last client scan ran (monotonic ms); a scan far later than its
+ * 5 s means this loop stalled, and then the peers' frames still wait in the socket
+ * buffers: last_seen is old although the links are healthy. */
+static long long g_scan_prev_ms;
+#define SCAN_STALL_MS 30000LL
+
 static void hub_maintenance(hub_state_t *state) {
     time_t now = time(NULL);
+    hub_clock_rebase(state, now);
 
     if (state->last_mesh_gossip == 0) state->last_mesh_gossip = now;
     if (state->last_client_scan == 0) state->last_client_scan = now;
@@ -605,6 +818,7 @@ static void hub_maintenance(hub_state_t *state) {
      * refreshed, and push the tree to bots when it changed.  All volatile —
      * see the CMD_BOT_PRESENCE block in hub.h. */
     hub_presence_tick(state, now);
+    hub_clock_tick(state);         /* peers' clocks: queries, warning, guard */
     hub_pool_order_tick(state, now); /* the bots' server orders */
     hub_rebalance_tick(state, now);  /* server rebalance force waves */
 
@@ -632,8 +846,9 @@ static void hub_maintenance(hub_state_t *state) {
 
     /* Mesh state gossip: every 5 min as heartbeat, or immediately when peer
      * topology changes (connect/disconnect sets mesh_state_dirty). */
-    if (state->mesh_state_dirty || (now - state->last_mesh_gossip > 300)) {
+    if (state->mesh_state_dirty || timer_due(TM_GOSSIP, state->last_mesh_gossip, now, 301)) {
         state->last_mesh_gossip = now;
+        timer_fire(TM_GOSSIP);
         state->mesh_state_dirty = false;
         if (state->peer_count > 0)
             hub_broadcast_mesh_state(state);
@@ -644,8 +859,9 @@ static void hub_maintenance(hub_state_t *state) {
         unsigned int jitter = 30 + (unsigned int)(rand() % 61);
         state->last_anti_entropy = now - (time_t)(MESH_ANTI_ENTROPY_INTERVAL - jitter);
     }
-    if (now - state->last_anti_entropy > MESH_ANTI_ENTROPY_INTERVAL) {
+    if (timer_due(TM_ENTROPY, state->last_anti_entropy, now, MESH_ANTI_ENTROPY_INTERVAL + 1)) {
         state->last_anti_entropy = now;
+        timer_fire(TM_ENTROPY);
         if (state->peer_count > 0) {
             /* Heap, sized to the sync ceiling: a 16 KB buffer truncated
              * anti-entropy the same way it truncated the startup sync. */
@@ -653,6 +869,7 @@ static void hub_maintenance(hub_state_t *state) {
             if (full_sync) {
                 hub_generate_sync_packet(state, full_sync, MAX_SYNC_PAYLOAD);
                 hub_anti_entropy_round(state, full_sync);
+                secure_wipe(full_sync, strlen(full_sync)); /* it carries join keys */
                 free(full_sync);
             } else {
                 hub_log_error("[MESH] OOM building anti-entropy sync\n");
@@ -667,7 +884,7 @@ static void hub_maintenance(hub_state_t *state) {
 
     /* Config write debounce */
     if (state->config_dirty &&
-        (now - state->last_config_write) >= CONFIG_WRITE_DEBOUNCE_S) {
+        timer_due(TM_CONFIG, state->last_config_write, now, CONFIG_WRITE_DEBOUNCE_S)) {
         /* HM-3: a failed write keeps the dirty flag and retries after the
          * debounce interval (the failure is logged by hub_config_write). */
         if (hub_config_write(state)) {
@@ -675,6 +892,7 @@ static void hub_maintenance(hub_state_t *state) {
           state->config_writes++;
         }
         state->last_config_write = now;
+        timer_fire(TM_CONFIG);
     }
 
     /* IP allow/deny lists changed: the accept-time check only sees new
@@ -697,25 +915,45 @@ static void hub_maintenance(hub_state_t *state) {
     hub_ip_blocks_tick(state, now);   /* 2.5.5: end expired blocks (logged) */
 
     /* IP rate-limit cleanup: every 5 minutes */
-    if (now - state->last_ip_cleanup > 300) {
+    if (timer_due(TM_IPCLEAN, state->last_ip_cleanup, now, 301)) {
         cleanup_old_ip_limits(state);
         state->last_ip_cleanup = now;
+        timer_fire(TM_IPCLEAN);
     }
 
     /* Scheduled tombstone purge: daily, leader only */
     if (state->purge_days_setting > 0) {
-        if (state->last_purge == 0) state->last_purge = now;
+        /* never later than now: a host that starts with a 1970 clock and is set
+         * right would carry it decades ahead and not purge again */
+        if (state->last_purge == 0 || state->last_purge > now) state->last_purge = now;
         if (now - state->last_purge > 86400) {
             state->last_purge = now;
             state->config_dirty = true;   /* purge_last|: a restart keeps the day */
-            if (hub_should_initiate_scheduled_purge(state)) {
+            long long clk_mid = 0;
+            if (hub_clock_refused(state, &clk_mid, NULL, NULL)) {
+                /* the manual `hub purge` obeys the clock check; its cutoff would
+                 * be wrong on every hub it reaches (a clock ahead removes deletion
+                 * marks early).  Tried again at the next daily round. */
+                hub_log_warning("[CLOCK] Scheduled purge skipped: this hub's clock is off from "
+                                "the hubs it is linked to\n");
+            } else if (hub_should_initiate_scheduled_purge(state)) {
                 hub_log_info("[HUB] Running scheduled purge (older than %d days)\n",
                         state->purge_days_setting);
                 time_t cutoff = now - ((time_t)state->purge_days_setting * 86400);
                 int purged = hub_execute_purge(state, cutoff, NULL);
                 if (purged > 0)
                     hub_log_info("[HUB] Scheduled purge removed %d tombstones\n", purged);
-                hub_broadcast_purge(state, cutoff);
+                int linked = 0, held = 0;
+                int queued = hub_broadcast_purge(state, cutoff, &linked, &held);
+                if (queued < 0)
+                    hub_log_error("[HUB] Scheduled purge could not be sent to the other hubs\n");
+                else if (queued + held < linked)
+                    hub_log_warning("[HUB] Scheduled purge reached %d of %d linked hub(s); %d wait "
+                                    "for their version, %d could not be queued\n", queued, linked,
+                                    held, linked - queued - held);
+                else if (linked > 0)
+                    hub_log_info("[HUB] Scheduled purge sent to %d linked hub(s)%s\n", queued,
+                                 held ? " (the rest follows when their version is known)" : "");
             } else {
                 hub_log_info("[HUB] Scheduled purge skipped (not elected leader in mesh)\n");
             }
@@ -724,8 +962,12 @@ static void hub_maintenance(hub_state_t *state) {
 
     /* Client timeout/ping scan: every 5 s (was every 250 ms — no need to scan
      * 50+ clients 4x/sec when the ping window is 60 s and timeout is 180 s). */
-    if (now - state->last_client_scan >= 5) {
+    if (timer_due(TM_SCAN, state->last_client_scan, now, 5)) {
         state->last_client_scan = now;
+        timer_fire(TM_SCAN);
+        long long scan_ms = hub_mono_ms();
+        bool stalled = g_scan_prev_ms && scan_ms - g_scan_prev_ms > SCAN_STALL_MS;
+        g_scan_prev_ms = scan_ms;
         if (state->floor_retry) {
             int restored;
             char *floor = hub_admin_floor_restore(state, "deferred recovery", &restored);
@@ -744,6 +986,8 @@ static void hub_maintenance(hub_state_t *state) {
             bool p2_keepalive = hub_p2_digest_keepalive(state, c);
             /* A dialled peer link that has not answered gets no longer either. */
             bool unheard = c->type == CLIENT_HUB && c->authenticated && !c->peer_heard;
+            /* after a stall of this loop every link gets a fresh interval */
+            if (stalled && c->last_seen < now) c->last_seen = now;
             time_t idle_limit = (p2_keepalive || unheard) ? P2_LINK_TIMEOUT : CLIENT_TIMEOUT;
             if ((now - c->last_seen) > idle_limit) {
                 hub_log_warning("[HUB] Client %s timed out.\n", c->ip);
@@ -803,6 +1047,14 @@ static void hub_maintenance(hub_state_t *state) {
                 i--;
                 continue;
             }
+            /* A deleted bot that could not be told CMD_BOT_RETIRE. */
+            if (c->retiring && c->retire_unsent) {
+                hub_log_info("[REVOKE] Deleted %s could not be told to wipe; closed\n",
+                             hub_who_client(state, c));
+                hub_disconnect_client(state, c);
+                i--;
+                continue;
+            }
             /* A deleted bot told CMD_BOT_RETIRE that never answered. */
             if (c->retiring && (now - c->retire_sent) > RETIRE_GRACE_SEC) {
                 hub_log_info("[REVOKE] Deleted %s did not answer the wipe; closed\n",
@@ -825,7 +1077,7 @@ static void hub_maintenance(hub_state_t *state) {
     }
 }
 
-static bool peer_dialing(const hub_state_t *state, const char *uuid);
+static bool peer_dialing(const hub_state_t *state, const hub_peer_config_t *pc);
 
 /* Start a non-blocking dial of peer i at ip (an IP literal: the address
  * itself, or one its host name resolved to).  false = it could not start. */
@@ -884,6 +1136,7 @@ static bool peer_dial(hub_state_t *state, int i, const char *ip, time_t now) {
     c->dialing = true;
     c->dial_started = now;
     usnprintf(c->dial_uuid, sizeof(c->dial_uuid), "%s", pc->uuid);
+    usnprintf(c->dial_hp, sizeof(c->dial_hp), "%s", hp);
     state->clients[state->client_count++] = c;
     return true;
 }
@@ -938,7 +1191,7 @@ static void hub_resolve_poll(hub_state_t *state) {
         }
         pc->resolved_at = now;
         pc->resolve_err = HUB_RESOLVE_OK;
-        if (pc->connected || peer_dialing(state, pc->uuid)) continue;
+        if (pc->connected || peer_dialing(state, pc)) continue;
         peer_dial_resolved(state, i, now);
     }
     hub_addr_wait_tick(state, now);
@@ -966,17 +1219,20 @@ static void hub_check_peers(hub_state_t *state) {
     hub_resolve_poll(state);
     /* hub set <hub> address marks its peer dial_now: that one goes out at
      * once; the round over every peer keeps its interval. */
-    bool round = now - state->last_peer_check >= PEER_RECONNECT_INTERVAL;
+    bool round = timer_due(TM_PEERS, state->last_peer_check, now, PEER_RECONNECT_INTERVAL);
     bool any_now = false;
     for (int i = 0; i < state->peer_count && !any_now; i++) any_now = state->peers[i].dial_now;
     if (!round && !any_now) return;
-    if (round) state->last_peer_check = now;
+    if (round) {
+        state->last_peer_check = now;
+        timer_fire(TM_PEERS);
+    }
 
     for (int i = 0; i < state->peer_count; i++) {
         hub_peer_config_t *pc = &state->peers[i];
         if (!round && !pc->dial_now) continue;
         pc->dial_now = false;
-        if (pc->connected || peer_dialing(state, pc->uuid)) continue;
+        if (pc->connected || peer_dialing(state, pc)) continue;
         char hp[HUB_HOSTPORT_MAX];
         hub_hostport_format(hp, sizeof(hp), pc->ip, pc->port);
 
@@ -1015,10 +1271,20 @@ static void hub_check_peers(hub_state_t *state) {
     }
 }
 
-/* A dial to the peer with this uuid is in flight. */
-static bool peer_dialing(const hub_state_t *state, const char *uuid) {
+/* Whether the dial c is to peer pc: by uuid, and for a peer with no uuid yet
+ * (CL-02: "" would match every such dial) by its address and port too. */
+static bool dial_is_for(const hub_client_t *c, const hub_peer_config_t *pc) {
+    if (strcmp(c->dial_uuid, pc->uuid) != 0) return false;
+    if (pc->uuid[0]) return true;
+    char hp[HUB_HOSTPORT_MAX];
+    hub_hostport_format(hp, sizeof(hp), pc->ip, pc->port);
+    return strcmp(c->dial_hp, hp) == 0;
+}
+
+/* A dial to this peer is in flight. */
+static bool peer_dialing(const hub_state_t *state, const hub_peer_config_t *pc) {
     for (int i = 0; i < state->client_count; i++)
-        if (state->clients[i]->dialing && strcmp(state->clients[i]->dial_uuid, uuid) == 0)
+        if (state->clients[i]->dialing && dial_is_for(state->clients[i], pc))
             return true;
     return false;
 }
@@ -1036,7 +1302,7 @@ static void hub_finish_dials(hub_state_t *state, fd_set *write_fds) {
         if (!c->dialing) continue;
         int p = -1;
         for (int k = 0; k < state->peer_count && p < 0; k++)
-            if (strcmp(state->peers[k].uuid, c->dial_uuid) == 0) p = k;
+            if (dial_is_for(c, &state->peers[k])) p = k;
         bool ready = fd_isset(c->fd, write_fds);
         if (!ready && now - c->dial_started <= CONNECT_TIMEOUT && p >= 0) continue;
         int err = 0;
@@ -1078,37 +1344,24 @@ static void hub_finish_dials(hub_state_t *state, fd_set *write_fds) {
 }
 
 
-static void read_pass_hidden(const char *prompt, char *buf, size_t len) {
-    struct termios oldt, newt;
-    int is_tty = (tcgetattr(STDIN_FILENO, &oldt) == 0);
+static cli_input_t read_pass_hidden(const char *prompt, char *buf, size_t len) {
     printf("%s", prompt);
     fflush(stdout);
-    if (is_tty) {
-        newt = oldt;
-        newt.c_lflag &= ~(tcflag_t)(ECHO | ECHONL);
-        tcsetattr(STDIN_FILENO, TCSANOW, &newt);
-    }
-    bool fit = true;
-    if (!fgets(buf, (int)len, stdin)) {
-        buf[0] = 0;
-    } else if (strlen(buf) == len - 1 && !strchr(buf, '\n')) {
-        int c; /* drop the rest of an over-long line */
-        while ((c = getchar()) != '\n' && c != EOF)
-            if (c != '\r') fit = false;
-    }
-    if (is_tty) {
-        tcsetattr(STDIN_FILENO, TCSANOW, &oldt);
-    }
-    printf("\n");
-    if (!fit) {
-        /* CF2-1: longer than any config password.  It fails exactly as a
-         * wrong one does, with no hint: a lone newline, which no password
-         * read here can ever be (line ends are stripped), never decrypts. */
-        secure_wipe(buf, len);
-        buf[0] = '\n';
-        return;
-    }
-    buf[strcspn(buf, "\n")] = 0;
+    cli_input_t status = cli_read_hidden(buf, len, true);
+    if (status != CLI_INPUT_ERROR && status != CLI_INPUT_INVALID) printf("\n");
+    return status;
+}
+
+/* cli_ask_secret for a password that already exists in a config: any bytes, as the
+ * start prompt takes them (2.5.6 -setup accepted non-ASCII; DL-21). */
+static cli_input_t ask_secret_legacy(const char *label, char *buf, size_t len) {
+    printf("    %-*s ", CLI_LABEL_W, label);
+    fflush(stdout);
+    cli_input_t status = cli_read_hidden(buf, len, true);
+    if (status == CLI_INPUT_ERROR || status == CLI_INPUT_INVALID) return status;
+    for (int i = 0; i < 8; i++) fputs(cli_g(CLI_G_SECRET), stdout);
+    fputs("\n", stdout);
+    return status;
 }
 
 static void passfile_build_context(char *buf, size_t len) {
@@ -1176,42 +1429,41 @@ static bool passfile_load(const char *path, char *out_pass, size_t out_len) {
         close(fd);
         return false;
     }
-    int min_size = SALT_SIZE + GCM_IV_LEN + 1 + GCM_TAG_LEN;
-    if (st.st_size < min_size) { close(fd); return false; }
+    size_t overhead = SALT_SIZE + GCM_IV_LEN + GCM_TAG_LEN;
+    unsigned char buf[SALT_SIZE + GCM_IV_LEN + MAX_PASS - 1 + GCM_TAG_LEN];
+    if (st.st_size <= (off_t)overhead || st.st_size > (off_t)sizeof(buf) ||
+        (size_t)st.st_size - overhead >= out_len) {
+        close(fd);
+        return false;
+    }
     size_t total = (size_t)st.st_size;
-    unsigned char *buf = malloc(total);
-    if (!buf) { close(fd); return false; }
-    if (read(fd, buf, total) != (ssize_t)total) { close(fd); free(buf); return false; }
+    unsigned char extra;
+    if (read(fd, buf, total) != (ssize_t)total || read(fd, &extra, 1) != 0) {
+        close(fd);
+        return false;
+    }
     close(fd);
-    unsigned char *salt    = buf;
     unsigned char *enc_blk = buf + SALT_SIZE;
-    int enc_len            = (int)(total - SALT_SIZE - GCM_TAG_LEN);
-    unsigned char *tag     = buf + SALT_SIZE + enc_len;
+    int enc_len = (int)(total - SALT_SIZE - GCM_TAG_LEN);
+    unsigned char *tag = enc_blk + enc_len;
     unsigned char key[32];
     char ctx[256];
     passfile_build_context(ctx, sizeof(ctx));
-    unsigned char *plain = malloc((size_t)enc_len);
-    if (!plain) goto done;
-    mlock(plain, (size_t)enc_len);
     int dec_len = -1;
-    if (passfile_derive_key(ctx, salt, PBKDF2_ITERATIONS, key))
-        dec_len = aes_gcm_decrypt(enc_blk, enc_len, key, plain, tag);
-    if (dec_len > 0 && (size_t)dec_len < out_len) {
-        plain[dec_len] = 0;
-        memcpy(out_pass, plain, (size_t)dec_len + 1);
+    if (passfile_derive_key(ctx, buf, PBKDF2_ITERATIONS, key))
+        dec_len = aes_gcm_decrypt(enc_blk, enc_len, key, (unsigned char *)out_pass, tag);
+    if (dec_len > 0 && (size_t)dec_len < out_len &&
+        cli_valid_input(out_pass, (size_t)dec_len, true)) {
+        out_pass[dec_len] = 0;
         ok = true;
     } else {
+        secure_wipe(out_pass, out_len);
         fprintf(stderr, "[WARN] .irchub.pass: decryption failed "
                         "(wrong machine, tampered, or written before 2.5.0), "
                         "falling through.\n");
     }
-    secure_wipe(plain, (size_t)enc_len);
-    munlock(plain, (size_t)enc_len);
-    free(plain);
-done:
     secure_wipe(key, sizeof(key));
     secure_wipe(ctx, sizeof(ctx));
-    free(buf);
     return ok;
 }
 
@@ -1414,7 +1666,7 @@ static bool setup_read_pubkey(const char *who, char out[COMBINED_KEY_B64 + 1]) {
         unsigned char raw[COMBINED_KEY_LEN];
         out[0] = '\0';
         cli_ask("public key", in, sizeof(in));
-        if (feof(stdin)) return false;
+        if (cli_input_ended()) return false;
         if (in[0] == '\0') {
             cli_err("a public key is required: run ./keygen %s on the admin's machine", who);
             continue;
@@ -1447,7 +1699,7 @@ static bool setup_read_pubkey(const char *who, char out[COMBINED_KEY_B64 + 1]) {
         hub_crypto_key_fingerprint(raw, fp);
         cli_kv("fingerprint", "%s", fp);
         if (cli_ask_yes("use this key?", true)) return true;
-        if (feof(stdin)) return false;
+        if (cli_input_ended()) return false;
     }
 }
 
@@ -1480,7 +1732,7 @@ static bool setup_join_network(hub_state_t *state) {
     char nid[64] = "";
     for (;;) {
         cli_ask("network id", nid, sizeof(nid));
-        if (feof(stdin)) return false;
+        if (cli_input_ended()) return false;
         for (char *p = nid; *p; p++) *p = (char)tolower((unsigned char)*p);
         if (hub_netid_valid(nid)) break;
         cli_err("32 hex digits (the \"network id\" line of -id or hub show)");
@@ -1490,7 +1742,7 @@ static bool setup_join_network(hub_state_t *state) {
     static hub_resolve_result_t looked;   /* the answer hub_peer_add keeps */
     for (;;) {
         cli_ask("address", addr, sizeof(addr));
-        if (feof(stdin)) return false;
+        if (cli_input_ended()) return false;
         int kind = hub_addr_canon(addr, canon, sizeof(canon));
         if (kind && kind != HUB_ADDR_NAME) break;
         if (!kind) {
@@ -1515,7 +1767,7 @@ static bool setup_join_network(hub_state_t *state) {
     for (;;) {
         char pb[16] = "";
         cli_ask("port", pb, sizeof(pb));
-        if (feof(stdin)) return false;
+        if (cli_input_ended()) return false;
         char *end = NULL;
         long v = strtol(pb, &end, 10);
         if (pb[0] && end && !*end && v >= 1 && v <= 65535) {
@@ -1527,7 +1779,7 @@ static bool setup_join_network(hub_state_t *state) {
     char uuid[64] = "";
     for (;;) {
         cli_ask("uuid", uuid, sizeof(uuid));
-        if (feof(stdin)) return false;
+        if (cli_input_ended()) return false;
         for (char *p = uuid; *p; p++) *p = (char)tolower((unsigned char)*p);
         if (hub_uuid_valid(uuid) && strcmp(uuid, state->hub_uuid) != 0) break;
         cli_err(hub_uuid_valid(uuid) ? "that is this hub's own uuid"
@@ -1536,7 +1788,7 @@ static bool setup_join_network(hub_state_t *state) {
     char name[64] = "";
     for (;;) {
         cli_ask("name", name, sizeof(name));
-        if (feof(stdin)) return false;
+        if (cli_input_ended()) return false;
         if (strcmp(name, "-") == 0 || hub_name_valid(name)) break;
         cli_err("letters, digits, '.', '_' or '-' (or - for none)");
     }
@@ -1544,7 +1796,7 @@ static bool setup_join_network(hub_state_t *state) {
     char key[COMBINED_KEY_B64 + 8] = "";
     for (;;) {
         cli_ask("public key", key, sizeof(key));
-        if (feof(stdin)) return false;
+        if (cli_input_ended()) return false;
         unsigned char raw[COMBINED_KEY_LEN];
         bool ok = hub_peer_key_decode(key, raw);
         bool own = ok && memcmp(raw, state->hub_ed25519_pub, ED25519_KEY_LEN) == 0 &&
@@ -1656,6 +1908,13 @@ static int run_identity(hub_state_t *state, char *password) {
     return 0;
 }
 
+/* ca_certs.c's one line of which CA list the process trusts, into the log. */
+static void ca_log_line(void *ctx, const char *line) {
+    (void)ctx;
+    if (strncmp(line, "[WARN] ", 7) == 0) hub_log_warning("%s\n", line + 7);
+    else hub_log_info("%s\n", line + (strncmp(line, "[INFO] ", 7) == 0 ? 7 : 0));
+}
+
 int main(int argc, char *argv[]) {
     harden_process();
     /* No stdio buffer on stdin: a buffered stream keeps the typed or piped
@@ -1718,18 +1977,7 @@ int main(int argc, char *argv[]) {
      * what is actually secret: ~14 KB total.  peers[] is deliberately absent,
      * it holds only public keys (hub_peer_config_t: ed_pub / x25519_pub).
      * Best-effort; a failure here is not fatal. */
-    {
-        struct { void *p; size_t n; const char *what; } locks[] = {
-            { state.config_pass,      sizeof(state.config_pass),      "config_pass"      },
-            { state.hub_ed25519_priv, sizeof(state.hub_ed25519_priv), "hub_ed25519_priv" },
-            { state.hub_x25519_priv,  sizeof(state.hub_x25519_priv),  "hub_x25519_priv"  },
-            { state.user_records,     sizeof(state.user_records),     "user_records"     },
-        };
-        for (size_t i = 0; i < sizeof(locks)/sizeof(locks[0]); i++)
-            if (mlock(locks[i].p, locks[i].n) != 0)
-                fprintf(stderr, "Warning: mlock(%s) failed - "
-                                "secrets may reach swap.\n", locks[i].what);
-    }
+    lock_state_secrets(&state, true);
     /* The console log ring lives in its own mlock'd, MADV_DONTDUMP mapping
      * (hub_console_core.c); allocated before the first line is logged. */
     (void)hub_console_log_ring_init();
@@ -1808,6 +2056,8 @@ int main(int argc, char *argv[]) {
             state.net_id[0] = state.net_join[0] = '\0';
             state.net_sealed = false;
             state.net_id_ts = state.net_join_ts = 0;
+            state.opt_flags[0] = '\0';
+            state.opt_flags_ts = 0;
             memset(admin_name, 0, sizeof(admin_name));
             memset(admin_pub_b64, 0, sizeof(admin_pub_b64));
             pub_b64_keep[0] = id_fp[0] = sshfp[0] = '\0';
@@ -1819,7 +2069,7 @@ int main(int argc, char *argv[]) {
             for (;;) {
                 char port_buf[16];
                 cli_ask("port", port_buf, sizeof(port_buf));
-                if (feof(stdin)) return 1;
+                if (cli_input_ended()) return 1;
                 char *end = NULL;
                 long v = strtol(port_buf, &end, 10);
                 if (!(port_buf[0] && end && *end == '\0' && v > 0 && v < 65536)) {
@@ -1830,7 +2080,7 @@ int main(int argc, char *argv[]) {
                 char bind_buf[sizeof(state.bind_ip)];
                 memset(bind_buf, 0, sizeof(bind_buf));
                 cli_ask("bind ip (empty = 0.0.0.0)", bind_buf, sizeof(bind_buf));
-                if (feof(stdin)) return 1;
+                if (cli_input_ended()) return 1;
                 /* stored canonical (a mapped ::ffff:a.b.c.d as a.b.c.d) */
                 char canon[HUB_IP_TEXT_MAX];
                 if (bind_buf[0] && !hub_ip_canon(bind_buf, canon, sizeof(canon))) {
@@ -1878,7 +2128,7 @@ int main(int argc, char *argv[]) {
             for (;;) {
                 char name_buf[128];
                 cli_ask("name", name_buf, sizeof(name_buf));
-                if (feof(stdin)) {
+                if (cli_input_ended()) {
                     cli_err("no hub name given");
                     return 1;
                 }
@@ -1897,30 +2147,36 @@ int main(int argc, char *argv[]) {
             cli_step(++step, "Config password");
             {
                 char cfg_pass1[MAX_PASS], cfg_pass2[MAX_PASS];
+                mlock(cfg_pass1, sizeof(cfg_pass1));
+                mlock(cfg_pass2, sizeof(cfg_pass2));
                 for (;;) {
-                    /* CF2-1: a longer password is refused, never cut to fit */
-                    if (!cli_ask_secret("password", cfg_pass1, sizeof(cfg_pass1))) {
-                        secure_wipe(cfg_pass1, sizeof(cfg_pass1));
+                    cli_input_t first = cli_ask_secret("password", cfg_pass1, sizeof(cfg_pass1));
+                    if (first == CLI_INPUT_LONG) {
                         cli_err("that password is too long (at most %d characters): pick another",
                                 MAX_PASS - 1);
                         continue;
                     }
-                    bool cfit = cli_ask_secret("confirm", cfg_pass2, sizeof(cfg_pass2));
-                    bool same = cfit && cfg_pass1[0] && strcmp(cfg_pass1, cfg_pass2) == 0;
-                    if (same) {
+                    cli_input_t confirm = first == CLI_INPUT_OK
+                        ? cli_ask_secret("confirm", cfg_pass2, sizeof(cfg_pass2)) : first;
+                    if (confirm == CLI_INPUT_END || confirm == CLI_INPUT_ERROR ||
+                        confirm == CLI_INPUT_INVALID) {
+                        if (confirm != CLI_INPUT_END) fprintf(stderr, "Password input error.\n");
+                        pass_exit(cfg_pass1, 0);
+                        pass_exit(cfg_pass2, 0);
+                        return state_exit(&state, 1, false);
+                    }
+                    if (confirm == CLI_INPUT_OK && cfg_pass1[0] &&
+                        strcmp(cfg_pass1, cfg_pass2) == 0) {
                         cli_ok("the passwords match");
                         break;
                     }
-                    if (feof(stdin)) {
-                        secure_wipe(cfg_pass1, sizeof(cfg_pass1));
-                        secure_wipe(cfg_pass2, sizeof(cfg_pass2));
-                        return state_exit(&state, 1, false);
-                    }
                     cli_err("the passwords do not match, or are empty: again");
+                    secure_wipe(cfg_pass1, sizeof(cfg_pass1));
+                    secure_wipe(cfg_pass2, sizeof(cfg_pass2));
                 }
                 hub_set_config_pass(&state, cfg_pass1);
-                secure_wipe(cfg_pass1, sizeof(cfg_pass1));
-                secure_wipe(cfg_pass2, sizeof(cfg_pass2));
+                pass_exit(cfg_pass1, 0);
+                pass_exit(cfg_pass2, 0);
             }
 
             /* Per-hub independent keypair (no shared-keypair mesh).
@@ -1969,13 +2225,17 @@ int main(int argc, char *argv[]) {
             cli_note("Every hub and bot of one network shares its network id; hubs of "
                      "different networks never link.");
             first_hub = cli_ask_yes("Is this the first hub of a new network?", true);
-            if (feof(stdin)) return state_exit(&state, 1, false);
+            if (cli_input_ended()) return state_exit(&state, 1, false);
             if (first_hub) {
                 if (!hub_netid_setup_mint(&state)) {
                     cli_err("no random bytes for a network id");
                     return state_exit(&state, 1, false);
                 }
                 cli_ok("network id %s (sealed)", state.net_id);
+                /* 2.5.7: a new network starts with option h on, at the oldest
+                 * stamp, so any admin's choice beats it */
+                usnprintf(state.opt_flags, sizeof(state.opt_flags), "%c", OPT_HUB_ONLY_MUTATIONS);
+                state.opt_flags_ts = HUB_OPT_DEFAULT_TS;
             } else if (!setup_join_network(&state)) {
                 return state_exit(&state, 1, false);
             }
@@ -1989,9 +2249,10 @@ int main(int argc, char *argv[]) {
                          "and give the <ts>_<name>.public.b64 here.");
                 while (admin_name[0] == '\0') {
                     cli_ask("name", admin_name, sizeof(admin_name));
-                    if (feof(stdin)) break;
-                    if (strchr(admin_name, ' ') || strchr(admin_name, '|')) {
-                        cli_err("a name with no spaces or '|' (e.g. admin)");
+                    if (cli_input_ended()) break;
+                    if (admin_name[0] && !hub_user_name_valid(admin_name)) {
+                        cli_err("a name of 1-63 printable characters without spaces, "
+                                "*?!@|:%%, or a leading # or &");
                         admin_name[0] = '\0';
                     }
                 }
@@ -2024,7 +2285,7 @@ int main(int argc, char *argv[]) {
                     char mask_buf[MAX_MASK_LEN] = {0}, label[24];
                     usnprintf(label, sizeof(label), "usermask %d", masks_added + 1);
                     cli_ask(label, mask_buf, sizeof(mask_buf));
-                    if (feof(stdin)) break;
+                    if (cli_input_ended()) break;
                     if (mask_buf[0] == '\0') {
                         if (masks_added == 0) {
                             cli_err("at least one usermask");
@@ -2036,10 +2297,19 @@ int main(int argc, char *argv[]) {
                         cli_err("a usermask holds '!' and '@' (nick!user@host)");
                         continue;
                     }
+                    char mask_esc[MAX_MASK_LEN];
+                    bool mask_changed = false;
+                    if (!setup_mask_store(mask_buf, mask_esc, sizeof(mask_esc), &mask_changed)) {
+                        cli_err("a usermask of at most %d bytes once '|' is written as %%7C",
+                                MAX_MASK_LEN - 1);
+                        continue;
+                    }
+                    if (mask_changed)
+                        cli_note("'|' in a usermask is stored as %s", "%7C");
                     hub_mask_record_t *m = &state.mask_records[state.mask_record_count++];
                     memset(m, 0, sizeof(*m));
                     usnprintf(m->uuid, sizeof(m->uuid), "%s", admin_uuid);
-                    usnprintf(m->mask, sizeof(m->mask), "%s", mask_buf);
+                    usnprintf(m->mask, sizeof(m->mask), "%s", mask_esc);
                     m->is_active = true; m->timestamp = now;
                     masks_added++;
                 }
@@ -2063,6 +2333,8 @@ int main(int argc, char *argv[]) {
             if (first_hub) {
                 cli_skv("network id", "%s %s sealed (new network)", state.net_id,
                         cli_g(CLI_G_DOT));
+                cli_skv("option h", "on: bots cannot push admins, opers, usermasks, channels "
+                        "or servers; use the hub console (option set - turns it off)");
             } else {
                 const hub_peer_config_t *jp = &state.peers[0];
                 char jhp[HUB_HOSTPORT_MAX], jfp[KEY_FP_LEN + 1];
@@ -2100,7 +2372,7 @@ int main(int argc, char *argv[]) {
                                                          : state.peers[0].ip);
             cli_rule();
             if (cli_ask_yes("write " HUB_CONFIG_FILE "?", true)) break;
-            if (feof(stdin)) return state_exit(&state, 1, false);
+            if (cli_input_ended()) return state_exit(&state, 1, false);
             cli_note("Starting over.");
             secure_wipe(state.hub_ed25519_priv, 32);
             secure_wipe(state.hub_x25519_priv,  32);
@@ -2127,15 +2399,22 @@ int main(int argc, char *argv[]) {
         }
         cli_ok("wrote %s and hub_public.b64", HUB_CONFIG_FILE);
         cli_kv("next", "./irchub -p, then ./irchub");
-        if (first_hub)
+        if (first_hub) {
             cli_note("-p writes a machine-bound password file, so the hub starts without "
                      "typing the password; ./irchub alone asks for it.  The admin's SSH key "
                      "is the <ts>_%s_ed25519 keygen wrote with the IRC key.", admin_name);
-        else
+            cli_note("Option h is ON for this new network: bots cannot create or change "
+                     "admins, opers, usermasks or channels, and a bot that joins with its own "
+                     "admins or IRC servers has them refused (logged by the hub).  Add them "
+                     "from the console: bot add, user/channel commands, server add.  "
+                     "option set - turns h off, after which any single bot could create "
+                     "admins.");
+        } else {
             cli_note("-p writes a machine-bound password file, so the hub starts without "
                      "typing the password; ./irchub alone asks for it.  Once it links it "
-                     "takes the network's id, admins and config; the network's admins log "
+                     "takes the network's id, admins, options and config; the network's admins log "
                      "in here with their own keys.");
+        }
         printf("\n");
 
         secure_wipe(state.hub_ed25519_priv, 32);
@@ -2154,12 +2433,21 @@ int main(int argc, char *argv[]) {
         cli_note("%s holds the config password, bound to this machine, so the hub starts "
                  "without typing it.", HUB_PASS_FILE);
         printf("\n");
+        /* an existing config's password may hold any bytes (DL-21) */
+        struct stat cfg_probe;
+        bool cfg_exists = lstat(HUB_CONFIG_FILE, &cfg_probe) == 0 || errno != ENOENT;
         for (;;) {
-            if (!cli_ask_secret("password", pass1, sizeof(pass1))) {
+            cli_input_t first = cfg_exists ? ask_secret_legacy("password", pass1, sizeof(pass1))
+                                           : cli_ask_secret("password", pass1, sizeof(pass1));
+            if (first == CLI_INPUT_LONG) {
                 /* CF2-1: no config password is longer, so this one cannot be it */
                 secure_wipe(pass1, sizeof(pass1));
                 cli_err("that password is too long (at most %d characters)", MAX_PASS - 1);
                 continue;
+            }
+            if (first == CLI_INPUT_ERROR || first == CLI_INPUT_INVALID) {
+                fprintf(stderr, "Password input error.\n");
+                return pass_exit(pass2, pass_exit(pass1, 1));
             }
             if (!pass1[0]) {
                 cli_err("the password cannot be empty");
@@ -2167,13 +2455,20 @@ int main(int argc, char *argv[]) {
                 pass_exit(pass2, 0);
                 return 1;
             }
-            bool fit = cli_ask_secret("confirm", pass2, sizeof(pass2));
-            if (fit && strcmp(pass1, pass2) == 0) break;
+            cli_input_t confirm = cfg_exists ? ask_secret_legacy("confirm", pass2, sizeof(pass2))
+                                             : cli_ask_secret("confirm", pass2, sizeof(pass2));
+            if (confirm == CLI_INPUT_END) return pass_exit(pass2, pass_exit(pass1, 1));
+            if (confirm == CLI_INPUT_ERROR || confirm == CLI_INPUT_INVALID) {
+                fprintf(stderr, "Password input error.\n");
+                return pass_exit(pass2, pass_exit(pass1, 1));
+            }
+            if (confirm == CLI_INPUT_OK && strcmp(pass1, pass2) == 0) break;
             cli_err("the passwords do not match: again");
             secure_wipe(pass1, sizeof(pass1));
             secure_wipe(pass2, sizeof(pass2));
         }
 
+        secure_wipe(pass2, sizeof(pass2));
         struct stat cfg_stat;
         bool ok = true;
         if (lstat(HUB_CONFIG_FILE, &cfg_stat) == 0 || errno != ENOENT) {
@@ -2218,7 +2513,32 @@ int main(int argc, char *argv[]) {
 
         /* 2. Interactive prompt — only reached if no passfile */
         if (!_hub_plain_pass[0]) {
-            read_pass_hidden("Config Password: ", _hub_plain_pass, sizeof(_hub_plain_pass));
+            /* 2.5.6 cut a longer password to its first MAX_PASS-1 bytes before it
+             * encrypted the config, so such a config only opens with the cut one
+             * (the GCM tag proves it is the very key 2.5.6 used).  2.5.7 setup
+             * refuses a longer password, so a longer one here is that case or a
+             * wrong password; either way the load decides. */
+            cli_keep_cut(true);
+            cli_input_t status = read_pass_hidden("Config Password: ", _hub_plain_pass,
+                                                  sizeof(_hub_plain_pass));
+            cli_keep_cut(false);
+            if (status == CLI_INPUT_LONG) {
+                fprintf(stderr, "[WARN] The password is longer than %d characters: only the first "
+                        "%d count (as in 2.5.6)\n",
+                        MAX_PASS - 1, MAX_PASS - 1);
+                status = CLI_INPUT_OK;
+            }
+            if (status == CLI_INPUT_ERROR || status == CLI_INPUT_INVALID) {
+                fprintf(stderr, "Password input error.\n");
+                return pass_exit(_hub_plain_pass, 1);
+            }
+            if (status == CLI_INPUT_LONG) {
+                if (identity_mode)
+                    fprintf(stderr, "Cannot load %s (wrong password?).\n", HUB_CONFIG_FILE);
+                else
+                    printf("Config load failed. Run -setup.\n");
+                return pass_exit(_hub_plain_pass, 1);
+            }
             if (!_hub_plain_pass[0]) {
                 fprintf(stderr, "No password provided.\n");
                 return pass_exit(_hub_plain_pass, 1);
@@ -2233,9 +2553,25 @@ int main(int argc, char *argv[]) {
         fprintf(stderr, "An upgrade is installing here; not starting\n");
         return pass_exit(_hub_plain_pass, 0);
     }
-    hub_update_stage_boot_clean();
+    /* The stage is cleaned only once the pid lock is held (below): the
+     * keepalive cron line starts a second copy every few minutes, and that
+     * copy must not delete the running hub's staged build. */
+    {
+        /* While stderr is still the terminal: say so if the log cannot be used
+         * (after daemonize() nobody would see it). */
+        FILE *probe = hub_log_open(false);
+        if (probe) fclose(probe);
+    }
     fflush(stdout); /* or the buffered lines are written again by the fork */
+    /* CL-07: after daemonize() stdout and stderr are /dev/null; keep the terminal of an
+     * interactive start for the one line a failed config load must say */
+    int term_fd = isatty(STDERR_FILENO) ? fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, 3) : -1;
     daemonize();
+    /* Memory locks are not inherited across fork (M-22): lock again what the
+     * parent locked.  The warning was given before the fork. */
+    mlock(_hub_plain_pass, sizeof(_hub_plain_pass));
+    lock_state_secrets(&state, false);
+    hub_console_log_ring_relock();
 
     /* Seed rand() after the double-fork so each hub process gets a different
      * sequence — used to stagger anti-entropy timing across the mesh. */
@@ -2244,20 +2580,38 @@ int main(int argc, char *argv[]) {
     log_fp = hub_log_open(false);
     hub_log_size_reset();
     g_log_checked = time(NULL);
+    ca_set_logger(ca_log_line, NULL); /* which CA list the updater trusts, once */
 
-    signal(SIGPIPE, SIG_IGN);
+    /* A stop or ignore that cannot be installed is fatal: without the orderly
+     * stop the pending config write and the secret wipes would be skipped. */
+    const char *sig_failed = NULL;
+    if (signal(SIGPIPE, SIG_IGN) == SIG_ERR) sig_failed = "SIGPIPE";
     /* HM-6: a stray SIGHUP (a closed terminal, a tool that HUPs daemons) no
      * longer kills the hub without its orderly stop; the log caps and
      * reopens itself, and the config is the hub's own, so nothing reloads */
-    signal(SIGHUP, SIG_IGN);
-    {
+    int sig_errno = errno;
+    if (!sig_failed && signal(SIGHUP, SIG_IGN) == SIG_ERR) {
+        sig_failed = "SIGHUP";
+        sig_errno = errno;
+    }
+    if (!sig_failed) {
         /* No SA_RESTART: a stop signal interrupts select() at once. */
         struct sigaction sa;
         memset(&sa, 0, sizeof(sa));
         sa.sa_handler = handle_signal;
         sigemptyset(&sa.sa_mask);
-        sigaction(SIGINT, &sa, NULL);
-        sigaction(SIGTERM, &sa, NULL);
+        if (sigaction(SIGINT, &sa, NULL) != 0) {
+            sig_failed = "SIGINT";
+            sig_errno = errno;
+        } else if (sigaction(SIGTERM, &sa, NULL) != 0) {
+            sig_failed = "SIGTERM";
+            sig_errno = errno;
+        }
+    }
+    if (sig_failed) {
+        hub_log_error("[HUB] Cannot install the %s handler: %s\n", sig_failed,
+                      strerror(sig_errno));
+        return state_exit(&state, 1, false);
     }
 
     /* The binary an upgrade replaces, and the one <exe>.prev sits beside
@@ -2279,9 +2633,16 @@ int main(int argc, char *argv[]) {
         close(pid_fd);
         return pass_exit(_hub_plain_pass, 1);
     }
+    /* A stage belongs to one process: only the holder of the lock may clear
+     * what a dead one left. */
+    hub_update_stage_boot_clean();
     char pid_str[16];
     usnprintf(pid_str, sizeof(pid_str), "%d\n", getpid());
-    if (write(pid_fd, pid_str, strlen(pid_str)) < 0) {
+    /* A file an unclean stop left may be longer than the new pid: write over it, then
+     * cut to the length written (a full disk cannot leave it empty; a rollback script
+     * must not read joined digits) and check both. */
+    if (pwrite(pid_fd, pid_str, strlen(pid_str), 0) != (ssize_t)strlen(pid_str) ||
+        ftruncate(pid_fd, (off_t)strlen(pid_str)) < 0) {
         hub_log_warning("Failed to write PID\n");
     }
     state.pid_fd = pid_fd;
@@ -2298,8 +2659,16 @@ int main(int argc, char *argv[]) {
     if (!hub_config_load(&state, state.config_pass)) {
         printf("Config load failed. Run -setup.\n");
         if (log_fp) fprintf(log_fp, "Config load failed.\n");
+        if (term_fd >= 0) {
+            static const char msg[] = "irchub: cannot load " HUB_CONFIG_FILE
+                                      ": wrong password, or a config this build cannot read "
+                                      "(see the log)\n";
+            (void)!write(term_fd, msg, sizeof(msg) - 1);
+            close(term_fd);
+        }
         return state_exit(&state, 1, true);
     }
+    if (term_fd >= 0) close(term_fd);
     hub_uhist_boot(&state);
     hub_plan_boot(&state);
     hub_p2_init(&state); /* bumps the boot counter: after the config gave us our uuid */
@@ -2487,6 +2856,9 @@ int main(int argc, char *argv[]) {
             if (state.console_ctl_fd > max_fd) max_fd = state.console_ctl_fd;
         }
         bool sniffing = false;
+        struct timeval loop_tv;
+        gettimeofday(&loop_tv, NULL);
+        const time_t loop_now = loop_tv.tv_sec;
 
         for (int i = 0; i < state.client_count; i++) {
             hub_client_t *c = state.clients[i];
@@ -2508,7 +2880,7 @@ int main(int argc, char *argv[]) {
                  * cipher buffer has bytes pending. Otherwise select() would
                  * spin returning writable for every idle socket and waste
                  * CPU — exactly the failure mode docs/cpu.md warned about. */
-                if (peer_has_pending_writes(c)) {
+                if (peer_wants_write_now(c, loop_now)) {
                     FD_SET(c->fd, &write_fds);
                 }
                 if (c->fd > max_fd) {
@@ -2532,7 +2904,19 @@ int main(int argc, char *argv[]) {
             }
         }
         if (sniffing && tv.tv_usec > 10 * 1000) tv.tv_usec = 10 * 1000;
-        if (select(max_fd + 1, &read_fds, &write_fds, NULL, &tv) < 0) {
+        {
+            /* data held back for the per-second budget is not watched for
+             * writability (see peer_wants_write_now): wake as the second turns */
+            long wake = hub_budget_wake_us(&state, loop_now, (long)loop_tv.tv_usec);
+            if (wake > 0 && wake < (long)tv.tv_usec) tv.tv_usec = wake;
+        }
+        int nsel = select(max_fd + 1, &read_fds, &write_fds, NULL, &tv);
+        int sel_errno = errno;
+        /* the clock may have been set while we waited: move the stamps before a
+         * frame read now writes a new one, or that one would be moved twice */
+        hub_clock_rebase(&state, time(NULL));
+        errno = sel_errno;
+        if (nsel < 0) {
             if (errno != EINTR) {
                 /* HM-11: a persistent EBADF/EINVAL must not hot-spin */
                 static bool select_logged = false;
@@ -2728,10 +3112,14 @@ int main(int argc, char *argv[]) {
     /* 2.5.6: the ACL hits are only ever written here or with a config write
      * made for something else: a hit never writes the file by itself. */
     if (state.acl_hits_dirty) state.config_dirty = true;
+    int exit_rc = 0;
     if (state.config_dirty) {
-        if (!hub_config_write(&state))
+        if (hub_config_write(&state)) {
+            state.config_dirty = false;
+        } else {
             hub_log_error("[HUB] The last config change could not be saved at shutdown\n");
-        state.config_dirty = false;
+            exit_rc = 1;
+        }
     }
 
     secure_wipe(state.hub_ed25519_priv, 32);
@@ -2750,5 +3138,5 @@ int main(int argc, char *argv[]) {
         log_fp = NULL;
     }
 
-    return 0;
+    return exit_rc;
 }

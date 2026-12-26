@@ -31,6 +31,7 @@ typedef struct {
 
 typedef struct {
   bool    ok, err;   /* neither: not a record reply (shown as text)      */
+  bool    oom;       /* out of memory while parsing: static error reply  */
   char   *code;
   crec_t  res;       /* the result line's k=v (msg, hint, …)             */
   crec_t *r;         /* data records                                     */

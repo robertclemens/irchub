@@ -8,8 +8,10 @@
  * Each library is looked up where the loader would look ($LD_LIBRARY_PATH,
  * /etc/ld.so.conf and its includes, the standard and multiarch directories)
  * and its own ELF version-definition table (SHT_GNU_verdef) read: every
- * required version must be defined.  Reads only, bounded, fail closed —
- * anything that cannot be parsed counts as "not provided". */
+ * required version must be defined.  Reads only, bounded.  A library that
+ * cannot be read or parsed counts as "not provided"; a needs LIST that cannot
+ * be parsed (or is over 1024 bytes) decides nothing: en_check says yes and
+ * the artifact's -selftest decides. */
 #ifndef ELF_NEEDS_H
 #define ELF_NEEDS_H
 

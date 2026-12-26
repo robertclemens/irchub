@@ -17,7 +17,7 @@ $(info [build] using CC=$(CC))
 PROJECT = irchub
 
 # Version
-VERSION = 2.4.7
+VERSION = 2.5.7
 
 # Directories
 SRC_DIR = .
@@ -27,7 +27,7 @@ OBJ_DIR = $(BUILD_DIR)/obj
 
 # Source files
 # One line: tools (the testnet) read this variable with a single-line match.
-HUB_SOURCES = hub_main.c utf8_cut.c hub_netid.c hub_addr.c hub_resolve.c cli_fmt.c field_codec.c cfg_delta.c sync_digest.c pool_rec.c hub_pool.c elf_needs.c hub_config.c hub_pubip.c hub_crypto.c hub_logic.c hub_storage.c hub_access.c hub_revoke.c hub_gacl.c hub_uhist.c hub_presence2.c hub_chanwho.c hub_modes.c hub_connlimits.c glob_overlap.c hub_update.c hub_reply.c hub_console.c hub_console_ui.c hub_console_fmt.c hub_console_core.c
+HUB_SOURCES = hub_main.c utf8_cut.c hub_netid.c hub_addr.c hub_resolve.c cli_fmt.c field_codec.c cfg_delta.c sync_digest.c pool_rec.c hub_pool.c elf_needs.c ca_certs.c hub_config.c hub_pubip.c hub_crypto.c hub_logic.c hub_storage.c hub_access.c hub_revoke.c hub_gacl.c hub_uhist.c hub_clock.c hub_presence2.c hub_chanwho.c hub_modes.c hub_connlimits.c glob_overlap.c hub_update.c hub_reply.c hub_console.c hub_console_ui.c hub_console_fmt.c hub_console_core.c
 
 # Object files
 HUB_OBJECTS = $(HUB_SOURCES:%.c=$(OBJ_DIR)/%.o)
@@ -218,7 +218,7 @@ endif
 # Targets
 # ============================================================================
 
-.PHONY: all clean distclean install uninstall help test valgrind \
+.PHONY: FORCE all clean distclean install uninstall help test valgrind \
         directories debug release production dev check-openssl keygen libssh
 
 # Default target
@@ -229,6 +229,14 @@ directories:
 	@mkdir -p $(OBJ_DIR)
 	@mkdir -p $(BIN_DIR)
 	@mkdir -p $(BUILD_DIR)
+
+# The compiler and flags of the last build: every object depends on this file, which
+# is rewritten only when they differ, so changing mode, WARN or CC rebuilds.
+BUILD_STAMP = $(OBJ_DIR)/.buildflags
+$(BUILD_STAMP): FORCE | directories
+	@$(file >$@.new,$(CC) $(CFLAGS) $(INCLUDES) $(LDFLAGS))
+	@if cmp -s $@.new $@; then rm -f $@.new; else mv -f $@.new $@; fi
+FORCE:
 
 # Check OpenSSL version
 check-openssl:
@@ -276,17 +284,17 @@ libssh: $(LIBSSH_LIB)
 
 # keygen.c + bcrypt_pbkdf.c are self-contained (OpenSSL only) and
 # byte-identical to their ircbot/utils copies — they link nothing from the hub.
-$(KEYGEN_TARGET): $(OBJ_DIR)/keygen.o $(OBJ_DIR)/bcrypt_pbkdf.o
+$(KEYGEN_TARGET): $(OBJ_DIR)/keygen.o $(OBJ_DIR)/bcrypt_pbkdf.o | directories
 	@echo "Linking $@..."
 	@$(CC) $(LDFLAGS) -o $@ $^ $(LIBS)
 	@echo "Built: $@ (mode: $(BUILD_MODE))"
 	@echo ""
 
-$(OBJ_DIR)/keygen.o: keygen.c bcrypt_pbkdf.h
+$(OBJ_DIR)/keygen.o: keygen.c bcrypt_pbkdf.h $(BUILD_STAMP)
 	@echo "Compiling $<..."
 	@$(CC) $(CFLAGS) $(INCLUDES) -c $< -o $@
 
-$(OBJ_DIR)/bcrypt_pbkdf.o: bcrypt_pbkdf.c bcrypt_pbkdf.h
+$(OBJ_DIR)/bcrypt_pbkdf.o: bcrypt_pbkdf.c bcrypt_pbkdf.h $(BUILD_STAMP)
 	@echo "Compiling $<..."
 	@$(CC) $(CFLAGS) $(INCLUDES) -c $< -o $@
 
@@ -294,7 +302,7 @@ $(OBJ_DIR)/bcrypt_pbkdf.o: bcrypt_pbkdf.c bcrypt_pbkdf.h
 # Object Files
 # ============================================================================
 
-$(OBJ_DIR)/%.o: $(SRC_DIR)/%.c hub.h hub_addr.h hub_resolve.h cfg_delta.h sync_digest.h elf_needs.h pool_rec.h cli_fmt.h field_codec.h utf8_cut.h hub_uhist.h glob_overlap.h hub_console.h hub_console_fmt.h hub_console_ui.h hub_reply.h
+$(OBJ_DIR)/%.o: $(SRC_DIR)/%.c hub.h hub_addr.h hub_resolve.h ca_certs.h cfg_delta.h sync_digest.h elf_needs.h pool_rec.h cli_fmt.h field_codec.h utf8_cut.h hub_uhist.h glob_overlap.h hub_console.h hub_console_fmt.h hub_console_ui.h hub_reply.h $(BUILD_STAMP)
 	@echo "Compiling $<..."
 	@$(CC) $(CFLAGS) $(INCLUDES) -c $< -o $@
 
@@ -375,30 +383,35 @@ uninstall:
 # Testing & Debugging
 # ============================================================================
 
-# Run basic tests
-test: debug
-	@echo "Running basic tests..."
-	@echo "Note: Implement your test suite here"
-	@# Add your test commands here
+# This tree has no tests of its own; they live in the ircbot-testnet repo
+# (suite/run.py).  Fail, so a script that runs `make test` is not told all is well.
+test:
+	@echo "make test: no tests in this tree; run the ircbot-testnet suite" >&2
+	@exit 1
 
 # Memory leak detection with Valgrind
+# Runs in the foreground until the hub exits (stop it with SIGTERM from another
+# shell); a valgrind error or a start failure makes this target fail.
 valgrind: debug
-	@echo "Running Valgrind memory check..."
+	@command -v valgrind >/dev/null 2>&1 || { echo "valgrind not found" >&2; exit 1; }
+	@echo "Running Valgrind memory check (output in valgrind-hub.log)..."
 	@echo "Note: set HUB_PASS before running the hub binary"
 	@valgrind --leak-check=full \
 	          --show-leak-kinds=all \
 	          --track-origins=yes \
 	          --verbose \
+	          --error-exitcode=1 \
 	          --log-file=valgrind-hub.log \
-	          $(HUB_TARGET) &
-	@echo "Valgrind output will be in valgrind-hub.log"
+	          $(HUB_TARGET)
 
 # Static analysis with cppcheck (if available)
 analyze:
-	@command -v cppcheck >/dev/null 2>&1 && \
+	@if command -v cppcheck >/dev/null 2>&1; then \
 		cppcheck --enable=all --suppress=missingIncludeSystem \
-		         --inconclusive --std=c11 $(SRC_DIR)/*.c || \
-		echo "cppcheck not found, skipping static analysis"
+		         --inconclusive --std=c11 $(SRC_DIR)/*.c; \
+	else \
+		echo "cppcheck not found, skipping static analysis"; \
+	fi
 
 # ============================================================================
 # Cleaning
@@ -407,14 +420,14 @@ analyze:
 clean:
 	@echo "Cleaning build files..."
 	@rm -rf $(BUILD_DIR)
-	@rm -rf $(BIN_DIR)
+	@rm -f $(HUB_TARGET) $(KEYGEN_TARGET)
+	@rmdir $(BIN_DIR) 2>/dev/null || true
 	@rm -f *.log
 	@echo "Clean complete"
 
 distclean: clean
 	@echo "Removing all generated files..."
-	@rm -f .irchub.cnf
-	@rm -f hub_private.pem hub_public.pem
+	@# config, key and pass files (.irchub.cnf, hub_private.pem, ...) are never removed here
 	@rm -f irchub.log
 	@rm -f *.o *.a *.so
 	@rm -f core core.*
@@ -438,11 +451,11 @@ help:
 	@echo "  keygen       - Build the keypair generator (bin/keygen)"
 	@echo "  install      - Install to $(PREFIX)"
 	@echo "  uninstall    - Remove installed files"
-	@echo "  test         - Run test suite"
+	@echo "  test         - No tests here (fails); the suite is in ircbot-testnet"
 	@echo "  valgrind     - Run Valgrind memory check"
 	@echo "  analyze      - Run static code analysis"
-	@echo "  clean        - Remove build files"
-	@echo "  distclean    - Remove all generated files"
+	@echo "  clean        - Remove build files (never a config, key or pass file)"
+	@echo "  distclean    - Remove all generated files (keeps config, key and pass files)"
 	@echo "  help         - Show this help message"
 	@echo ""
 	@echo "Build Modes:"
@@ -502,7 +515,7 @@ package: production
 	@echo "Creating package $(PACKAGE_NAME)..."
 	@mkdir -p $(PACKAGE_DIR)/bin
 	@mkdir -p $(PACKAGE_DIR)/doc
-	@cp $(BIN_DIR)/* $(PACKAGE_DIR
+	@cp $(BIN_DIR)/* $(PACKAGE_DIR)/bin/
 	@cp README.md $(PACKAGE_DIR)/doc/ 2>/dev/null || true
 	@echo "Installation: make install" > $(PACKAGE_DIR)/INSTALL
 	@cd $(BUILD_DIR) && tar czf $(PACKAGE_NAME).tar.gz $(PACKAGE_NAME)

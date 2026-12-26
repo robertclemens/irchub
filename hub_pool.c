@@ -10,6 +10,7 @@
 
 #include <arpa/inet.h>
 #include <openssl/evp.h>
+#include <openssl/rand.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -161,15 +162,19 @@ static int strike(const char *uuid, const char *who, time_t now, bool *added) {
   return n;
 }
 
-static void strikes_clear(const char *uuid) {
+/* True when there was a strike entry to clear. */
+static bool strikes_clear(const char *uuid) {
+  bool had = false;
   for (int i = 0; i < MAX_POOL_SERVERS; i++)
     if (strcmp(g_strikes[i].uuid, uuid) == 0) {
       memset(&g_strikes[i], 0, sizeof(g_strikes[i]));
       hub_pool_order_touch();
+      had = true;
     }
+  return had;
 }
 
-void hub_pool_strikes_clear(const char *uuid) { strikes_clear(uuid); }
+void hub_pool_strikes_clear(const char *uuid) { (void)strikes_clear(uuid); }
 
 /* Bot `who` reported entry `uuid` wrong within POOL_STRIKE_WINDOW. */
 static bool strike_live(const char *uuid, const char *who, time_t now) {
@@ -199,6 +204,74 @@ static bool printable_field(const char *s, size_t cap) {
   return true;
 }
 
+/* ---- ids of certificate-check reports (2.5.7) ----
+ * A hub that takes a report from its own bot gives it an id, "<10 digit
+ * seconds><4 hex counter><12 hex random>", and sends it on in the network
+ * field (empty in the bot's frame, so the bot does not change).  Every hub passes a report on once: an
+ * id already in the ring is dropped, one outside TLS_RPT_AGE seconds of now is
+ * dropped, so a loop of hubs ends and a replay is bounded.  The id also orders
+ * conflicting reports for one server: the larger id is the later one, and a
+ * hub only applies a report whose id beats the one it applied last, so all
+ * hubs end with the same result.  2.5.6 hubs ignore the kind (and the field). */
+#define TLS_RPT_ID_LEN 26
+#define TLS_RPT_AGE    180
+#define TLS_RPT_RING   1800 /* >= TLS_REPORTS_PER_MIN (300) * 2 * TLS_RPT_AGE / 60: ids are valid -AGE..+AGE */
+static char g_rpt_ring[TLS_RPT_RING][TLS_RPT_ID_LEN + 1];
+static int g_rpt_head;
+
+static bool tls_rpt_id_ok(const char *id) {
+  if (!id || strlen(id) != TLS_RPT_ID_LEN) return false;
+  for (int i = 0; i < TLS_RPT_ID_LEN; i++)
+    if (!((id[i] >= '0' && id[i] <= '9') || (i >= 10 && id[i] >= 'a' && id[i] <= 'f'))) return false;
+  return true;
+}
+
+static bool tls_rpt_id_new(char *out, size_t cap) {
+  static unsigned counter; /* orders this hub's own reports within one second */
+  unsigned char r[6];
+  if (cap <= TLS_RPT_ID_LEN || RAND_bytes(r, sizeof(r)) != 1) return false;
+  int n = usnprintf(out, cap, "%010lld%04x", (long long)time(NULL), ++counter & 0xffffu);
+  for (int i = 0; i < 6; i++) usnprintf(out + n + 2 * i, cap - (size_t)n - 2 * (size_t)i, "%02x", r[i]);
+  return true;
+}
+
+/* An id this hub makes comes after the one it applied last for that server (its
+ * own clock may be some seconds behind the hub that one came from): what its bot
+ * says now is the later word.  Seconds and counter go one past `prev`. */
+static void tls_rpt_id_after(char *id, size_t cap, const char *prev) {
+  if (!prev[0] || strcmp(id, prev) > 0) return;
+  char part[11], tail[TLS_RPT_ID_LEN - 14 + 1];
+  usnprintf(part, sizeof(part), "%.10s", prev);
+  long long secs = strtoll(part, NULL, 10);
+  usnprintf(part, sizeof(part), "%.4s", prev + 10);
+  unsigned n = (unsigned)strtoul(part, NULL, 16) + 1;
+  if (n > 0xffffu) {
+    n = 0;
+    secs++;
+  }
+  usnprintf(tail, sizeof(tail), "%s", id + 14);
+  usnprintf(id, cap, "%010lld%04x%s", secs, n, tail);
+}
+
+static bool tls_rpt_seen(const char *id) {
+  for (int i = 0; i < TLS_RPT_RING; i++)
+    if (g_rpt_ring[i][0] && strcmp(g_rpt_ring[i], id) == 0) return true;
+  return false;
+}
+
+/* An applied id further ahead of the clock than any report may be: this hub's own
+ * clock was set back since.  It must not outrank what comes now. */
+static bool tls_rpt_id_stale(const char *id, time_t now) {
+  char secs[11];
+  usnprintf(secs, sizeof(secs), "%.10s", id);
+  return id[0] && strtoll(secs, NULL, 10) - (long long)now > TLS_RPT_AGE;
+}
+
+static void tls_rpt_remember(const char *id) {
+  usnprintf(g_rpt_ring[g_rpt_head], sizeof(g_rpt_ring[0]), "%s", id);
+  g_rpt_head = (g_rpt_head + 1) % TLS_RPT_RING;
+}
+
 /* A strike that is new here goes to every peer that keeps a pool except the
  * one it came from, which pass it on the same way: the two-bot threshold is
  * mesh-wide although each bot reports only to its own hub.  A bot already
@@ -218,19 +291,29 @@ static void strike_forward(hub_state_t *state, int from_fd, const char *bot, con
   }
 }
 
+static void tls_report_apply_id(hub_state_t *state, int from_fd, bool local, const char *bot,
+                                const char *who, const pool_srv_t *s, const char *kind,
+                                const char *detail, const char *id);
+
 /* One report, from a local bot (from_fd = its fd) or a peer's forward. */
 static void report_apply(hub_state_t *state, int from_fd, bool local, const char *bot,
                          const char *who, const char *uuid, const char *kind,
                          const char *network, const char *server) {
   pool_srv_t s;
   if (!hub_pool_srv_get(state, uuid, &s) || s.deleted) return;
+  if (pool_tls_kind_ok(kind)) { /* 2.5.7 certificate-check report: its own path */
+    /* a bot's own frame has network empty and no id: this hub makes one; a
+     * peer's forward carries the id in the network field (see tls_rpt_fresh) */
+    tls_report_apply_id(state, from_fd, local, bot, who, &s, kind, server, local ? NULL : network);
+    return;
+  }
   pool_net_t net;
   time_t net_ts;
   net_get(state, s.net_id, &net, &net_ts);
 
   if (strcmp(kind, "ok") == 0) {
-    if (!local || !network[0]) return;
-    if (!net.name[0]) {
+    if (!network[0]) return;
+    if (local && !net.name[0]) {
       /* The first bot to register names the network; then it is locked
        * (plan D6).  A +s admin can change it or add aliases. */
       usnprintf(net.name, sizeof(net.name), "%s", network);
@@ -239,16 +322,19 @@ static void report_apply(hub_state_t *state, int from_fd, bool local, const char
         hub_log_info("[POOL] Network %s learned as %s (from %s on %s)\n", net.net_id, network,
                      who, server[0] ? server : s.host);
     }
-    if (pool_net_matches(&net, network)) strikes_clear(uuid);
+    /* the strikes were flooded to every hub, so the clear is too (a hub with
+     * none left has nothing to pass on: that ends it) */
+    if (pool_net_matches(&net, network) && strikes_clear(uuid))
+      strike_forward(state, from_fd, bot, uuid, kind, network, server);
     return;
   }
   if (strcmp(kind, "linked") == 0) {
     /* NETWORK= is not ours, but a trusted bot on a verified server proved the
      * link (ircbot netproof_*): usable, and the admin is told how to make it
      * plain.  Noted once per name, never a strike. */
-    if (!local || !network[0] || pool_net_matches(&net, network)) return;
-    strikes_clear(uuid);
-    if (!linked_noted(uuid, network))
+    if (!network[0] || pool_net_matches(&net, network)) return;
+    if (strikes_clear(uuid)) strike_forward(state, from_fd, bot, uuid, kind, network, server);
+    if (local && !linked_noted(uuid, network))
       hub_log_warning("[POOL] Server %s (%s) says NETWORK=%s, but %s proved it linked to %s; "
                       "to accept that name: server network set alias=%s%s%s\n",
                       s.host, uuid, network, who, net.name, net.aliases,
@@ -268,10 +354,18 @@ static void report_apply(hub_state_t *state, int from_fd, bool local, const char
   }
   s.state = POOL_WRONGNET;
   usnprintf(s.seen, sizeof(s.seen), "%s", network);
-  if (hub_pool_srv_put(state, &s) && ++g_hub_stats.pool_flagged)
-    hub_log_warning("[POOL] Server %s (%s) flagged wrong network: NETWORK=%s, expected %s "
-                    "(%d bot%s); 'server clear' or a network alias undoes it\n",
-                    s.host, uuid, network[0] ? network : "none", net.name, n, n == 1 ? "" : "s");
+  if (!hub_pool_srv_put(state, &s)) {
+    /* keep the strikes so the next report retries; say so once per new strike,
+     * not on every repeat of a permanent failure */
+    if (added)
+      hub_log_warning("[POOL] Could not store the wrong-network flag for server %s (%s); "
+                      "will retry on the next report\n", s.host, uuid);
+    return;
+  }
+  ++g_hub_stats.pool_flagged;
+  hub_log_warning("[POOL] Server %s (%s) flagged wrong network: NETWORK=%s, expected %s "
+                  "(%d bot%s); 'server clear' or a network alias undoes it\n",
+                  s.host, uuid, network[0] ? network : "none", net.name, n, n == 1 ? "" : "s");
   strikes_clear(uuid);
 }
 
@@ -320,7 +414,7 @@ void hub_pool_peer_report(hub_state_t *state, hub_client_t *peer, const char *pa
   char buf[64 + POOL_UUID_LEN + POOL_NET_NAME_MAX + 320];
   char *f[5];
   if (!report_fields(payload, buf, sizeof(buf), f, 5) || !hub_uuid_shape(f[0]) ||
-      !report_shape_ok(f[1], f[3], f[4])) {
+      !report_shape_ok(f[1], f[3], f[4]) || (pool_tls_kind_ok(f[2]) && !tls_rpt_id_ok(f[3]))) {
     hub_log_warning("[POOL] Ignored a malformed server report forwarded by %s\n", peer->ip);
     return;
   }
@@ -395,7 +489,9 @@ bool hub_pool_irc_link(hub_state_t *state, hub_client_t *client, const char *pay
   usnprintf(client->bot_irc_entry, sizeof(client->bot_irc_entry), "%s", ent);
   usnprintf(client->bot_irc_link, sizeof(client->bot_irc_link), "%s", f[2]);
   usnprintf(client->bot_irc_network, sizeof(client->bot_irc_network), "%s", net);
-  if (changed && ent[0] && net[0] && strcmp(f[2], "up") == 0) learn_from_link(state, client, ent, net);
+  /* every up report, not only a changed one: the entry or the network name
+   * may have been missing the first time */
+  if (ent[0] && net[0] && strcmp(f[2], "up") == 0) learn_from_link(state, client, ent, net);
   if (changed) hub_pool_order_touch();
   return changed;
 }
@@ -416,6 +512,32 @@ bool hub_pool_irc_src(hub_state_t *state, hub_client_t *client, const char *payl
   return true;
 }
 
+/* Well-formed UTF-8 without U+FFFD.  A Rust hub reads every payload lossily
+ * (bad bytes become U+FFFD), so a name with either would be a different text
+ * there: that one entry is left out here and there alike (hub_chan_state_clean),
+ * the rest of the list stays. */
+static bool chan_utf8_ok(const char *s, size_t n) {
+  const unsigned char *p = (const unsigned char *)s;
+  for (size_t i = 0; i < n;) {
+    unsigned char c = p[i];
+    if (c < 0x80) { i++; continue; }
+    size_t len = c >= 0xc2 && c <= 0xdf   ? 2
+                 : c >= 0xe0 && c <= 0xef ? 3
+                 : c >= 0xf0 && c <= 0xf4 ? 4
+                                          : 0;
+    if (!len || len > n - i) return false;
+    for (size_t k = 1; k < len; k++)
+      if ((p[i + k] & 0xc0) != 0x80) return false;
+    unsigned c1 = p[i + 1];
+    if ((c == 0xe0 && c1 < 0xa0) || (c == 0xed && c1 > 0x9f) || (c == 0xf0 && c1 < 0x90) ||
+        (c == 0xf4 && c1 > 0x8f))
+      return false;
+    if (c == 0xef && c1 == 0xbf && p[i + 2] == 0xbd) return false;
+    i += len;
+  }
+  return true;
+}
+
 /* One channel name as RFC 2812 has it: a # & + ! start, then no NUL, BEL,
  * CR, LF, space, ',' or ':' (and no other control byte here), < MAX_CHAN. */
 static bool chan_name_ok(const char *s, size_t n) {
@@ -427,7 +549,8 @@ static bool chan_name_ok(const char *s, size_t n) {
   return true;
 }
 
-/* CMD_BOT_CHAN_STATE / j|: every token valid or the list is refused whole. */
+/* CMD_BOT_CHAN_STATE / j|: every token well formed or the list is refused whole.
+ * A name that is not UTF-8 is well formed here; hub_chan_state_clean drops it. */
 bool hub_chan_state_ok(const char *s) {
   size_t n = s ? strlen(s) : 0;
   if (!s || n >= CHAN_STATE_MAX) return false;
@@ -468,12 +591,46 @@ bool hub_chan_state_ok(const char *s) {
   return true;
 }
 
+/* The list of a hub_chan_state_ok string without the entries whose channel name is
+ * not UTF-8 (CL-12): C and Rust hubs then hold the same text.  "~N" (channels not
+ * listed) stays as it is.  Returns false when `out` is too small. */
+bool hub_chan_state_clean(const char *s, char *out, size_t cap) {
+  size_t o = 0;
+  if (cap) out[0] = '\0';
+  for (const char *p = s; *p;) {
+    const char *end = strchr(p, ',');
+    size_t tl = end ? (size_t)(end - p) : strlen(p);
+    const char *name = p;
+    size_t nl = tl;
+    if (p[0] == '-') {
+      const char *colon = memchr(p, ':', tl);
+      name = p + 1;
+      nl = colon ? (size_t)(colon - p) - 1 : 0;
+    } else if (p[0] == '@' || p[0] == '%' ||
+               (p[0] == '+' && tl > 2 && strchr("#&+!", p[1]))) {
+      name = p + 1;
+      nl = tl - 1;
+    }
+    if (p[0] == '~' || chan_utf8_ok(name, nl)) {
+      if (o + (o ? 1 : 0) + tl + 1 > cap) return false;
+      if (o) out[o++] = ',';
+      memcpy(out + o, p, tl);
+      o += tl;
+      out[o] = '\0';
+    }
+    p += tl + (end ? 1 : 0);
+  }
+  return true;
+}
+
 bool hub_bot_chan_state(hub_state_t *state, hub_client_t *client, const char *payload) {
   (void)state;
-  if (client->type != CLIENT_BOT || !client->authenticated || !hub_chan_state_ok(payload))
+  char clean[sizeof(client->bot_chan_state)];
+  if (client->type != CLIENT_BOT || !client->authenticated || !hub_chan_state_ok(payload) ||
+      !hub_chan_state_clean(payload, clean, sizeof(clean)))
     return false;
-  if (strcmp(client->bot_chan_state, payload) == 0) return false;
-  usnprintf(client->bot_chan_state, sizeof(client->bot_chan_state), "%s", payload);
+  if (strcmp(client->bot_chan_state, clean) == 0) return false;
+  usnprintf(client->bot_chan_state, sizeof(client->bot_chan_state), "%s", clean);
   return true;
 }
 
@@ -509,21 +666,49 @@ static void view_add(view_bot_t *v, int *n, int cap, const char *bot, const char
   b->at = at;
 }
 
-/* The view text; its length, or -1. */
-static int view_build(hub_state_t *state, char *out, size_t cap) {
-  static view_bot_t v[MAX_BOT_ROSTER + MAX_BOTS];
-  int n = 0, vcap = (int)(sizeof(v) / sizeof(v[0]));
+/* One authoritative IRC-link row per bot uuid: this hub's own bot, else the
+ * newest roster row (a later row wins a tie).  Every view of the load (the
+ * console list, the up/idle counts) reads this selection, filtered after. */
+typedef struct {
+  const char *uuid, *link, *entry, *server;
+  time_t at;
+  bool local;
+} link_row_t;
+
+static int link_rows(const hub_state_t *state, link_row_t *rows, int cap) {
+  int n = 0;
   time_t now = time(NULL);
   for (int i = 0; i < state->client_count; i++) {
     const hub_client_t *c = state->clients[i];
-    if (c->type == CLIENT_BOT && c->authenticated && !c->retiring && c->bot_irc_link[0])
-      view_add(v, &n, vcap, c->id, c->bot_irc_entry, c->bot_irc_link, c->bot_server, now);
+    if (c->type != CLIENT_BOT || !c->authenticated || c->retiring || c->superseded) continue;
+    int k = 0;
+    while (k < n && strcmp(rows[k].uuid, c->id) != 0) k++;
+    if (k < n || n >= cap) continue;
+    rows[n++] = (link_row_t){c->id, c->bot_irc_link, c->bot_irc_entry, c->bot_server, now, true};
   }
   for (int i = 0; i < state->roster_count; i++) {
     const bot_roster_t *r = &state->roster[i];
-    if (r->irc_link[0])
-      view_add(v, &n, vcap, r->bot_uuid, r->irc_entry, r->irc_link, r->server, r->reported_at);
+    link_row_t row = {r->bot_uuid, r->irc_link, r->irc_entry, r->server, r->reported_at, false};
+    int k = 0;
+    while (k < n && strcmp(rows[k].uuid, r->bot_uuid) != 0) k++;
+    if (k < n) {
+      if (!rows[k].local && r->reported_at >= rows[k].at) rows[k] = row;
+    } else if (n < cap) {
+      rows[n++] = row;
+    }
   }
+  return n;
+}
+
+/* The view text; its length, or -1. */
+static int view_build(hub_state_t *state, char *out, size_t cap) {
+  static view_bot_t v[MAX_BOT_ROSTER + MAX_BOTS];
+  static link_row_t rows[MAX_BOT_ROSTER + MAX_BOTS];
+  int n = 0, vcap = (int)(sizeof(v) / sizeof(v[0]));
+  int nr = link_rows(state, rows, vcap);
+  for (int i = 0; i < nr; i++)
+    if (rows[i].link[0])
+      view_add(v, &n, vcap, rows[i].uuid, rows[i].entry, rows[i].link, rows[i].server, rows[i].at);
   /* Distinct real servers (the 004 names) with the bots up on each, and the
    * server index of every bot that is up. */
   static char srv[MAX_BOT_ROSTER + MAX_BOTS][ROSTER_SERVER_MAX + 1];
@@ -607,8 +792,9 @@ static int view_build(hub_state_t *state, char *out, size_t cap) {
  * connected bot, it applies at its next connect. */
 
 #define ORDER_DEBOUNCE 2   /* s an input must hold still before a recompute */
+#define ORDER_MAXWAIT 15   /* s the first unapplied change may wait at most (CL-10) */
 #define ORDER_BACKSTOP 1800 /* s between full looks with no event at all (HP-3) */
-#define MPH_SETTLE     300 /* s up before an unset maxperhost is written     */
+#define MPH_SETTLE     300 /* s the server+bot set holds still before an unset maxperhost is written */
 #define MPH_HOSTS_MAX  16  /* hosts kept for the console / the log           */
 
 typedef struct {
@@ -648,8 +834,10 @@ typedef struct {
 static ord_out_t g_orders[MAX_BOTS];
 static int g_order_count;
 static uint64_t g_order_input;
-static time_t g_order_input_at;
+static long long g_order_input_ms; /* monotonic: a wall-clock step must not hold a recompute */
+static bool g_order_input_set;     /* false = never: the monotonic clock can be small after boot */
 static bool g_order_dirty = true;
+static long long g_order_dirty_ms; /* monotonic: the first change not yet applied (CL-10) */
 /* the caps as the last recompute saw them (console, log) */
 static hub_pool_caps_t g_caps;
 
@@ -679,13 +867,17 @@ static uint64_t ord_hash(const char *bot, const char *srv, int k) {
 }
 
 /* An address as maxperhost counts it: IPv6 as its /64, IPv4 as is; "" for
- * anything else. */
-static void ord_addr_key(const char *ip, char *out, size_t cap) {
+ * anything else.  A loopback address (a hub that does not know its public
+ * address) names no host across hubs: it is told apart per hub (`hub` is the
+ * uuid of the hub that sees the bot). */
+static void ord_addr_key(const char *ip, const char *hub, char *out, size_t cap) {
   out[0] = '\0';
   struct in6_addr a6;
   struct in_addr a4;
   if (!ip || !ip[0]) return;
-  if (inet_pton(AF_INET, ip, &a4) == 1) {
+  if (hub_ip_is_loopback(ip)) {
+    usnprintf(out, cap, "loopback@%.8s", hub);
+  } else if (inet_pton(AF_INET, ip, &a4) == 1) {
     usnprintf(out, cap, "%s", ip);
   } else if (inet_pton(AF_INET6, ip, &a6) == 1) {
     const unsigned char *b = a6.s6_addr;
@@ -705,7 +897,8 @@ static void ord_src(const hub_state_t *state, const char *bot_uuid, char *out, s
   for (int i = 0; i < state->client_count; i++) {
     const hub_client_t *c = state->clients[i];
     if (c->type == CLIENT_BOT && c->authenticated && !c->retiring && strcmp(c->id, bot_uuid) == 0) {
-      ord_addr_key(c->bot_irc_src[0] ? c->bot_irc_src : hub_bot_addr(state, c), out, cap);
+      ord_addr_key(c->bot_irc_src[0] ? c->bot_irc_src : hub_bot_addr(state, c), state->hub_uuid, out,
+                   cap);
       return;
     }
   }
@@ -714,7 +907,7 @@ static void ord_src(const hub_state_t *state, const char *bot_uuid, char *out, s
     const bot_roster_t *r = &state->roster[i];
     if (strcmp(r->bot_uuid, bot_uuid) != 0 || r->reported_at < at) continue;
     at = r->reported_at;
-    ord_addr_key(r->src[0] ? r->src : r->ip, out, cap);
+    ord_addr_key(r->src[0] ? r->src : r->ip, r->hub_uuid, out, cap);
   }
 }
 
@@ -755,24 +948,33 @@ static bool ord_siblings(const ord_bot_t *a, const ord_bot_t *b) {
          (a->src[0] && strcmp(a->src, b->src) == 0);
 }
 
+static const char *ord_group_key(const ord_bot_t *b, int group) {
+  return group == 0 ? b->origin : b->src;
+}
+
 /* The maxperhost an unset network gets: the least that places every bot,
  * the most bots of one origin over the usable servers rounded up, 1 at
  * least. */
 static int ord_need(const ord_bot_t *bots, int nb, int ns) {
   int need = 1;
-  for (int b = 0; b < nb && ns > 0; b++) {
-    int c = 0;
-    bool dup = false;
-    for (int o = 0; o < nb && !dup; o++) {
-      if (!ord_siblings(&bots[o], &bots[b]) && o != b) continue;
-      if (o < b) dup = true; /* counted at its first bot */
-      c++;
+  for (int group = 0; group < 2; group++)
+    for (int b = 0; b < nb && ns > 0; b++) {
+      const char *key = ord_group_key(&bots[b], group);
+      if (!key[0]) continue;
+      int count = 0;
+      for (int o = 0; o < nb; o++)
+        if (strcmp(key, ord_group_key(&bots[o], group)) == 0) count++;
+      int v = (count + ns - 1) / ns;
+      if (v > need) need = v;
     }
-    if (dup) continue;
-    int v = (c + ns - 1) / ns;
-    if (v > need) need = v;
-  }
   return need > POOL_MAX_MAX ? POOL_MAX_MAX : need;
+}
+
+static bool ord_auto(const hub_state_t *state) {
+#ifdef IRC_TEST_HOOKS
+  if (getenv("IRCHUB_TEST_POOL_MPH")) return false;
+#endif
+  return state->maxperhost_ts == 0;
 }
 
 /* The hub's maxperhost: *set when hs|maxperhost is stamped; unset, the
@@ -1090,27 +1292,34 @@ static void ord_caps(const ord_srv_t *srv, int ns, const ord_bot_t *bots, int nb
   }
   c.bots = nb;
   for (int b = 0; b < nb; b++) {
-    bool dup = false;
-    int cnt = 0, unpl = 0;
-    for (int o = 0; o < nb && !dup; o++) {
-      if (o != b && !ord_siblings(&bots[o], &bots[b])) continue;
-      if (o < b) dup = true;
-      cnt++;
-      unpl += bots[o].first < 0;
-    }
-    if (dup) continue;
-    c.unplaced += unpl;
-    /* named by its IRC-visible host, else the address it dials from */
-    const char *label = bots[b].origin[0] ? bots[b].origin : bots[b].src;
-    if ((cnt > ns || unpl) && c.nhosts < MPH_HOSTS_MAX && label[0]) {
-      hub_pool_cap_host_t *h = &c.hosts[c.nhosts++];
-      usnprintf(h->origin, sizeof(h->origin), "%s", label);
-      h->bots = cnt;
-      h->unplaced = unpl;
-    } else if (unpl && !label[0]) {
-      c.unplaced_nohost += unpl;
-    }
+    if (bots[b].first >= 0) continue;
+    c.unplaced++;
+    if (!bots[b].origin[0] && !bots[b].src[0]) c.unplaced_nohost++;
   }
+  /* Host and source groups overlap but are not equivalence classes. */
+  for (int group = 0; group < 2; group++)
+    for (int b = 0; b < nb; b++) {
+      const char *label = ord_group_key(&bots[b], group);
+      if (!label[0]) continue;
+      bool seen = false;
+      int cnt = 0, unpl = 0;
+      for (int o = 0; o < nb; o++) {
+        if (strcmp(label, ord_group_key(&bots[o], group)) != 0) continue;
+        if (o < b) seen = true;
+        cnt++;
+        unpl += bots[o].first < 0;
+      }
+      if (seen || (cnt <= ns && !unpl) || c.nhosts >= MPH_HOSTS_MAX) continue;
+      /* An identical display row need only be listed once. */
+      for (int h = 0; h < c.nhosts && !seen; h++)
+        seen = strcmp(c.hosts[h].origin, label) == 0 && c.hosts[h].bots == cnt && c.hosts[h].unplaced == unpl;
+      if (!seen) {
+        hub_pool_cap_host_t *h = &c.hosts[c.nhosts++];
+        usnprintf(h->origin, sizeof(h->origin), "%s", label);
+        h->bots = cnt;
+        h->unplaced = unpl;
+      }
+    }
   c.servers = ns;
   if (c.over && !g_caps.over)
     hub_log_warning("[POOL] Every server is at its max: %d bot%s over (room for %d of %d)\n",
@@ -1136,17 +1345,55 @@ static void ord_caps(const ord_srv_t *srv, int ns, const ord_bot_t *bots, int nb
   g_caps = c;
 }
 
-/* An unset maxperhost, once this hub has been up MPH_SETTLE (its config has
- * synced): stamped at the value that places every bot now, so later bots
- * do not raise it.  Every hub computes the same value from the same input;
- * a tie keeps the greater. */
-static void ord_mph_settle(hub_state_t *state, time_t now, int ns, int nb, int need) {
-  if (state->maxperhost_ts > 0 || ns == 0 || nb == 0 || now - state->hub_started < MPH_SETTLE)
+/* M-24: when the server set and the bot set last changed, on the monotonic
+ * clock (s; 0 = not yet seen).  Hash = servers and bots by uuid only (not
+ * seats, strikes, weights), order independent. */
+static uint64_t g_set_sig;
+static long long g_set_at;
+static long long g_mono_force; /* a unit probe sets it: seconds standing in for the monotonic clock */
+
+static long long ord_mono_ms(void) { return g_mono_force ? g_mono_force * 1000 : hub_mono_ms(); }
+static long long ord_mono_s(void) { return ord_mono_ms() / 1000; }
+
+static uint64_t ord_set_sig(const ord_srv_t *srv, int ns, const ord_bot_t *bots, int nb) {
+  uint64_t x = 0;
+  for (int i = 0; i < ns; i++) x ^= fnv64(fnv64(14695981039346656037ULL, "s"), srv[i].uuid);
+  for (int i = 0; i < nb; i++) x ^= fnv64(fnv64(14695981039346656037ULL, "b"), bots[i].uuid);
+  return x ^ ((uint64_t)ns << 32) ^ (uint64_t)nb;
+}
+
+static void ord_set_note(uint64_t sig, long long mono_s) {
+  if (g_set_at == 0 || sig != g_set_sig) {
+    g_set_sig = sig;
+    g_set_at = mono_s ? mono_s : 1;
+  }
+}
+
+/* An unset maxperhost, once the server set and the bot set have held still
+ * for MPH_SETTLE (monotonic): stamped at the value that places every bot,
+ * worked out without the servers a bot has only struck (a reported-wrong
+ * server is a passing state), so later bots do not raise it.  Stamped
+ * POOL_AUTO_TS like the automatic TLS value: an admin's value, set at any
+ * time, is newer and always wins (Q-C 2026-11-30).  Once stored it stays. */
+static void ord_mph_settle(hub_state_t *state, long long mono_s, const ord_srv_t *srv, int ns,
+                           const ord_bot_t *bots, int nb) {
+  if (!ord_auto(state) || ns == 0 || nb == 0 || g_caps.unplaced || g_set_at == 0 ||
+      mono_s - g_set_at < MPH_SETTLE)
     return;
-#ifdef IRC_TEST_HOOKS
-  if (getenv("IRCHUB_TEST_POOL_MPH")) return;
-#endif
-  hub_gsetting_set(state, "maxperhost", need);
+  static ord_bot_t clean[MAX_BOTS];
+  memcpy(clean, bots, sizeof(clean[0]) * (size_t)nb);
+  for (int b = 0; b < nb; b++) memset(clean[b].struck, 0, sizeof(clean[b].struck));
+  int need = ord_need(clean, nb, ns);
+  for (;;) {
+    ord_compute(srv, ns, clean, nb, need);
+    bool placed = true;
+    for (int b = 0; b < nb && placed; b++) placed = clean[b].first >= 0;
+    if (placed) break;
+    if (need >= POOL_MAX_MAX) return;
+    need++;
+  }
+  if (!hub_gsetting_set_auto(state, "maxperhost", need)) return;
+  g_caps.mph_set = true;
   char line[HS_LINE_MAX];
   if (hub_gsetting_format(state, "maxperhost", line, sizeof(line)) > 0)
     hub_broadcast_sync_to_peers(state, line, -1);
@@ -1166,19 +1413,46 @@ static bool ord_refresh(hub_state_t *state, time_t now) {
   bool mph_set = false;
   uint64_t digest = 0;
   int nb = ord_inputs(state, now, srv, &ns, bots, &gap, &mph, &mph_set, &need, &digest);
+  long long mono_s = ord_mono_s();
+  ord_set_note(ord_set_sig(srv, ns, bots, nb), mono_s);
+  /* CL-10: a change that never holds still for ORDER_DEBOUNCE must not keep the
+   * orders stale for ever: ORDER_MAXWAIT s after the first unapplied change the
+   * recompute runs anyway. */
+  bool force = g_order_input_set && g_order_dirty &&
+               ord_mono_ms() - g_order_dirty_ms >= ORDER_MAXWAIT * 1000LL;
   if (digest != g_order_input) {
+    if (!g_order_dirty || !g_order_input_set) g_order_dirty_ms = ord_mono_ms();
     g_order_input = digest;
-    g_order_input_at = now;
+    g_order_input_ms = ord_mono_ms();
+    g_order_input_set = true;
     g_order_dirty = true;
+    if (!force) return false;
+  } else if (g_order_input_set && !force &&
+             ord_mono_ms() - g_order_input_ms < ORDER_DEBOUNCE * 1000LL) {
     return false;
   }
-  if (!g_order_dirty || now - g_order_input_at < ORDER_DEBOUNCE) return false;
+  if (!g_order_dirty) {
+    g_caps.mph_set = mph_set;
+    ord_mph_settle(state, mono_s, srv, ns, bots, nb);
+    return false;
+  }
   g_order_dirty = false;
   bool changed = false;
   static ord_out_t next[MAX_BOTS];
   int nn = 0;
   if (ns > 0) {
     ord_compute(srv, ns, bots, nb, mph);
+    /* The independent groups give a lower bound. Verify the actual order
+     * and increase an automatic cap only until every bot has a first. */
+    if (ord_auto(state)) {
+      for (;;) {
+        bool placed = true;
+        for (int b = 0; b < nb && placed; b++) placed = bots[b].first >= 0;
+        if (placed || mph >= POOL_MAX_MAX) break;
+        ord_compute(srv, ns, bots, nb, ++mph);
+      }
+      need = mph;
+    }
     for (int b = 0; b < nb; b++) {
       int slot = 0, slots = 0;
       if (bots[b].first >= 0)
@@ -1207,7 +1481,7 @@ static bool ord_refresh(hub_state_t *state, time_t now) {
       nn++;
     }
     ord_caps(srv, ns, bots, nb, mph, mph_set, need);
-    ord_mph_settle(state, now, ns, nb, need);
+    ord_mph_settle(state, mono_s, srv, ns, bots, nb);
   } else {
     memset(&g_caps, 0, sizeof(g_caps));
   }
@@ -1286,7 +1560,10 @@ void hub_pool_order_tick(hub_state_t *state, time_t now) {
   static time_t last;
   if (now == last) return;
   last = now;
-  bool look = g_order_dirty || g_touch != g_touch_seen || now - g_full_at >= ORDER_BACKSTOP ||
+  hub_pool_tls_tick(state, now); /* 2.5.7: the automatic verify, once a run of passes is old enough */
+  bool settle_due = ord_auto(state) && g_caps.servers > 0 && g_caps.bots > 0 && !g_caps.unplaced &&
+                    g_set_at && ord_mono_s() - g_set_at >= MPH_SETTLE;
+  bool look = settle_due || g_order_dirty || g_touch != g_touch_seen || now - g_full_at >= ORDER_BACKSTOP ||
               (g_strike_due && now >= g_strike_due) || strcmp(g_pub_seen, state->public_ip) != 0;
   uint64_t cfg = g_cfg_digest;
   if (look || state->config_dirty || state->config_writes != g_cfg_writes_seen) {
@@ -1494,52 +1771,25 @@ int hub_pool_view_text(hub_state_t *state, char *out, size_t cap) {
   return view_build(state, out, cap);
 }
 
-/* Bots up on IRC (local, then roster rows not already counted) into *up, and
- * of those the ones whose link maps to a pool entry into *on_pool (network
- * show: why no name was learned yet). */
+/* Bots up on IRC into *up, and of those the ones whose link maps to a pool
+ * entry into *on_pool (network show: why no name was learned yet). */
 void hub_pool_link_counts(const hub_state_t *state, int *up, int *on_pool) {
-  static char seen[MAX_BOT_ROSTER + MAX_BOTS][64];
-  int ns = 0;
+  static link_row_t rows[MAX_BOT_ROSTER + MAX_BOTS];
+  int nr = link_rows(state, rows, (int)(sizeof(rows) / sizeof(rows[0])));
   *up = *on_pool = 0;
-  for (int i = 0; i < state->client_count; i++) {
-    const hub_client_t *c = state->clients[i];
-    if (c->type != CLIENT_BOT || !c->authenticated || c->retiring) continue;
-    if (ns < (int)(sizeof(seen) / sizeof(seen[0]))) usnprintf(seen[ns++], sizeof(seen[0]), "%s", c->id);
-    if (strcmp(c->bot_irc_link, "up") != 0) continue;
+  for (int i = 0; i < nr; i++) {
+    if (strcmp(rows[i].link, "up") != 0) continue;
     (*up)++;
-    *on_pool += c->bot_irc_entry[0] != '\0';
-  }
-  for (int i = 0; i < state->roster_count; i++) {
-    const bot_roster_t *r = &state->roster[i];
-    bool dup = false;
-    for (int k = 0; k < ns && !dup; k++) dup = strcmp(seen[k], r->bot_uuid) == 0;
-    if (dup) continue;
-    if (ns < (int)(sizeof(seen) / sizeof(seen[0]))) usnprintf(seen[ns++], sizeof(seen[0]), "%s", r->bot_uuid);
-    if (strcmp(r->irc_link, "up") != 0) continue;
-    (*up)++;
-    *on_pool += r->irc_entry[0] != '\0';
+    *on_pool += rows[i].entry[0] != '\0';
   }
 }
 
+/* Bots idle for want of a server. */
 int hub_pool_idle_bots(const hub_state_t *state) {
-  /* local bots, then roster rows of bots not already counted */
+  static link_row_t rows[MAX_BOT_ROSTER + MAX_BOTS];
+  int nr = link_rows(state, rows, (int)(sizeof(rows) / sizeof(rows[0])));
   int n = 0;
-  static char seen[MAX_BOT_ROSTER + MAX_BOTS][64];
-  int ns = 0;
-  for (int i = 0; i < state->client_count; i++) {
-    const hub_client_t *c = state->clients[i];
-    if (c->type != CLIENT_BOT || !c->authenticated || c->retiring) continue;
-    if (ns < (int)(sizeof(seen) / sizeof(seen[0]))) usnprintf(seen[ns++], sizeof(seen[0]), "%s", c->id);
-    n += strcmp(c->bot_irc_link, "idle") == 0;
-  }
-  for (int i = 0; i < state->roster_count; i++) {
-    const bot_roster_t *r = &state->roster[i];
-    bool dup = false;
-    for (int k = 0; k < ns && !dup; k++) dup = strcmp(seen[k], r->bot_uuid) == 0;
-    if (dup) continue;
-    if (ns < (int)(sizeof(seen) / sizeof(seen[0]))) usnprintf(seen[ns++], sizeof(seen[0]), "%s", r->bot_uuid);
-    n += strcmp(r->irc_link, "idle") == 0;
-  }
+  for (int i = 0; i < nr; i++) n += strcmp(rows[i].link, "idle") == 0;
   return n;
 }
 
@@ -1552,9 +1802,16 @@ bool hub_pool_find(const hub_state_t *state, const char *what, pool_srv_t *out) 
   int port = 0;
   if (!pool_hostport_parse(what, host, sizeof(host), &port)) return false;
   char uuid[POOL_UUID_LEN + 1];
-  if (pool_srv_uuid(POOL_DEFAULT_NET, host, port, uuid) && hub_pool_srv_get(state, uuid, out))
-    return true;
   bool typed_port = what[0] == '[' ? strstr(what, "]:") != NULL : strchr(what, ':') != NULL;
+  pool_srv_t dead;
+  bool have_dead = false;
+  if (pool_srv_uuid(POOL_DEFAULT_NET, host, port, uuid) && hub_pool_srv_get(state, uuid, out)) {
+    /* CL-09: a tombstone at the default port (a server moved off it) must not
+     * hide the one live entry of that host when no port was typed. */
+    if (!out->deleted || typed_port) return true;
+    dead = *out;
+    have_dead = true;
+  }
   if (typed_port) return false;
   int hits = 0;
   pool_srv_t one;
@@ -1569,9 +1826,404 @@ bool hub_pool_find(const hub_state_t *state, const char *what, pool_srv_t *out) 
     }
   }
   if (hits == 1) *out = one;
-  return hits == 1;
+  else if (have_dead) *out = dead;
+  return hits == 1 || have_dead;
 }
 
 void hub_pool_net_get(const hub_state_t *state, const char *net_id, pool_net_t *out, time_t *ts) {
   net_get(state, net_id, out, ts);
+}
+
+/* ==========================================================================
+ * 2.5.7: a server's TLS setting (J|) and the bots' certificate-check reports
+ * (docs/plans/2026-12-22_tls_and_hardening_plan.md §1).
+ *
+ * J| is its own replicated record keyed by the server's uuid (pool_rec.h); S|
+ * is untouched.  What a bot saw on its last dial of an entry (the certificate
+ * verified or not, a plain connect met by a TLS alert) is volatile state here,
+ * never stored: it feeds the automatic decision, `server list` and the y/N the
+ * console asks before `tls=verify` on a server whose last check failed.
+ * ========================================================================== */
+
+#define TLS_LAST_NONE 0
+#define TLS_LAST_OK   1
+#define TLS_LAST_BAD  2
+#define TLS_LAST_NOCA 3
+#define TLS_LAST_ERR  4
+#define TLS_AUTO_WAIT 86400   /* s of passes with no failure before verify is written */
+#define TLS_NEEDS_TTL 86400   /* s a "this port expects TLS" report is shown      */
+#define TLS_REPORTS_PER_MIN 300
+#define TLS_REPORTS_PER_BOT 30 /* one bot's share of them per minute (DL-24) */
+#define TLS_RPT_BOTS 32
+
+typedef struct {
+  char uuid[POOL_UUID_LEN + 1];
+  int last;
+  char reason[POOL_TLS_REASON_MAX + 1];
+  char names[POOL_TLS_NAMES_MAX + 1];
+  time_t last_at;
+  time_t first_ok;      /* start of an unbroken run of passes */
+  bool bad_seen;
+  time_t noca_at;       /* the newest "no CA list" report: holds back the automatic verify */
+  time_t needs_at;      /* the newest "expects TLS" report */
+  char rpt_id[TLS_RPT_ID_LEN + 1]; /* id of the last result report applied */
+  time_t touched;       /* any report: the eviction order */
+} tlschk_t;
+static tlschk_t g_tlschk[MAX_POOL_SERVERS];
+
+void hub_pool_tls_reset(void) {
+  memset(g_tlschk, 0, sizeof(g_tlschk));
+  memset(g_rpt_ring, 0, sizeof(g_rpt_ring));
+  g_rpt_head = 0;
+}
+
+static tlschk_t *tlschk_find(const char *uuid) {
+  for (int i = 0; i < MAX_POOL_SERVERS; i++)
+    if (g_tlschk[i].uuid[0] && strcmp(g_tlschk[i].uuid, uuid) == 0) return &g_tlschk[i];
+  return NULL;
+}
+
+static tlschk_t *tlschk_slot(const char *uuid) {
+  tlschk_t *e = tlschk_find(uuid), *oldest = &g_tlschk[0];
+  if (e) return e;
+  for (int i = 0; i < MAX_POOL_SERVERS; i++) {
+    if (!g_tlschk[i].uuid[0]) {
+      oldest = &g_tlschk[i];
+      break;
+    }
+    if (g_tlschk[i].touched < oldest->touched) oldest = &g_tlschk[i];
+  }
+  memset(oldest, 0, sizeof(*oldest));
+  usnprintf(oldest->uuid, sizeof(oldest->uuid), "%s", uuid);
+  return oldest;
+}
+
+/* The J| of `uuid` as stored, deleted or not; false when none. */
+static bool tls_find_any(const hub_state_t *state, const char *uuid, pool_tls_t *out, time_t *ts) {
+  int i = hub_global_find(state, "J", uuid);
+  if (i < 0 || !pool_tls_parse(state->global_entries[i].value, out)) return false;
+  if (ts) *ts = state->global_entries[i].timestamp;
+  return true;
+}
+
+bool hub_pool_tls_get(const hub_state_t *state, const char *uuid, pool_tls_t *out, time_t *ts) {
+  pool_tls_t t;
+  time_t tts = 0;
+  if (!uuid || !tls_find_any(state, uuid, &t, &tts) || t.deleted) return false;
+  if (out) *out = t;
+  if (ts) *ts = tts;
+  return true;
+}
+
+bool hub_pool_tls_put(hub_state_t *state, const pool_tls_t *t, time_t ts) {
+  char v[POOL_J_LINE_MAX];
+  if (pool_tls_format(t, v, sizeof(v)) < 0) return false;
+  if (!hub_storage_put_record(state, "J", v, ts)) return false;
+  announce(state, "J", v, ts);
+  return true;
+}
+
+bool hub_pool_tls_admin(hub_state_t *state, const char *uuid, pool_tlsmode_t mode) {
+  pool_tls_t cur;
+  time_t cur_ts = 0;
+  bool have = tls_find_any(state, uuid, &cur, &cur_ts);
+  pool_tls_t t;
+  memset(&t, 0, sizeof(t));
+  usnprintf(t.uuid, sizeof(t.uuid), "%s", uuid);
+  t.mode = mode;
+  t.by_auto = false;
+  t.deleted = false;
+  return hub_pool_tls_put(state, &t, hub_lww_next_ts(have ? cur_ts : 0));
+}
+
+/* A port move: the TLS setting of `old_uuid` follows the entry to `new_uuid`.
+ * The target may already hold a record (a deletion mark of an earlier entry on
+ * that port), which a stamp of POOL_AUTO_TS would lose to, so the new record is
+ * stamped past it; an admin setting is stamped now (or past it).  `given` is a
+ * tls= of the same command and replaces the moved setting.  False when the
+ * store refused (a stamp too far ahead of the clock): nothing was written. */
+bool hub_pool_tls_move(hub_state_t *state, const char *old_uuid, const char *new_uuid, bool given,
+                       pool_tlsmode_t mode) {
+  pool_tls_t at_new, jt;
+  time_t new_ts = 0, old_ts = 0;
+  bool have_new = tls_find_any(state, new_uuid, &at_new, &new_ts);
+  if (given) return hub_pool_tls_admin(state, new_uuid, mode);
+  if (!hub_pool_tls_get(state, old_uuid, &jt, &old_ts)) return true; /* nothing to carry */
+  usnprintf(jt.uuid, sizeof(jt.uuid), "%s", new_uuid);
+  time_t ts = jt.by_auto ? (have_new ? hub_ts_add(new_ts, 1) : (time_t)POOL_AUTO_TS)
+                         : hub_lww_next_ts(have_new ? new_ts : 0);
+  return hub_pool_tls_put(state, &jt, ts);
+}
+
+bool hub_pool_tls_forget(hub_state_t *state, const char *uuid) {
+  pool_tls_t t;
+  time_t ts = 0;
+  if (!tls_find_any(state, uuid, &t, &ts) || t.deleted) return false;
+  t.deleted = true;
+  return hub_pool_tls_put(state, &t, hub_lww_next_ts(ts));
+}
+
+/* The automatic write: only while no record exists, always the oldest stamp
+ * (an admin record, stamped now or later, wins everywhere after a split). */
+static bool tls_auto_write(hub_state_t *state, const pool_srv_t *s, pool_tlsmode_t mode) {
+  pool_tls_t t;
+  if (tls_find_any(state, s->uuid, &t, NULL)) return false; /* never replaces a record */
+  memset(&t, 0, sizeof(t));
+  usnprintf(t.uuid, sizeof(t.uuid), "%s", s->uuid);
+  t.mode = mode;
+  t.by_auto = true;
+  return hub_pool_tls_put(state, &t, POOL_AUTO_TS);
+}
+
+static int tls_auto_secs(void) {
+#ifdef IRC_TEST_HOOKS
+  const char *hook = getenv("IRCHUB_TEST_TLS_AUTO_SECS");
+  if (hook && hook[0] >= '0' && hook[0] <= '9' && atoi(hook) <= TLS_AUTO_WAIT) return atoi(hook);
+#endif
+  return TLS_AUTO_WAIT;
+}
+
+void hub_pool_tls_tick(hub_state_t *state, time_t now) {
+  static time_t last;
+  if (now - last < 5) return;
+  last = now;
+  for (int i = 0; i < MAX_POOL_SERVERS; i++) {
+    tlschk_t *e = &g_tlschk[i];
+    if (!e->uuid[0] || !e->first_ok || e->bad_seen || now - e->first_ok < tls_auto_secs()) continue;
+    if (e->noca_at && now - e->noca_at < tls_auto_secs()) continue; /* a recent "no CA list" */
+    pool_srv_t s;
+    if (!hub_pool_srv_get(state, e->uuid, &s) || s.deleted || s.port != POOL_TLS_DEFAULT_PORT)
+      continue;
+    if (tls_auto_write(state, &s, POOL_TLS_VERIFY))
+      hub_log_info("[POOL] %s:%d: certificate verified, tls set to verify\n", s.host, s.port);
+  }
+}
+
+void hub_pool_tls_view(const hub_state_t *state, const pool_srv_t *s, hub_pool_tlsview_t *v) {
+  memset(v, 0, sizeof(*v));
+  pool_tls_t t;
+  time_t jts = 0;
+  if (hub_pool_tls_get(state, s->uuid, &t, &jts)) {
+    v->have = true;
+    v->mode = t.mode;
+    v->by_auto = t.by_auto;
+  } else {
+    v->checking = s->port == POOL_TLS_DEFAULT_PORT;
+    v->mode = v->checking ? POOL_TLS_NOVERIFY : POOL_TLS_OFF; /* what bots do: checking = TLS, any certificate */
+  }
+  const tlschk_t *e = tlschk_find(s->uuid);
+  if (!e) return;
+  static const char *const word[] = {"", "ok", "bad", "noca", "err"};
+  usnprintf(v->last, sizeof(v->last), "%s", word[e->last]);
+  usnprintf(v->reason, sizeof(v->reason), "%s", e->reason);
+  usnprintf(v->names, sizeof(v->names), "%s", e->names);
+  v->last_at = e->last_at;
+  v->first_ok = e->first_ok;
+  v->bad_seen = e->bad_seen;
+  v->needs = e->needs_at && time(NULL) - e->needs_at < TLS_NEEDS_TTL && e->needs_at > jts &&
+             (!v->have || v->mode == POOL_TLS_OFF) && !v->checking;
+}
+
+/* May bot `bot` report on `entry`?  Only one it was told to dial: in its
+ * server order (sent, not held back by maxperhost), or its current link's
+ * entry; a bot with no order was told the whole pool. */
+static bool tls_report_may_cover(hub_state_t *state, const char *bot, const char *entry) {
+  static char ids[POOL_ORDER_MAX][POOL_UUID_LEN + 1];
+  bool sent[POOL_ORDER_MAX];
+  int n = 0;
+  if (!hub_pool_order_list(bot, ids, sent, POOL_ORDER_MAX, &n)) return true;
+  for (int k = 0; k < n; k++)
+    if (sent[k] && strcmp(ids[k], entry) == 0) return true;
+  char cur[POOL_UUID_LEN + 1];
+  hub_pool_bot_link(state, bot, cur, sizeof(cur));
+  return cur[0] && strcmp(cur, entry) == 0;
+}
+
+/* A bot's certificate-check report (kind tls*) for entry `s`.  Untrusted: the
+ * detail is cut and cleaned, the entry must be one the bot was told to dial,
+ * nothing here writes more than an automatic J| for that entry, and only on
+ * the TLS default port while no record exists. */
+/* The automatic decision after a failed check: no record yet and the TLS default
+ * port, so the server is set to noverify. */
+static void tls_bad_decide(hub_state_t *state, const pool_srv_t *s, const char *reason) {
+  pool_tls_t cur;
+  if (s->port != POOL_TLS_DEFAULT_PORT || tls_find_any(state, s->uuid, &cur, NULL)) return;
+  if (tls_auto_write(state, s, POOL_TLS_NOVERIFY))
+    hub_log_warning("[POOL] %s:%d: certificate NOT verified (%s), tls set to noverify\n", s->host,
+                    s->port, reason[0] ? reason : "no reason given");
+}
+
+static void tls_report_apply_id(hub_state_t *state, int from_fd, bool local, const char *bot,
+                                const char *who, const pool_srv_t *s, const char *kind,
+                                const char *detail, const char *peer_id) {
+  static time_t win;
+  static int win_n;
+  time_t now = time(NULL);
+  char id[TLS_RPT_ID_LEN + 1];
+  bool from_peer = peer_id != NULL;
+  if (from_peer) {
+    /* a forward: well formed, recent, never seen (the ring ends a loop) */
+    if (!tls_rpt_id_ok(peer_id)) return;
+    char secs[11];
+    memcpy(secs, peer_id, 10);
+    secs[10] = '\0';
+    long long age = (long long)now - atoll(secs);
+    if (age > TLS_RPT_AGE || age < -TLS_RPT_AGE) return;
+    if (tls_rpt_seen(peer_id)) return;
+    usnprintf(id, sizeof(id), "%s", peer_id);
+  }
+  /* DL-24: a report for an entry the bot was not told to dial spends no budget, one
+   * bot's reports are limited on their own, and the hub total still holds */
+  if (local && !tls_report_may_cover(state, bot, s->uuid)) {
+    hub_log_debug("[POOL] Ignored a TLS report from %s on %s:%d: not an entry it was told to dial\n",
+                  who, s->host, s->port);
+    return;
+  }
+  if (now - win >= 60 || now < win) {
+    win = now;
+    win_n = 0;
+  }
+  if (local) {
+    static struct {
+      char bot[POOL_UUID_LEN + 1];
+      time_t win;
+      int n;
+    } per[TLS_RPT_BOTS];
+    int k = -1, old = 0;
+    for (int i = 0; i < TLS_RPT_BOTS; i++) {
+      if (per[i].bot[0] && strcmp(per[i].bot, bot) == 0) {
+        k = i;
+        break;
+      }
+      if (per[i].win < per[old].win) old = i;
+    }
+    if (k < 0) {
+      k = old;
+      memset(&per[k], 0, sizeof(per[k]));
+      usnprintf(per[k].bot, sizeof(per[k].bot), "%s", bot);
+    }
+    if (now - per[k].win >= 60 || now < per[k].win) {
+      per[k].win = now;
+      per[k].n = 0;
+    }
+    if (++per[k].n > TLS_REPORTS_PER_BOT) return;
+  }
+  if (++win_n > TLS_REPORTS_PER_MIN) return;
+  if (from_peer) tls_rpt_remember(id);
+  char reason[POOL_TLS_REASON_MAX + 1], names[POOL_TLS_NAMES_MAX + 1];
+  pool_tls_detail_parse(detail, reason, sizeof(reason), names, sizeof(names));
+  int last = strcmp(kind, "tlsok") == 0 ? TLS_LAST_OK
+             : strcmp(kind, "tlsbad") == 0 ? TLS_LAST_BAD
+             : strcmp(kind, "tlsnoca") == 0 ? TLS_LAST_NOCA
+             : strcmp(kind, "tlserr") == 0 ? TLS_LAST_ERR : TLS_LAST_NONE;
+  tlschk_t *e = tlschk_slot(s->uuid);
+  bool needs = strcmp(kind, "tlsneeds") == 0;
+  bool changed;
+  if (tls_rpt_id_stale(e->rpt_id, now)) e->rpt_id[0] = '\0';
+  if (!from_peer) {
+    if (!tls_rpt_id_new(id, sizeof(id))) return;
+    tls_rpt_id_after(id, sizeof(id), e->rpt_id);
+  }
+  /* a forward older (by id) than the one already applied does not change what is
+   * shown as the last result, but it still goes on (the other hubs order it by the
+   * same rule), and a failure counts in whatever order it comes: it must hold
+   * back the automatic verify */
+  if (!needs && e->rpt_id[0] && strcmp(id, e->rpt_id) < 0) {
+    e->touched = now;
+    strike_forward(state, from_fd, bot, s->uuid, kind, id, detail);
+    if (last == TLS_LAST_NOCA) e->noca_at = now;
+    if (last == TLS_LAST_BAD) {
+      e->bad_seen = true;
+      e->first_ok = 0;
+      tls_bad_decide(state, s, reason);
+    }
+    return;
+  }
+  if (needs) {
+    changed = e->needs_at == 0 || now - e->needs_at >= TLS_NEEDS_TTL;
+    e->needs_at = now;
+  } else {
+    changed = e->last != last || strcmp(e->reason, reason) != 0 || strcmp(e->names, names) != 0;
+    if (!changed && now - e->last_at < 30) { /* the same word again at once: nothing new */
+      e->touched = now;
+      if (from_peer) {
+        usnprintf(e->rpt_id, sizeof(e->rpt_id), "%s", id);
+        strike_forward(state, from_fd, bot, s->uuid, kind, id, detail);
+      }
+      return;
+    }
+    /* an id that is not sent on orders nothing on the other hubs, so not here */
+    if (from_peer || changed) usnprintf(e->rpt_id, sizeof(e->rpt_id), "%s", id);
+    e->last = last;
+    usnprintf(e->reason, sizeof(e->reason), "%s", reason);
+    usnprintf(e->names, sizeof(e->names), "%s", names);
+    e->last_at = now;
+    if (last == TLS_LAST_OK) {
+      if (!e->first_ok) e->first_ok = now;
+    } else if (last == TLS_LAST_BAD) {
+      e->bad_seen = true;
+      e->first_ok = 0;
+    } else if (last == TLS_LAST_NOCA) {
+      e->noca_at = now; /* a host without a CA list cannot verify: no automatic verify */
+    } /* err counts as neither */
+  }
+  e->touched = now;
+  /* tell the other hubs: they take the same view of it (a failure seen by a
+   * bot of another hub must hold back our own verify).  A report of our own
+   * bot goes out once per change, with a new id; a peer's goes on once, the
+   * ring having kept its id. */
+  if (from_peer || changed) {
+    if (!from_peer) tls_rpt_remember(id);
+    strike_forward(state, from_fd, bot, s->uuid, kind, id, detail);
+  }
+  if (needs) {
+    if (changed)
+      hub_log_warning("[POOL] %s:%d expects TLS but tls is off: bots cannot connect (reported by "
+                      "%s); to fix: server set %s:%d tls=verify\n", s->host, s->port, who, s->host,
+                      s->port);
+    return;
+  }
+  if (last == TLS_LAST_BAD && changed)
+    hub_log_info("[POOL] %s reports the certificate of %s:%d not verified (%s)\n", who, s->host,
+                 s->port, reason[0] ? reason : "no reason given");
+  if (last == TLS_LAST_BAD) tls_bad_decide(state, s, reason);
+}
+
+bool hub_pool_tls_bot_write(hub_state_t *state, const char *who, const char *data,
+                            bool hub_only, char *out, size_t cap, time_t *out_ts) {
+  const char *bar = strrchr(data, '|');
+  char value[POOL_J_LINE_MAX];
+  if (!bar || (size_t)(bar - data) >= sizeof(value)) return false;
+  memcpy(value, data, (size_t)(bar - data));
+  value[bar - data] = '\0';
+  char *end = NULL;
+  long long ts = strtoll(bar + 1, &end, 10);
+  pool_tls_t in;
+  if (!end || *end || ts < 0 || !pool_tls_parse(value, &in)) {
+    hub_log_warning("[POOL] Ignored malformed J| record from %s\n", who);
+    return false;
+  }
+  pool_srv_t s;
+  if (hub_only) {
+    if (ts != 0)
+      hub_log_warning("[POOL] opt 'h' active: REJECTED bot-pushed J| record from %s (the pool is "
+                      "managed on the hub console)\n", who);
+    return false; /* the offer's S| line already said how to take the server */
+  }
+  /* a bot types a setting, never an automatic one, never a delete (S| del
+   * takes the record with it) */
+  if (in.by_auto || in.deleted || !hub_pool_srv_get(state, in.uuid, &s) || s.deleted) return false;
+  pool_tls_t cur;
+  time_t cur_ts = 0;
+  bool have = tls_find_any(state, in.uuid, &cur, &cur_ts);
+  if (have && !cur.deleted) return false; /* the record held stays: the hub console's */
+  if (ts == 0) {
+    if (have) return false; /* an offer is never over anything held, a tombstone above all */
+    ts = (long long)time(NULL);
+  }
+  if (pool_tls_format(&in, out, cap) < 0) return false;
+  if (!hub_storage_put_record(state, "J", out, (time_t)ts)) return false;
+  *out_ts = (time_t)ts;
+  hub_log_info("[POOL] %s set tls=%s on %s:%d\n", who, pool_tls_mode_name(in.mode), s.host, s.port);
+  return true;
 }

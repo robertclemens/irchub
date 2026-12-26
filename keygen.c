@@ -59,6 +59,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -191,10 +192,10 @@ static bool derive_pub(const unsigned char priv[64], unsigned char pub[64]) {
 /* First line of a key file, trailing CR/LF removed, into out (cap bytes).
  * Read with read(2) straight into out: no stdio buffer left in freed heap
  * holding a plain private key (review KG-3), and a symlink is refused. */
-static bool read_key_line(const char *path, char *out, size_t cap) {
+static bool read_key_line(const char *path, char *out, size_t cap, bool quiet) {
   int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
   if (fd < 0) {
-    fprintf(stderr, "keygen: cannot open %s: %s\n", path, strerror(errno));
+    if (!quiet) fprintf(stderr, "keygen: cannot open %s: %s\n", path, strerror(errno));
     return false;
   }
   size_t n = 0;
@@ -203,7 +204,7 @@ static bool read_key_line(const char *path, char *out, size_t cap) {
     ssize_t r = read(fd, &c, 1);
     if (r < 0 && errno == EINTR) continue;
     if (r < 0) {
-      fprintf(stderr, "keygen: cannot read %s: %s\n", path, strerror(errno));
+      if (!quiet) fprintf(stderr, "keygen: cannot read %s: %s\n", path, strerror(errno));
       OPENSSL_cleanse(out, n);
       OPENSSL_cleanse(&c, sizeof(c));
       close(fd);
@@ -219,7 +220,7 @@ static bool read_key_line(const char *path, char *out, size_t cap) {
   close(fd);
   out[n] = '\0';
   if (n == 0) {
-    fprintf(stderr, "keygen: %s is empty\n", path);
+    if (!quiet) fprintf(stderr, "keygen: %s is empty\n", path);
     return false;
   }
   out[strcspn(out, "\r\n")] = '\0';
@@ -552,18 +553,17 @@ static bool is_irckey(const char *line) {
  * its passphrase (from old_file, else the terminal; 3 tries).  *was_enc says
  * which format it was. */
 static bool load_private(const char *path, const char *old_file,
-                         unsigned char priv[64], bool *was_enc) {
-  char line[IRCKEY_LINE_MAX + 2], pass[PASS_MAX + 1];
+                         unsigned char priv[64], bool *was_enc, char *line) {
+  char pass[PASS_MAX + 1];
   unsigned char key[32];
   irckey_t k;
   bool ok = false;
-  (void)mlock(line, sizeof(line));
   (void)mlock(pass, sizeof(pass));
   (void)mlock(key, sizeof(key));
   struct stat st;
   if (stat(path, &st) == 0 && (st.st_mode & 0077))
     fprintf(stderr, "keygen: warning: %s is readable by others — chmod 600 it\n", path);
-  if (!read_key_line(path, line, sizeof(line))) goto out;
+  if (!read_key_line(path, line, IRCKEY_LINE_MAX + 2, false)) goto out;
   *was_enc = is_irckey(line);
   if (!*was_enc) {
     if (!unb64_64(line, priv)) {
@@ -596,11 +596,9 @@ static bool load_private(const char *path, const char *old_file,
     if (!ok) fprintf(stderr, "keygen: wrong passphrase (or a damaged key file)\n");
   }
 out:
-  OPENSSL_cleanse(line, sizeof(line));
   OPENSSL_cleanse(pass, sizeof(pass));
   OPENSSL_cleanse(key, sizeof(key));
   OPENSSL_cleanse(&k, sizeof(k));
-  (void)munlock(line, sizeof(line));
   (void)munlock(pass, sizeof(pass));
   (void)munlock(key, sizeof(key));
   return ok;
@@ -618,16 +616,16 @@ static size_t ssh_blob(const unsigned char pub[32], unsigned char out[51]) {
 }
 
 /* "SHA256:<base64, no padding>" — what OpenSSH prints for the key. */
-static void ssh_fingerprint(const unsigned char pub[32], char out[64]) {
+static bool ssh_fingerprint(const unsigned char pub[32], char out[64]) {
   unsigned char blob[51], h[32];
   unsigned int hl = 0;
   char b[48];
-  snprintf(out, 64, "SHA256:?");
   if (EVP_Digest(blob, ssh_blob(pub, blob), h, &hl, EVP_sha256(), NULL) != 1 ||
       hl != 32 || EVP_EncodeBlock((unsigned char *)b, h, 32) != 44)
-    return;
+    return false;
   b[43] = '\0'; /* drop the one '=' */
   snprintf(out, 64, "SHA256:%s", b);
+  return true;
 }
 
 static const char *private_suffix(const char *base) {
@@ -638,7 +636,7 @@ static const char *private_suffix(const char *base) {
 static int cmd_ssh_fingerprint(const char *path) {
   char line[256];
   unsigned char pub[64];
-  if (!read_key_line(path, line, sizeof(line))) return 1;
+  if (!read_key_line(path, line, sizeof(line), false)) return 1;
   const char *base = strrchr(path, '/');
   if (private_suffix(base ? base + 1 : path) || is_irckey(line)) {
     OPENSSL_cleanse(line, sizeof(line));
@@ -650,7 +648,10 @@ static int cmd_ssh_fingerprint(const char *path) {
     return 1;
   }
   char fp[64];
-  ssh_fingerprint(pub, fp);
+  if (!ssh_fingerprint(pub, fp)) {
+    fprintf(stderr, "keygen: cannot compute the fingerprint of %s\n", path);
+    return 1;
+  }
   printf("%s ssh-ed25519\n", fp);
   return 0;
 }
@@ -763,57 +764,185 @@ static bool openssh_pub(const unsigned char pub[32], const char *comment, char *
 
 /* ---- files ------------------------------------------------------------ */
 
-/* Write text + "\n" to path with `mode`.  replace = false: create it
- * exclusively (never replaces a file, never follows a symlink).  replace =
- * true: write a temporary file next to it and rename it over path. */
-static bool write_file(const char *path, mode_t mode, const char *text, bool replace) {
-  char tmp[PATH_CAP + 32];
-  const char *target = path;
-  int fd;
-  if (replace) {
-    int n = snprintf(tmp, sizeof(tmp), "%s.XXXXXX", path);
-    if (n < 0 || (size_t)n >= sizeof(tmp)) return false;
-    fd = mkstemp(tmp);
-    target = tmp;
-  } else {
-    fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode);
+/* Write text + newline to an exclusively created file and sync its contents. */
+static bool write_all_fd(int fd, const char *text, size_t remaining) {
+  while (remaining) {
+    ssize_t n = write(fd, text, remaining);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) {
+      if (n == 0) errno = EIO;
+      return false;
+    }
+    text += n;
+    remaining -= (size_t)n;
   }
+  return true;
+}
+
+static bool write_file(const char *path, mode_t mode, const char *text) {
+  int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode);
   if (fd < 0) {
-    fprintf(stderr, "keygen: cannot create %s: %s\n", target, strerror(errno));
+    fprintf(stderr, "keygen: cannot create %s: %s\n", path, strerror(errno));
     return false;
   }
-  (void)fchmod(fd, mode); /* independent of the caller's umask */
-  size_t n = strlen(text);
-  int err = 0;
-  bool ok = write(fd, text, n) == (ssize_t)n && write(fd, "\n", 1) == 1 &&
-            fsync(fd) == 0;
-  if (!ok) err = errno; /* kept: close/rename below must not overwrite it (KG-7) */
+  bool ok = fchmod(fd, mode) == 0 && write_all_fd(fd, text, strlen(text)) &&
+            write_all_fd(fd, "\n", 1) && fsync(fd) == 0;
+  int err = ok ? 0 : errno;
   if (close(fd) != 0 && ok) {
     ok = false;
     err = errno;
   }
-  if (ok && replace && rename(tmp, path) != 0) {
-    ok = false;
-    err = errno;
-  }
-  if (ok && replace) {
-    /* the rename itself survives a crash: fsync the directory (best effort) */
-    char dir[PATH_CAP + 32];
-    const char *slash = strrchr(path, '/');
-    if (!slash) snprintf(dir, sizeof(dir), ".");
-    else if (slash == path) snprintf(dir, sizeof(dir), "/");
-    else snprintf(dir, sizeof(dir), "%.*s", (int)(slash - path), path);
-    int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (dfd >= 0) {
-      (void)fsync(dfd);
-      close(dfd);
-    }
-  }
   if (!ok) {
     fprintf(stderr, "keygen: writing %s failed: %s\n", path, strerror(err));
-    unlink(target);
+    unlink(path);
   }
   return ok;
+}
+
+static bool sync_dir(const char *dir) {
+  int fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  bool ok = fd >= 0 && fsync(fd) == 0;
+  if (!ok) fprintf(stderr, "keygen: cannot sync %s: %s\n", dir, strerror(errno));
+  if (fd >= 0) close(fd);
+  return ok;
+}
+
+/* Secrets of one run, in one mlock'd block. */
+typedef struct {
+  unsigned char priv[64];
+  char pass[PASS_MAX + 1];
+  char original_line[IRCKEY_LINE_MAX + 2];
+  char current_line[IRCKEY_LINE_MAX + 2];
+  char priv_line[IRCKEY_LINE_MAX];
+  char pem[1024];
+} secrets_t;
+
+static secrets_t *secrets_new(void) {
+  secrets_t *s = calloc(1, sizeof(*s));
+  if (s) (void)mlock(s, sizeof(*s));
+  return s;
+}
+
+static void secrets_free(secrets_t *s) {
+  if (!s) return;
+  OPENSSL_cleanse(s, sizeof(*s));
+  (void)munlock(s, sizeof(*s));
+  free(s);
+}
+
+/* Stage the full new key set and hard-link existing originals into a private
+ * directory before the first replacement. A failure restores every committed
+ * path; if restoration fails, keep the corresponding original for recovery.
+ * Returns 0 = failed (originals in place), 1 = done, 2 = done but a leftover in
+ * the staging directory (possibly the OLD plaintext key) could not be removed. */
+static int replace_key_files(const char *paths[3], const mode_t modes[3],
+                             const char *texts[3], secrets_t *s,
+                             int (*replace)(const char *, const char *)) {
+  char dir[PATH_CAP + 32], work[PATH_CAP + 64];
+  const char *slash = strrchr(paths[0], '/');
+  if (!slash) snprintf(dir, sizeof(dir), ".");
+  else if (slash == paths[0]) snprintf(dir, sizeof(dir), "/");
+  else snprintf(dir, sizeof(dir), "%.*s", (int)(slash - paths[0]), paths[0]);
+  int parent = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (parent < 0 || flock(parent, LOCK_EX) != 0) {
+    fprintf(stderr, "keygen: cannot lock %s: %s\n", dir, strerror(errno));
+    if (parent >= 0) close(parent);
+    return 0;
+  }
+  if (!read_key_line(paths[2], s->current_line, sizeof(s->current_line), true) ||
+      strcmp(s->original_line, s->current_line) != 0) {
+    fprintf(stderr, "keygen: %s changed while keygen was running; nothing was written, run it again\n",
+            paths[2]);
+    close(parent);
+    return 0;
+  }
+  snprintf(work, sizeof(work), "%s/.keygen-passwd.XXXXXX", dir);
+  if (!mkdtemp(work)) {
+    fprintf(stderr, "keygen: cannot stage keys in %s: %s\n", dir, strerror(errno));
+    close(parent);
+    return 0;
+  }
+  char staged[3][PATH_CAP + 80], backup[3][PATH_CAP + 80];
+  bool existed[3] = {false}, keep[3] = {false};
+  for (int i = 0; i < 3; i++) {
+    snprintf(staged[i], sizeof(staged[i]), "%s/new%d", work, i);
+    snprintf(backup[i], sizeof(backup[i]), "%s/old%d", work, i);
+  }
+  int committed = 0;
+  bool ok = false, dirty = false;
+  for (int i = 0; i < 3; i++)
+    if (!write_file(staged[i], modes[i], texts[i])) goto out;
+  for (int i = 0; i < 3; i++) {
+    struct stat st;
+    if (lstat(paths[i], &st) == 0) {
+      if (!S_ISREG(st.st_mode) && !S_ISLNK(st.st_mode)) {
+        errno = S_ISDIR(st.st_mode) ? EISDIR : EINVAL;
+      } else if (link(paths[i], backup[i]) == 0) {
+        existed[i] = true;
+        continue;
+      }
+    } else if (errno == ENOENT) {
+      continue;
+    }
+    fprintf(stderr, "keygen: cannot back up %s: %s\n", paths[i], strerror(errno));
+    goto out;
+  }
+  int stage_dir = open(work, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (stage_dir < 0 || fsync(stage_dir) != 0 || fsync(parent) != 0) {
+    fprintf(stderr, "keygen: cannot sync staged keys in %s: %s\n", dir, strerror(errno));
+    if (stage_dir >= 0) close(stage_dir);
+    goto out;
+  }
+  close(stage_dir);
+  for (; committed < 3; committed++) {
+    if (replace(staged[committed], paths[committed]) != 0) {
+      fprintf(stderr, "keygen: writing %s failed: %s\n", paths[committed], strerror(errno));
+      goto rollback;
+    }
+  }
+  if (fsync(parent) != 0) {
+    fprintf(stderr, "keygen: cannot sync %s: %s\n", dir, strerror(errno));
+    goto rollback;
+  }
+  ok = true;
+  goto out;
+
+rollback:
+  while (committed > 0) {
+    int i = --committed;
+    int result = existed[i] ? rename(backup[i], paths[i]) : unlink(paths[i]);
+    if (result != 0) {
+      fprintf(stderr, "keygen: rollback failed for %s: %s\n", paths[i], strerror(errno));
+      if (existed[i]) {
+        fprintf(stderr, "keygen: original retained at %s\n", backup[i]);
+        keep[i] = true;
+      }
+    }
+  }
+  if (fsync(parent) != 0)
+    fprintf(stderr, "keygen: cannot sync rollback in %s: %s\n", dir, strerror(errno));
+out:
+  for (int i = 0; i < 3; i++) {
+    if (unlink(staged[i]) != 0 && errno != ENOENT) {
+      fprintf(stderr, "keygen: cannot remove %s: %s\n", staged[i], strerror(errno));
+      dirty = true;
+    }
+    if (!keep[i] && unlink(backup[i]) != 0 && errno != ENOENT) {
+      fprintf(stderr, "keygen: cannot remove %s: %s\n", backup[i], strerror(errno));
+      dirty = true;
+    }
+  }
+  if (!keep[0] && !keep[1] && !keep[2] && rmdir(work) != 0) {
+    fprintf(stderr, "keygen: cannot remove %s: %s\n", work, strerror(errno));
+    dirty = true;
+  }
+  if (fsync(parent) != 0)
+    fprintf(stderr, "keygen: cannot sync %s: %s\n", dir, strerror(errno));
+  close(parent);
+  if (ok && dirty)
+    fprintf(stderr, "keygen: the new keys are in place, but %s may still hold the OLD "
+                    "private key; delete that directory\n", work);
+  return ok ? (dirty ? 2 : 1) : 0;
 }
 
 /* <dir> exists as a directory, or is created 0700 (one level). */
@@ -831,9 +960,30 @@ static bool ensure_dir(const char *dir) {
   return true;
 }
 
+/* <p> as one shell word: plain paths unchanged, else '...' with ' as '\'' . */
+static void shell_word(const char *p, char *out, size_t cap) {
+  if (strspn(p, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./-+:@%,=~") ==
+      strlen(p)) {
+    snprintf(out, cap, "%s", p);
+    return;
+  }
+  size_t o = 0;
+  out[o++] = '\'';
+  for (; *p && o + 5 < cap; p++) {
+    if (*p == '\'') {
+      memcpy(out + o, "'\\''", 4);
+      o += 4;
+    } else {
+      out[o++] = *p;
+    }
+  }
+  out[o++] = '\'';
+  out[o] = '\0';
+}
+
 /* The ssh/ssh-add lines keygen prints after writing an SSH key. */
 static void print_ssh_help(const char *key_path, const char *name, bool enc) {
-  char abs[PATH_MAX];
+  char abs[PATH_MAX], quoted[4 * PATH_MAX + 8];
   const char *p = realpath(key_path, abs) ? abs : key_path;
   printf("SSH console (any hub where '%s' is an admin) — add to ~/.ssh/config:\n", name);
   printf("  Host irchub-<hub>\n");
@@ -843,7 +993,8 @@ static void print_ssh_help(const char *key_path, const char *name, bool enc) {
   printf("      IdentityFile %s\n", p);
   printf("      IdentitiesOnly yes\n");
   printf("then: ssh irchub-<hub>\n");
-  if (enc) printf("Unlock it for an hour at a time with: ssh-add -t 1h %s\n", p);
+  shell_word(p, quoted, sizeof(quoted));
+  if (enc) printf("Unlock it for an hour at a time with: ssh-add -t 1h %s\n", quoted);
   printf("PuTTY: load %s in PuTTYgen and save it as a .ppk.\n", p);
 }
 
@@ -855,27 +1006,6 @@ static void print_fp(const unsigned char pub[64]) {
     snprintf(fp, sizeof(fp), "%02x%02x:%02x%02x:%02x%02x:%02x%02x", h[0], h[1],
              h[2], h[3], h[4], h[5], h[6], h[7]);
   printf("  fingerprint: %s\n", fp);
-}
-
-/* Secrets of one run, in one mlock'd block. */
-typedef struct {
-  unsigned char priv[64];
-  char pass[PASS_MAX + 1];
-  char priv_line[IRCKEY_LINE_MAX];
-  char pem[1024];
-} secrets_t;
-
-static secrets_t *secrets_new(void) {
-  secrets_t *s = calloc(1, sizeof(*s));
-  if (s) (void)mlock(s, sizeof(*s));
-  return s;
-}
-
-static void secrets_free(secrets_t *s) {
-  if (!s) return;
-  OPENSSL_cleanse(s, sizeof(*s));
-  (void)munlock(s, sizeof(*s));
-  free(s);
 }
 
 /* keygen --passwd <stamp_name.private.b64> */
@@ -908,7 +1038,7 @@ static int cmd_passwd(const char *path, const char *old_file, const pass_src_t *
   bool was_enc = false;
   int rc = 1;
   if (!s) goto out;
-  if (!load_private(path, old_file, s->priv, &was_enc)) goto out;
+  if (!load_private(path, old_file, s->priv, &was_enc, s->original_line)) goto out;
   if (!derive_pub(s->priv, pub)) {
     fprintf(stderr, "keygen: %s does not hold a valid key\n", path);
     goto out;
@@ -928,11 +1058,11 @@ static int cmd_passwd(const char *path, const char *old_file, const pass_src_t *
     fprintf(stderr, "keygen: could not build the keys\n");
     goto out;
   }
-  /* SSH pair first: if it fails, the IRC key is still the old one. */
-  if (!write_file(key_path, 0600, s->pem, true) ||
-      !write_file(kpub_path, 0644, pub_line, true) ||
-      !write_file(path, 0600, s->priv_line, true))
-    goto out;
+  const char *paths[] = {key_path, kpub_path, path};
+  const mode_t modes[] = {0600, 0644, 0600};
+  const char *texts[] = {s->pem, pub_line, s->priv_line};
+  int rk = replace_key_files(paths, modes, texts, s, rename);
+  if (rk == 0) goto out;
   printf("%s for '%s':\n", n ? (was_enc ? "Passphrase changed" : "Passphrase added")
                              : "Passphrase removed", name);
   printf("  irc key:  %s  (%s)\n", path, n ? "encrypted" : "NOT encrypted");
@@ -942,7 +1072,7 @@ static int cmd_passwd(const char *path, const char *old_file, const pass_src_t *
   printf("The public key is unchanged; nothing on the hubs or bots needs updating.\n");
   printf("Load the new file in your IRC client script (or /botlock + /botunlock).\n\n");
   print_ssh_help(key_path, name, n > 0);
-  rc = 0;
+  rc = rk == 2 ? 2 : 0; /* 2: changed, but an old key copy could not be removed */
 out:
   secrets_free(s);
   return rc;
@@ -1071,14 +1201,15 @@ int main(int argc, char *argv[]) {
     fprintf(stderr, "keygen: key generation failed\n");
     goto out;
   }
-  if (!write_file(priv_path, 0600, s->priv_line, false)) goto out;
+  if (!write_file(priv_path, 0600, s->priv_line)) goto out;
   wrote++;
-  if (!write_file(pub_path, 0644, pub_b64, false)) goto out;
+  if (!write_file(pub_path, 0644, pub_b64)) goto out;
   wrote++;
-  if (!write_file(key_path, 0600, s->pem, false)) goto out;
+  if (!write_file(key_path, 0600, s->pem)) goto out;
   wrote++;
-  if (!write_file(kpub_path, 0644, ssh_pub_line, false)) goto out;
+  if (!write_file(kpub_path, 0644, ssh_pub_line)) goto out;
   wrote++;
+  if (!sync_dir(dir ? dir : ".")) goto out; /* the names must survive a crash too */
 
   printf("Generated Curve25519 keypair (keygen v%s) for '%s':\n", KEYGEN_VERSION, name);
   printf("  private: %s  (0600, %s)\n", priv_path,

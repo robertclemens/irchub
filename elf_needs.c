@@ -15,7 +15,7 @@
 
 #define EN_DIRS_MAX     64
 #define EN_DIR_MAX      255
-#define EN_CONF_FILES   32
+#define EN_CONF_FILES   128
 #define EN_FILE_MAX     (256L * 1024 * 1024) /* a library larger than this is not read */
 #define EN_SECT_MAX     4096                 /* section headers                         */
 #define EN_TABLE_MAX    (4L * 1024 * 1024)   /* verdef section bytes; names are read one
@@ -39,6 +39,33 @@ static void en_dir_add(en_dirs_t *ds, const char *p, size_t len) {
   ds->n++;
 }
 
+/* Strict UTF-8, matching Rust's from_utf8 (and rejecting embedded NUL). */
+static bool en_conf_valid(const char *line, size_t len) {
+  const unsigned char *p = (const unsigned char *)line;
+  for (size_t i = 0; i < len;) {
+    unsigned char c = p[i++];
+    if (c == 0) return false;
+    if (c < 0x80) continue;
+    size_t n;
+    unsigned char lo = 0x80, hi = 0xbf;
+    if (c >= 0xc2 && c <= 0xdf) n = 1;
+    else if (c >= 0xe0 && c <= 0xef) {
+      n = 2;
+      if (c == 0xe0) lo = 0xa0;
+      if (c == 0xed) hi = 0x9f;
+    } else if (c >= 0xf0 && c <= 0xf4) {
+      n = 3;
+      if (c == 0xf0) lo = 0x90;
+      if (c == 0xf4) hi = 0x8f;
+    } else return false;
+    if (n > len - i || p[i] < lo || p[i] > hi) return false;
+    i++;
+    for (size_t j = 1; j < n; j++, i++)
+      if (p[i] < 0x80 || p[i] > 0xbf) return false;
+  }
+  return true;
+}
+
 /* One ld.so.conf file: a directory per line, "include <glob>" one level down
  * (a relative glob is taken from this file's directory). */
 static void en_conf_read(en_dirs_t *ds, const char *path, int depth, int *files) {
@@ -47,7 +74,17 @@ static void en_conf_read(en_dirs_t *ds, const char *path, int depth, int *files)
   FILE *f = fopen(path, "r");
   if (!f) return;
   char line[512];
-  while (fgets(line, sizeof(line), f)) {
+  for (;;) {
+    size_t len = 0;
+    int c;
+    /* Count the newline toward the 511-byte limit; drain any excess. */
+    while ((c = fgetc(f)) != EOF) {
+      if (len < sizeof(line)) line[len++] = (char)c;
+      if (c == '\n') break;
+    }
+    if (c == EOF && (ferror(f) || len == 0)) break;
+    if (len >= sizeof(line) || !en_conf_valid(line, len)) continue;
+    line[len] = '\0';
     char *h = strchr(line, '#');
     if (h) *h = '\0';
     char *p = line;
@@ -242,8 +279,8 @@ int en_verdefs(const char *path, char names[][EN_NAME_MAX + 1], int max) {
       char nm[EN_NAME_MAX + 2];
       uint64_t take = strsize - name < sizeof(nm) - 1 ? strsize - name : sizeof(nm) - 1;
       if (!en_pread(fd, nm, (size_t)take, stroff + name, fsize)) goto out;
-      nm[take] = '\0';
-      size_t nl = strlen(nm);
+      const char *nul = memchr(nm, '\0', (size_t)take);
+      size_t nl = nul ? (size_t)(nul - nm) : 0;
       if (!(flags & VER_FLG_BASE) && nl > 0 && nl <= EN_NAME_MAX && n < max) {
         memcpy(names[n], nm, nl + 1);
         n++;

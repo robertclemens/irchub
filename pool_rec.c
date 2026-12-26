@@ -93,6 +93,17 @@ bool pool_host_ok(const char *s) {
   return alnum;
 }
 
+bool pool_host_dialable(const char *s) {
+  if (!pool_host_ok(s)) return false;
+  size_t n = strlen(s);
+  if (s[0] != '[') return true;
+  char lit[POOL_HOST_MAX + 1];
+  memcpy(lit, s + 1, n - 2);
+  lit[n - 2] = '\0';
+  struct in6_addr a;
+  return inet_pton(AF_INET6, lit, &a) == 1;
+}
+
 bool pool_net_name_ok(const char *s) {
   size_t n = s ? strlen(s) : 0;
   if (n == 0 || n > POOL_NET_NAME_MAX) return false;
@@ -278,6 +289,121 @@ bool pool_hostport_parse(const char *in, char *host, size_t hcap, int *port) {
   return pool_host_ok(host);
 }
 
+/* ---- J| (2.5.7) ---------------------------------------------------------- */
+
+static bool uuid_shape(const char *s, size_t n);
+bool pool_uuid_shape(const char *s) { return s && uuid_shape(s, strlen(s)); }
+
+const char *pool_tls_mode_name(pool_tlsmode_t m) {
+  return m == POOL_TLS_VERIFY ? "verify" : m == POOL_TLS_NOVERIFY ? "noverify" : "off";
+}
+
+bool pool_tls_mode_parse(const char *s, pool_tlsmode_t *out) {
+  pool_tlsmode_t v;
+  if (!s) return false;
+  if (strcmp(s, "verify") == 0) v = POOL_TLS_VERIFY;
+  else if (strcmp(s, "noverify") == 0) v = POOL_TLS_NOVERIFY;
+  else if (strcmp(s, "off") == 0) v = POOL_TLS_OFF;
+  else return false;
+  if (out) *out = v;
+  return true;
+}
+
+bool pool_tls_parse(const char *value, pool_tls_t *out) {
+  char buf[POOL_J_LINE_MAX];
+  char *f[POOL_FIELDS_MAX];
+  pool_tls_t t;
+  if (!value || !split_fields(value, 4, buf, sizeof(buf), f)) return false;
+  if (!pool_uuid_shape(f[0]) || !pool_tls_mode_parse(f[1], &t.mode) || !op_parse(f[3], &t.deleted))
+    return false;
+  if (strcmp(f[2], "admin") == 0) t.by_auto = false;
+  else if (strcmp(f[2], "auto") == 0) t.by_auto = true;
+  else return false;
+  if (out) {
+    memcpy(t.uuid, f[0], POOL_UUID_LEN + 1);
+    *out = t;
+  }
+  return true;
+}
+
+int pool_tls_format(const pool_tls_t *t, char *buf, size_t cap) {
+  int w = usnprintf(buf, cap, "%s|%s|%s|%s", t->uuid, pool_tls_mode_name(t->mode),
+                    t->by_auto ? "auto" : "admin", t->deleted ? "del" : "add");
+  if (w < 0 || (size_t)w >= cap || !pool_tls_parse(buf, NULL)) return -1;
+  return w;
+}
+
+bool pool_tls_kind_ok(const char *kind) {
+  return kind && (strcmp(kind, "tlsok") == 0 || strcmp(kind, "tlsbad") == 0 ||
+                  strcmp(kind, "tlsnoca") == 0 || strcmp(kind, "tlserr") == 0 ||
+                  strcmp(kind, "tlsneeds") == 0);
+}
+
+size_t pool_tls_clean(const char *in, char *out, size_t cap) {
+  size_t o = 0;
+  if (!out || cap == 0) return 0;
+  for (; in && *in && o + 1 < cap; in++) {
+    unsigned char c = (unsigned char)*in;
+    out[o++] = (c == '|' || c == ',') ? ' ' : (c < 0x20 || c >= 0x7f) ? '?' : (char)c;
+  }
+  out[o] = '\0';
+  return o;
+}
+
+static bool name_char(unsigned char c) {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' ||
+         c == '*' || c == '_' || c == ':' || c == '-';
+}
+
+size_t pool_tls_clean_names(const char *in, char *out, size_t cap) {
+  size_t o = 0;
+  if (!out || cap == 0) return 0;
+  out[0] = '\0';
+  const size_t limit = cap - 1 < POOL_TLS_NAMES_MAX ? cap - 1 : POOL_TLS_NAMES_MAX;
+  for (const char *p = in; p && *p;) {
+    while (*p && !name_char((unsigned char)*p)) p++;
+    const char *e = p;
+    while (*e && name_char((unsigned char)*e)) e++;
+    size_t n = (size_t)(e - p);
+    if (n == 0) break;
+    if (n > POOL_TLS_NAME_MAX) n = POOL_TLS_NAME_MAX;
+    size_t need = n + (o ? 1 : 0);
+    if (o + need > limit) break;
+    if (o) out[o++] = ' ';
+    memcpy(out + o, p, n);
+    o += n;
+    p = e;
+  }
+  out[o] = '\0';
+  return o;
+}
+
+int pool_tls_detail_format(const char *reason, const char *names, char *out, size_t cap) {
+  char r[POOL_TLS_REASON_MAX + 1], n[POOL_TLS_NAMES_MAX + 1];
+  pool_tls_clean(reason ? reason : "", r, sizeof(r));
+  pool_tls_clean_names(names ? names : "", n, sizeof(n));
+  int w = n[0] ? usnprintf(out, cap, "%s; names: %s", r, n) : usnprintf(out, cap, "%s", r);
+  return (w < 0 || (size_t)w >= cap) ? -1 : w;
+}
+
+void pool_tls_detail_parse(const char *detail, char *reason, size_t rcap, char *names,
+                           size_t ncap) {
+  char d[POOL_TLS_DETAIL_MAX + 1];
+  pool_tls_clean(detail ? detail : "", d, sizeof(d));
+  char *sep = strstr(d, "; names: ");
+  if (sep) *sep = '\0';
+  if (reason && rcap) {
+    char r[POOL_TLS_REASON_MAX + 1];
+    pool_tls_clean(d, r, sizeof(r));
+    usnprintf(reason, rcap, "%s", r);
+  }
+  if (names && ncap) {
+    char n[POOL_TLS_NAMES_MAX + 1];
+    pool_tls_clean_names(sep ? sep + 9 : "", n, sizeof(n));
+    usnprintf(names, ncap, "%s", n);
+  }
+}
+
 /* ---- R| ------------------------------------------------------------------ */
 
 static unsigned int fnv32(const char *s, size_t n) {
@@ -360,7 +486,7 @@ bool pool_order_parse(const char *value, pool_order_t *out) {
     p = c + 1;
     if (!*p) return false; /* trailing ',' */
   }
-  /* n = 0: unplaced (2.5.5), no server under maxperhost */
+  /* n = 0: no current candidates; U distinguishes placement */
   char body[POOL_R_LINE_MAX];
   int bl = order_body(&o, body, sizeof(body));
   if (bl < 0 || fnv32(body, (size_t)bl) != gen) return false;

@@ -9,6 +9,7 @@
 #include "utf8_cut.h"
 #include "hub_addr.h"
 #include <ctype.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <strings.h>
 
@@ -61,23 +62,27 @@ static char *clean_dup(const char *s, size_t n) {
   return out;
 }
 
-static void rec_add(crec_t *r, char *k, char *v) {
-  if (!k || !v) { free(k); free(v); return; }   /* FM1-3: out of memory: skip the pair */
+/* false (nothing stored) when any copy or growth failed: the parse then ends
+ * in the out-of-memory reply, so no record ever holds a NULL. */
+static bool rec_add(crec_t *r, char *k, char *v) {
+  if (!k || !v) { free(k); free(v); return false; }
   char **nk = realloc(r->k, sizeof(char *) * (size_t)(r->n + 1));
-  if (!nk) { free(k); free(v); return; }
+  if (!nk) { free(k); free(v); return false; }
   r->k = nk;
   char **nv = realloc(r->v, sizeof(char *) * (size_t)(r->n + 1));
-  if (!nv) { free(k); free(v); return; }
+  if (!nv) { free(k); free(v); return false; }
   r->v = nv;
   r->k[r->n] = k;
   r->v[r->n] = v;
   r->n++;
+  return true;
 }
 
 /* One "type|k=v|k=v" line; `kv` false keeps the fields positional (the
  * tree rows), stored as keys "0", "1", …. */
-static void parse_rec(const char *s, size_t n, crec_t *r, bool kv) {
+static bool parse_rec(const char *s, size_t n, crec_t *r, bool kv) {
   memset(r, 0, sizeof(*r));
+  bool good = true;
   r->line = clean_dup(s, n);
   size_t i = 0, start = 0;
   int field = 0;
@@ -89,18 +94,36 @@ static void parse_rec(const char *s, size_t n, crec_t *r, bool kv) {
       r->type = clean_dup(f, fl);
     } else if (kv) {
       const char *eq = memchr(f, '=', fl);
-      if (eq) rec_add(r, clean_dup(f, (size_t)(eq - f)), unescape_clean(eq + 1, fl - (size_t)(eq - f) - 1));
-      else rec_add(r, clean_dup(f, fl), dupn("", 0));
+      if (eq) good &= rec_add(r, clean_dup(f, (size_t)(eq - f)), unescape_clean(eq + 1, fl - (size_t)(eq - f) - 1));
+      else good &= rec_add(r, clean_dup(f, fl), dupn("", 0));
     } else {
       char key[12];
       usnprintf(key, sizeof(key), "%d", field - 1);
-      rec_add(r, dupn(key, strlen(key)), clean_dup(f, fl));
+      good &= rec_add(r, dupn(key, strlen(key)), clean_dup(f, fl));
     }
     field++;
     if (i >= n) break;
     start = i + 1;
   }
-  if (!r->type) r->type = dupn("", 0);
+  return good && r->line && r->type;
+}
+
+/* Out of memory while parsing: whatever was built is freed and the reply is
+ * the one error "internal.oom" (static strings, never freed: `oom`). */
+static void creply_oom(creply_t *out) {
+  static char kmsg[] = "msg", vmsg[] = "out of memory", code[] = "internal.oom", type[] = "err",
+              line[] = "err|internal.oom|msg=out of memory";
+  static char *k[] = {kmsg}, *v[] = {vmsg};
+  creply_free(out);
+  memset(out, 0, sizeof(*out));
+  out->oom = true;
+  out->err = true;
+  out->code = code;
+  out->res.k = k;
+  out->res.v = v;
+  out->res.n = 1;
+  out->res.type = type;
+  out->res.line = line;
 }
 
 void creply_parse(const char *text, size_t len, creply_t *out) {
@@ -117,31 +140,34 @@ void creply_parse(const char *text, size_t len, creply_t *out) {
       first = false;
       if ((n >= 3 && memcmp(text + i, "ok|", 3) == 0) ||
           (n >= 4 && memcmp(text + i, "err|", 4) == 0)) {
-        parse_rec(text + i, n, &out->res, true);
+        if (!parse_rec(text + i, n, &out->res, true)) { creply_oom(out); return; }
         out->ok = out->res.type[0] == 'o';
         out->err = !out->ok;
         /* the code is the first field after the type: it was parsed as a
          * key without '=' */
         if (out->res.n > 0 && out->res.v[0][0] == '\0') {
+          char *e = dupn("", 0);
+          if (!e) { creply_oom(out); return; }
           out->code = out->res.k[0];
-          out->res.k[0] = dupn("", 0);
+          out->res.k[0] = e;
         }
-        if (!out->code) out->code = dupn("", 0);
+        if (!out->code && !(out->code = dupn("", 0))) { creply_oom(out); return; }
         rows = !strcmp(out->code, "network.tree");
         i = j + 1;
         continue;
       }
-      out->code = dupn("", 0);
+      if (!(out->code = dupn("", 0))) { creply_oom(out); return; }
     }
     crec_t *nr = realloc(out->r, sizeof(crec_t) * (size_t)(out->n + 1));
-    if (!nr) break;
+    if (!nr) { creply_oom(out); return; }
     out->r = nr;
-    parse_rec(text + i, n, &out->r[out->n], !rows);
-    out->n++;
+    bool good = parse_rec(text + i, n, &out->r[out->n], !rows);
+    out->n++;   /* counted first: a half-built record is freed with the rest */
+    if (!good) { creply_oom(out); return; }
     i = j + 1;
   }
-  if (!out->code) out->code = dupn("", 0);
-  if (!out->res.type) out->res.type = dupn("", 0);
+  if (!out->code && !(out->code = dupn("", 0))) { creply_oom(out); return; }
+  if (!out->res.type && !(out->res.type = dupn("", 0))) { creply_oom(out); return; }
 }
 
 static void rec_free(crec_t *r) {
@@ -157,6 +183,10 @@ static void rec_free(crec_t *r) {
 }
 
 void creply_free(creply_t *rep) {
+  if (rep->oom) {   /* the static error reply */
+    memset(rep, 0, sizeof(*rep));
+    return;
+  }
   rec_free(&rep->res);
   for (int i = 0; i < rep->n; i++) rec_free(&rep->r[i]);
   free(rep->r);
@@ -232,12 +262,18 @@ typedef struct {
   int    w;      /* display cells */
 } sb_t;
 
+/* What a builder reads as when its first growth failed: never NULL to a reader. */
+static char sb_empty[1] = "";
+
 static void sb_addn(sb_t *b, const char *s, size_t n) {
   if (b->len + n + 1 > b->cap) {
     size_t cap = b->cap ? b->cap : 128;
     while (cap < b->len + n + 1) cap *= 2;
-    char *np = realloc(b->p, cap);
-    if (!np) return;
+    char *np = realloc(b->p == sb_empty ? NULL : b->p, cap);
+    if (!np) {
+      if (!b->p) b->p = sb_empty;
+      return;
+    }
     b->p = np;
     b->cap = cap;
   }
@@ -302,7 +338,7 @@ static void sb_emit(sb_t *b, flines_t *out, int role) {
 }
 
 static void sb_free(sb_t *b) {
-  free(b->p);
+  if (b->p != sb_empty) free(b->p);
   memset(b, 0, sizeof(*b));
 }
 
@@ -457,7 +493,7 @@ static void fmt_bytes_wide(traffic_count_t n, char *out, size_t cap) {
     unsigned long long v = (unsigned long long)(n / d * 100 + ((n % d) * 100 + d / 2) / d);
     usnprintf(out, cap, "%llu.%02llu %s", v / 100, v % 100, U[u]);
   } else {
-    unsigned long long v = n / d * 10 + ((n % d) * 10 + d / 2) / d;
+    unsigned long long v = (unsigned long long)(n / d * 10 + ((n % d) * 10 + d / 2) / d);
     usnprintf(out, cap, "%llu.%llu %s", v / 10, v % 10, U[u]);
   }
 }
@@ -860,7 +896,7 @@ static void tbl_render(const fmt_ctx_t *ctx, flines_t *out, const tbl_t *t) {
         sb_add(&b, " ");
       }
       sb_add(&b, cells[t->title]);
-      fmt_title(ctx, out, b.p, t->right[r]);
+      fmt_title(ctx, out, b.p ? b.p : "", t->right[r]);
       sb_reset(&b);
       for (int c = 0; c < t->nc; c++) {
         if (c == t->badge || c == t->title) continue;
@@ -990,6 +1026,7 @@ static void render_bot_list(const fmt_ctx_t *ctx, const creply_t *rep, flines_t 
   fmt_title(ctx, out, "Bots", right);
   int n = 0;
   sortrow_t *v = collect(rep, "bot", "nick", "online", &n);
+  if (!v) return;   /* out of memory is not "no bots" */
   if (!n) {
     empty_note(out, "no bots registered", "bot add <nick> <uuid> <key>");
     free(v);
@@ -1004,8 +1041,8 @@ static void render_bot_list(const fmt_ctx_t *ctx, const creply_t *rep, flines_t 
   tbl_init(&t, cols, 12, 0, 1, 1);
   int here = 0, via = 0;
   /* version and code-base breakdowns, in first-seen order then sorted */
-  const char *vers[64];
-  int vcnt[64], nv = 0, cc = 0, crs = 0;
+  const char *vers[MAX_BOTS];   /* one per bot at most */
+  int vcnt[MAX_BOTS], nv = 0, cc = 0, crs = 0;
   for (int i = 0; i < n; i++) {
     const crec_t *r = v[i].r;
     bool on = rvb(r, "online");
@@ -1027,7 +1064,7 @@ static void render_bot_list(const fmt_ctx_t *ctx, const creply_t *rep, flines_t 
       if (ver) {
         int k = 0;
         while (k < nv && strcmp(vers[k], ver)) k++;
-        if (k == nv && nv < 64) {
+        if (k == nv && nv < MAX_BOTS) {
           vers[nv] = ver;
           vcnt[nv++] = 0;
         }
@@ -1209,6 +1246,7 @@ static void render_bot_summary(const fmt_ctx_t *ctx, const creply_t *rep, flines
   fmt_title(ctx, out, "Bots", right);
   int n = 0;
   sortrow_t *v = collect(rep, "bot", "nick", NULL, &n);
+  if (!v) return;
   if (!n) {
     empty_note(out, "no bots registered", "bot add <nick> <uuid> <key>");
     free(v);
@@ -1293,7 +1331,8 @@ static void render_flood_list(const fmt_ctx_t *ctx, const creply_t *rep, flines_
   usnprintf(right, sizeof(right), "%d live", t.nr);
   fmt_title(ctx, out, "Bot flood ignores", right);
   if (!t.nr) {
-    empty_note(out, "no bot holds an ignore now", NULL);
+    empty_note(out, rvs(&rep->res, "bot") ? "that bot holds no ignore now" : "no bot holds an ignore now",
+               NULL);
     tbl_free(&t);
     return;
   }
@@ -1309,6 +1348,11 @@ static void render_flood_clear(const fmt_ctx_t *ctx, const creply_t *rep, flines
   char subj[200], e[200];
   usnprintf(subj, sizeof(subj), "%s  %s", rvs(r, "nick") ? rv(r, "nick") : "?",
             rvs(r, "uuid") ? rv(r, "uuid") : "?");
+  if (!rvb(r, "here") && !rvi(r, "hubs", 0)) {
+    line(out, RL_WARN, " %s Flood clear not sent   %s", GL(G_WARN), subj);
+    warn(ctx, out, "it is not on this hub and no other hub could be asked: nothing was sent");
+    return;
+  }
   fmt_ok(ctx, "Flood clear sent", subj, out);
   const char *src = rvs(r, "source") ? rv(r, "source") : "?";
   long long hubs = rvi(r, "hubs", 0);
@@ -1319,11 +1363,9 @@ static void render_flood_clear(const fmt_ctx_t *ctx, const creply_t *rep, flines
   effect(ctx, out, e);
   if (rvb(r, "here"))
     usnprintf(e, sizeof(e), "it is connected to this hub: it drops them now and reports back");
-  else if (hubs)
+  else
     usnprintf(e, sizeof(e), "it is not on this hub: %lld other hub%s asked to pass it on", hubs,
               hubs == 1 ? "" : "s");
-  else
-    usnprintf(e, sizeof(e), "no other hub is linked now: nothing was sent");
   effect(ctx, out, e);
 }
 
@@ -1377,8 +1419,9 @@ static void render_peer_refs(const fmt_ctx_t *ctx, const creply_t *rep, flines_t
   fmt_title(ctx, out, title, v);
   const int L = 12;
   fmt_card_line(ctx, out, L, "uuid", rvs(t, "uuid") ? rv(t, "uuid") : GL(G_DASH), RL_NORMAL);
-  addr_of(t, v, sizeof(v));
-  fmt_card_line(ctx, out, L, "address", v, RL_NORMAL);
+  char ad[HUB_HOSTPORT_MAX];   /* a 253-byte name and its port do not fit v */
+  addr_of(t, ad, sizeof(ad));
+  fmt_card_line(ctx, out, L, "address", ad, RL_NORMAL);
   fmt_card_line(ctx, out, L, "fingerprint", rvs(t, "fp") ? rv(t, "fp") : "(no key)", RL_NORMAL);
 
   int hrefs = 0, hunrep = 0, brefs = 0, bunrep = 0;
@@ -1427,7 +1470,7 @@ static void render_peer_refs(const fmt_ctx_t *ctx, const creply_t *rep, flines_t
     for (int i = 0; i < rep->n; i++)
       if (!strcmp(rep->r[i].type, "hubunrep"))
         sb_addf(&s, "%s%s", s.len ? ", " : "", rv(&rep->r[i], "name") ? rv(&rep->r[i], "name") : "?");
-    line(out, RL_DIM, "  not reported: %s (their links never reached this hub)", s.p);
+    line(out, RL_DIM, "  not reported: %s (their links never reached this hub)", s.p ? s.p : "");
     sb_free(&s);
   }
 
@@ -1493,7 +1536,7 @@ static void render_peer_refs(const fmt_ctx_t *ctx, const creply_t *rep, flines_t
               rvs(r, "nick") ? rv(r, "nick") : rv(r, "uuid") ? rv(r, "uuid") : "?");
     }
     line(out, RL_DIM, "  not reported: %s (no hub list from them: an older build, or not "
-         "connected since)", s.p);
+         "connected since)", s.p ? s.p : "");
     sb_free(&s);
   }
   for (int i = 0; i < rep->n; i++) {
@@ -1520,7 +1563,7 @@ static void render_peer_refs(const fmt_ctx_t *ctx, const creply_t *rep, flines_t
         p = e ? e + 1 : p + n;
       }
       line(out, RL_WARN, "  %s %s is on %s now: after its -hub it moves to %s.", GL(G_WARN), nk, tn,
-           o.p);
+           o.p ? o.p : "");
       sb_free(&o);
     }
   }
@@ -1593,7 +1636,7 @@ static int mesh_nodes(const creply_t *rep, mnode_t nodes[64]) {
  * links of their own (their side of the picture is missing).  Returns the
  * number of parts the up links leave (1 = whole). */
 static int mesh_topology(const creply_t *rep, char *layout, size_t lcap, char *split,
-                         size_t scap, char *partial, size_t pcap) {
+                         size_t scap, char *partial, size_t pcap, int *down) {
   mnode_t nodes[64];
   int nn = mesh_nodes(rep, nodes);
   layout[0] = split[0] = partial[0] = '\0';
@@ -1616,6 +1659,10 @@ static int mesh_topology(const creply_t *rep, char *layout, size_t lcap, char *s
       if (conf[a][b]) deg[a]++;
   for (int a = 0; a < nn; a++) edges += deg[a];
   edges /= 2;
+  /* configured links no end reports up (the matrix shows them down) */
+  *down = 0;
+  for (int a = 0; a < nn; a++)
+    for (int b = a + 1; b < nn; b++) *down += conf[a][b] && !up[a][b];
   /* connected as configured? (and the parts of the up links) */
   int comp[64], parts = 0, cparts = 0;
   for (int pass = 0; pass < 2; pass++) {
@@ -1668,16 +1715,23 @@ static int mesh_topology(const creply_t *rep, char *layout, size_t lcap, char *s
   else
     usnprintf(layout, lcap, "partial mesh of %d hubs", nn);
   size_t o = 0;
-  int miss = 0;
+  int miss = 0, listed = 0;
   for (int a = 0; a < nn; a++) {
     if (reported[a]) continue;
     if (miss < 2) {
+      /* a name that does not fit whole (5 bytes stay free for " +64") is
+       * left out and counted in the suffix, never cut */
       int w = usnprintf(partial + o, pcap - o, "%s%s", miss ? ", " : "", nodes[a].name);
-      if (w > 0 && (size_t)w < pcap - o) o += (size_t)w;
+      if (w > 0 && (size_t)w + 5 <= pcap - o) {
+        o += (size_t)w;
+        listed++;
+      } else {
+        partial[o] = '\0';
+      }
     }
     miss++;
   }
-  if (miss > 2) usnprintf(partial + o, pcap - o, " +%d", miss - 2);
+  if (miss > listed) usnprintf(partial + o, pcap - o, " +%d", miss - listed);
   if (parts > 1) {
     /* FM1-5: the first hub that does not fit ends the list, and " +N" says
      * how many were left out -- never a cut name, never a skipped middle.
@@ -1794,14 +1848,20 @@ static void render_mesh(const fmt_ctx_t *ctx, const creply_t *rep, flines_t *out
    * its name); the short heads only when the terminal is too narrow. */
   int fw = nw + 2 > 6 ? nw + 2 : 6;
   bool full = 3 + nw + 2 + fw * nn <= ctx->width;
-  int cw = full ? fw : 6;
+  /* a short head can be wider than 5 cells (CJK): its column grows to fit */
+  int cw[64], tot = 0;
+  for (int i = 0; i < nn; i++) {
+    int hw = console_str_width(nodes[i].shrt) + 1;
+    cw[i] = full ? fw : hw > 6 ? hw : 6;
+    tot += cw[i];
+  }
   sb_t b = {0};
-  if (3 + nw + 2 + cw * nn <= ctx->width) {
+  if (3 + nw + 2 + tot <= ctx->width) {
     sb_pad(&b, 3 + nw + 2);
     for (int i = 0; i < nn; i++) {
       int x = b.w;
       sb_add(&b, full ? nodes[i].name : nodes[i].shrt);
-      sb_pad(&b, x + cw);
+      sb_pad(&b, x + cw[i]);
     }
     sb_emit(&b, out, RL_HEAD);
     for (int a = 0; a < nn; a++) {
@@ -1814,7 +1874,7 @@ static void render_mesh(const fmt_ctx_t *ctx, const creply_t *rep, flines_t *out
         sb_pad(&b, x + (full && w > 0 ? (w - 1) / 2 : 2));
         sb_add(&b, a == c ? GL(G_DOT) : cell[a][c] == 1 ? GL(G_ON)
                    : cell[a][c] == 2 ? GL(G_ERR) : GL(G_UNKNOWN));
-        sb_pad(&b, x + cw);
+        sb_pad(&b, x + cw[c]);
       }
       sb_emit(&b, out, RL_NORMAL);
     }
@@ -1904,9 +1964,13 @@ static void render_peer_list(const fmt_ctx_t *ctx, const creply_t *rep, flines_t
   int issues = 0;
   for (int i = 0; i < rep->n; i++) issues += !strcmp(rep->r[i].type, "issue");
   char layout[96], split[256], partial[96];
+  int down;
   int parts = mesh_topology(rep, layout, sizeof(layout), split, sizeof(split), partial,
-                            sizeof(partial));
+                            sizeof(partial), &down);
   if (parts > 1) issues++;
+  /* a direct outage is an issue record already; one between other hubs is not */
+  bool far_down = !issues && down > 0;
+  if (far_down) issues++;
   flines_add(out, RL_NORMAL, "");
   if (!issues) {
     char h[192];
@@ -1922,6 +1986,9 @@ static void render_peer_list(const fmt_ctx_t *ctx, const creply_t *rep, flines_t
            GL(G_DOT), layout);
   fmt_title(ctx, out, "Health", h);
   if (parts > 1) line(out, RL_WARN, "  %s %s", GL(G_WARN), split);
+  if (far_down)
+    line(out, RL_WARN, "  %s %d configured link%s down between other hubs %s see the matrix above",
+         GL(G_WARN), down, down == 1 ? " is" : "s are", GL(G_DASH));
   if (partial[0]) line(out, RL_DIM, "  partial view: %s reported no links yet", partial);
   for (int i = 0; i < rep->n; i++) {
     const crec_t *r = &rep->r[i];
@@ -1938,6 +2005,11 @@ static void render_peer_list(const fmt_ctx_t *ctx, const creply_t *rep, flines_t
         line(out, RL_WARN, "  %s %s is down %s no link from this hub since it started", GL(G_WARN),
              peer_name(r), GL(G_DASH));
       }
+    } else if (!strcmp(kind, "clock_skew")) {
+      long long ms = rvi(r, "skew_ms", 0), as = ms < 0 ? -ms : ms;
+      line(out, RL_WARN, "  %s %s's clock is %lld s %s this hub's %s check the host clock of the "
+           "one that is wrong", GL(G_WARN), peer_name(r), as / 1000, ms > 0 ? "ahead of" : "behind",
+           GL(G_DASH));
     } else if (!strcmp(kind, "unknown_hub")) {
       line(out, RL_WARN, "  %s %s links to %s, which this hub has not configured", GL(G_WARN),
            rvs(r, "via_name") ? rv(r, "via_name") : rv(r, "via") ? rv(r, "via") : "?",
@@ -1975,7 +2047,7 @@ static void render_peer_show(const fmt_ctx_t *ctx, const creply_t *rep, flines_t
       sb_t q = {0};
       for (const char *p = res; *p; p++) sb_add(&q, *p == ',' ? ", " : (char[2]){*p, 0});
       fmt_when(rvi(r, "resolved_at", 0), ctx->now, w, sizeof(w));
-      usnprintf(v, sizeof(v), "%s %s %s", q.p, GL(G_DOT), w);
+      usnprintf(v, sizeof(v), "%s %s %s", q.p ? q.p : "", GL(G_DOT), w);
       sb_free(&q);
       fmt_card_line(ctx, out, L, "resolved", v, RL_NORMAL);
     }
@@ -2026,6 +2098,16 @@ static void render_peer_show(const fmt_ctx_t *ctx, const creply_t *rep, flines_t
   }
   fmt_card_line(ctx, out, L, "link", s.p, rvb(r, "up") ? RL_NORMAL : RL_WARN);
   sb_reset(&s);
+  if (rv(r, "skew_ms")) { /* 2.5.7: its clock against this hub's */
+    long long ms = rvi(r, "skew_ms", 0), as = ms < 0 ? -ms : ms;
+    usnprintf(v, sizeof(v), "%s%lld.%lld s %s", ms < 0 ? "-" : "+", as / 1000, (as % 1000) / 100,
+              as < 1000 ? "in step" : ms > 0 ? "ahead of this hub" : "behind this hub");
+    if (rvb(r, "skew_warn")) {
+      size_t vl = strlen(v);
+      usnprintf(v + vl, sizeof(v) - vl, " %s warning above 30 s, clears below 20 s", GL(G_DOT));
+    }
+    fmt_card_line(ctx, out, L, "clock", v, rvb(r, "skew_warn") ? RL_WARN : RL_NORMAL);
+  }
   if (rv(r, "bots")) {
     sb_addf(&s, "%lld", rvi(r, "bots", 0));
     const char *bots_list = rvs(r, "bots_list");
@@ -2050,7 +2132,7 @@ static void render_peer_show(const fmt_ctx_t *ctx, const creply_t *rep, flines_t
   static const char *const known[] = {"n", "uuid", "name", "ip", "port", "remote_ip", "up",
                                       "since", "base", "ver", "started", "bots", "fp",
                                       "bots_list", "gossip", "key", "net_id", "net_state",
-                                      "named", "resolved", "resolved_at", "resolve_err",
+                                      "skew_ms", "skew_warn", "named", "resolved", "resolved_at", "resolve_err",
                                       "resolve_err_at", NULL};
   unknown_keys(ctx, out, r, known, L);
 }
@@ -2139,7 +2221,18 @@ static void render_hub_show(const fmt_ctx_t *ctx, const crec_t *h, flines_t *out
   usnprintf(v, sizeof(v), "hubs: hub add %s <key>   %s   bots: +hub host:port <key>",
            GL(G_ELL), GL(G_DOT));
   fmt_card_line(ctx, out, L, "give to", v, RL_DIM);
-  static const char *const known[] = {"name", "uuid", "ver", "base", "started", "bind_ip", "bind_ip6", "pending_bind_ip6", "port",
+  /* 2.5.7: standing warnings, only while true */
+  if (!rvb(h, "opt_h"))
+    fmt_card_line(ctx, out, L, "warning",
+                  "option h is off: any single bot can create admins, opers, usermasks and "
+                  "channels for the whole network (option set h)", RL_WARN);
+  if (rv(h, "clock_off_ms")) {
+    long long ms = rvi(h, "clock_off_ms", 0), sec = (ms < 0 ? -ms : ms) / 1000;
+    usnprintf(v, sizeof(v), "this hub's clock is about %lld s %s most linked hubs: console changes "
+              "are refused until it is fixed (hub stats)", sec, ms > 0 ? "ahead of" : "behind");
+    fmt_card_line(ctx, out, L, "warning", v, RL_WARN);
+  }
+  static const char *const known[] = {"opt_h", "clock_off_ms", "name", "uuid", "ver", "base", "started", "bind_ip", "bind_ip6", "pending_bind_ip6", "port",
                                       "pending_bind_ip", "pending_port", "public", "public_at", "key", "fp", "ssh_fp",
                                       "net_id", "net_state", "bots_held", "peers_up", "peers", "hubs_up", "hubs", "bots_here",
                                       "bots_online", "bots", "autopurge", "log_file", "log_console", "log_size", NULL};
@@ -2321,9 +2414,9 @@ static void render_hub_rekeyed(const fmt_ctx_t *ctx, const creply_t *rep, flines
   line(out, RL_HEAD, " Next steps");
   line(out, RL_NORMAL, "  1. on each other hub:  hub set %s key <new key>",
        rvs(r, "uuid") ? rv(r, "uuid") : "<this hub's uuid>");
-  line(out, RL_NORMAL, "  2. on each bot here:   -hub %s:%lld  then  +hub %s:%lld <new key>",
-       rv(r, "name") ? rv(r, "name") : "hub", rvi(r, "port", 0),
-       rv(r, "name") ? rv(r, "name") : "hub", rvi(r, "port", 0));
+  /* the display name is not the host the bots dial */
+  line(out, RL_NORMAL, "  2. on each bot here:   -hub <host>:%lld  then  +hub <host>:%lld <new key>",
+       rvi(r, "port", 0), rvi(r, "port", 0));
 }
 
 static void render_tomb_purged(const fmt_ctx_t *ctx, const creply_t *rep, flines_t *out) {
@@ -2361,9 +2454,19 @@ static void render_tomb_purged(const fmt_ctx_t *ctx, const creply_t *rep, flines
     usnprintf(what, sizeof(what), "No tombstones%s%s on this hub", age[0] ? " " : "", age);
     fmt_ok(ctx, what, NULL, out);
   }
-  char p[96];
+  char p[256];
   long long peers = rvi(r, "peers", 0);
-  if (peers > 0)
+  if (peers > 0 && rvs(r, "queued")) {
+    /* "queued" / "held" come from a hub that counts them; an older one only said "peers" */
+    long long q = rvi(r, "queued", 0), h = rvi(r, "held", 0);
+    if (q >= peers)
+      usnprintf(p, sizeof(p), "purge sent to %lld other hub%s (they purge on their own)", peers,
+               peers == 1 ? "" : "s");
+    else
+      usnprintf(p, sizeof(p), "purge sent to %lld of %lld linked hubs; %lld not yet (%lld wait for "
+                "their version and get it then, %lld not queued: run it again)", q, peers,
+                peers - q, h, peers - q - h);
+  } else if (peers > 0)
     usnprintf(p, sizeof(p), "purge sent to %lld other hub%s (they purge on their own)", peers,
              peers == 1 ? "" : "s");
   else
@@ -2458,6 +2561,11 @@ static void count_kv(sb_t *b, const char *label, unsigned long long n, int col) 
   sb_addf(b, "%s  %s", label, c);
 }
 
+static unsigned long long delta_share(unsigned long long full, unsigned long long delta) {
+  traffic_count_t total = (traffic_count_t)full + delta;
+  return total ? (unsigned long long)((traffic_count_t)delta * 100 / total) : 0;
+}
+
 /* "delta share  N%" and "saved  <bytes>" for a cfg / tree stats record:
  * the share of pushes sent as deltas, and the full bytes they stood in for
  * less what they took. */
@@ -2466,7 +2574,7 @@ static void delta_kv(sb_t *b, const crec_t *r) {
   unsigned long long of = rvu(r, "delta_of"), db = rvu(r, "delta_bytes");
   char s[32];
   sb_pad(b, 24);
-  sb_addf(b, "delta share  %llu%%", full + delta ? delta * 100 / (full + delta) : 0);
+  sb_addf(b, "delta share  %llu%%", delta_share(full, delta));
   fmt_bytes(of > db ? of - db : 0, s, sizeof(s));
   sb_pad(b, 48);
   sb_addf(b, "saved  %s", s);
@@ -2577,7 +2685,7 @@ static void ssec_delta(ssec_t *s, const crec_t *r) {
   unsigned long long full = rvu(r, "full"), delta = rvu(r, "delta");
   unsigned long long of = rvu(r, "delta_of"), db = rvu(r, "delta_bytes");
   char v[24];
-  usnprintf(v, sizeof(v), "%llu%%", full + delta ? delta * 100 / (full + delta) : 0);
+  usnprintf(v, sizeof(v), "%llu%%", delta_share(full, delta));
   ssec_text(s, "delta share", v);
   fmt_bytes(of > db ? of - db : 0, v, sizeof(v));
   ssec_text(s, "saved", v);
@@ -2627,6 +2735,36 @@ static void render_stats_grid(const ssec_t *secs, int ns, flines_t *out) {
       sb_free(&l[i]);
       sb_free(&r[i]);
     }
+  }
+}
+
+/* 2.5.7: each linked hub's clock against this one's (hub_clock.c). */
+static void render_clocks(const fmt_ctx_t *ctx, const creply_t *rep, flines_t *out) {
+  const crec_t *g = NULL;
+  int n = 0;
+  for (int i = 0; i < rep->n; i++) {
+    if (!strcmp(rep->r[i].type, "clock")) g = &rep->r[i];
+    if (!strcmp(rep->r[i].type, "skew")) n++;
+  }
+  if (!g || !n) return;
+  flines_add(out, RL_NORMAL, "");
+  fmt_title(ctx, out, "Peer clocks",
+            rvb(g, "refused") ? "this hub's clock is off: console changes refused"
+                              : "peer minus this hub (warn above 30 s, clear below 20 s)");
+  for (int i = 0; i < rep->n; i++) {
+    const crec_t *r = &rep->r[i];
+    if (strcmp(r->type, "skew")) continue;
+    char v[96];
+    if (rvb(r, "known")) {
+      long long ms = rvi(r, "ms", 0), as = ms < 0 ? -ms : ms;
+      usnprintf(v, sizeof(v), "%s%lld.%lld s%s", ms < 0 ? "-" : "+", as / 1000, (as % 1000) / 100,
+                rvb(r, "warn") ? "  warning" : "");
+    } else {
+      usnprintf(v, sizeof(v), "measuring (%lld of %d samples)", rvi(r, "samples", 0),
+                SKEW_MIN_SAMPLES);
+    }
+    line(out, rvb(r, "warn") ? RL_WARN : RL_NORMAL, "  %-28s %s", rv(r, "who") ? rv(r, "who") : "?",
+         v);
   }
 }
 
@@ -2869,6 +3007,7 @@ static void render_stats(const fmt_ctx_t *ctx, const creply_t *rep, flines_t *ou
   sb_free(&b);
   }
   render_timers(ctx, rep, ld, out);
+  render_clocks(ctx, rep, out);
   flines_add(out, RL_NORMAL, "");
   fmt_title(ctx, out, "Traffic by message", "sorted by bytes");
   int n = 0;
@@ -3136,8 +3275,17 @@ static bool acl_covers(const char *pattern, const char *ip) {
   int fam = acl_ip(p, net);
   if (!fam || acl_ip(ip, a) != fam) return false;
   int max = fam == AF_INET ? 32 : 128;
-  long bits = sl ? strtol(sl + 1, NULL, 10) : max;
-  if (bits < 0 || bits > max) return false;
+  long bits = max;
+  if (sl) {
+    /* the prefix length must be a nonempty run of decimal digits */
+    if (!sl[1]) return false;
+    bits = 0;
+    for (const char *d = sl + 1; *d; d++) {
+      if (*d < '0' || *d > '9') return false;
+      bits = bits * 10 + (*d - '0');
+      if (bits > max) return false;
+    }
+  }
   int whole = (int)bits / 8, rem = (int)bits % 8;
   if (memcmp(a, net, (size_t)whole)) return false;
   if (!rem) return true;
@@ -3362,6 +3510,10 @@ static void render_option_list(const fmt_ctx_t *ctx, const creply_t *rep, flines
     effect(ctx, out, "no flags are set: every option above is off");
   }
   line(out, RL_DIM, "  change with option set <flags>   %s   clear with option set -", GL(G_DOT));
+  /* 2.5.7: one standing line while h is off */
+  if (!strchr(flags, 'h'))
+    line(out, RL_WARN, "  %s option h is off: any single bot can create admins, opers, usermasks "
+                       "and channels for the whole network (option set h)", GL(G_WARN));
 }
 
 static void render_option_set(const fmt_ctx_t *ctx, const creply_t *rep, flines_t *out) {
@@ -3469,10 +3621,10 @@ static void render_user_show(const fmt_ctx_t *ctx, const creply_t *rep, flines_t
                rvs(u, "flags") ? rv(u, "flags") : "(none)", fw);
       fmt_card_line(ctx, out, L, "flags", v, rvs(u, "flags") ? RL_NORMAL : RL_WARN);
     } else if (rv(u, "chans")) {
-      if (!rvs(u, "chans")) usnprintf(v, sizeof(v), "(none: no channel access)");
-      else if (!strcmp(rv(u, "chans"), "*")) usnprintf(v, sizeof(v), "* (every channel)");
-      else usnprintf(v, sizeof(v), "%s", rv(u, "chans"));
-      fmt_card_line(ctx, out, L, "channels", v, rvs(u, "chans") ? RL_NORMAL : RL_WARN);
+      /* the list itself, not a copy cut to v */
+      const char *cl = !rvs(u, "chans") ? "(none: no channel access)"
+                       : !strcmp(rv(u, "chans"), "*") ? "* (every channel)" : rv(u, "chans");
+      fmt_card_line(ctx, out, L, "channels", cl, rvs(u, "chans") ? RL_NORMAL : RL_WARN);
     }
     fmt_card_line(ctx, out, L, "fingerprint", rvs(u, "fp") ? rv(u, "fp") : "(no key)", RL_NORMAL);
     user_seen(ctx, u, true, v, sizeof(v));
@@ -3636,6 +3788,10 @@ static void render_channel_list(const fmt_ctx_t *ctx, const creply_t *rep, fline
   tbl_init(&t, cols, nc, -1, 0, 0);
   int nr = 0;
   sortrow_t *v = collect(rep, "chan", "name", NULL, &nr);
+  if (!v) {
+    tbl_free(&t);
+    return;
+  }
   int keyed = 0;
   for (int i = 0; i < nr; i++) {
     const crec_t *c = v[i].r;
@@ -4134,7 +4290,8 @@ static void ban_expiry(const fmt_ctx_t *ctx, long long expires, char *out, size_
   } else {
     char w[32], s[32];
     fmt_when(expires, ctx->now, w, sizeof(w));
-    fmt_span(expires - ctx->now, s, sizeof(s));
+    fmt_span(ctx->now < 0 && expires > LLONG_MAX + ctx->now ? LLONG_MAX : expires - ctx->now,
+             s, sizeof(s));
     usnprintf(out, cap, "%s %s in %s", w, GL(G_DOT), s);
   }
 }
@@ -4173,7 +4330,68 @@ static void pool_state_text(const crec_t *c, char *out, size_t cap) {
   if (!strcmp(st, "wrongnet"))
     usnprintf(out, cap, "wrong network (%s)", rvs(c, "seen") ? rv(c, "seen") : "none named");
   else if (!strcmp(st, "disabled")) usnprintf(out, cap, "disabled");
-  else usnprintf(out, cap, "ok");
+  else if (!strcmp(st, "ok")) usnprintf(out, cap, "ok");
+  else usnprintf(out, cap, "unknown");
+}
+
+/* The TLS column of a server row (2.5.7): verify, noverify, off, checking (no
+ * record yet, on the TLS port) or NEEDS TLS (off, but a bot's plain connect
+ * got a TLS alert).  A hub older than 2.5.7 sends no tls key: a dash. */
+static void pool_tls_cell(const crec_t *c, char *out, size_t cap) {
+  const char *t = rvs(c, "tls") ? rv(c, "tls") : NULL;
+  if (!t) usnprintf(out, cap, "-");
+  else if (rvb(c, "needs_tls")) usnprintf(out, cap, "NEEDS TLS");
+  else usnprintf(out, cap, "%s", t);
+}
+
+/* The warnings under the table that go with a row's TLS state (2.5.7). */
+static void pool_tls_notes(const fmt_ctx_t *ctx, const crec_t *c, flines_t *out) {
+  if (!rvs(c, "tls")) return;
+  const char *host = rv(c, "host") ? rv(c, "host") : "?", *tls = rv(c, "tls"),
+             *last = rvs(c, "tls_last") ? rv(c, "tls_last") : "";
+  const char *why = rvs(c, "tls_reason") ? rv(c, "tls_reason") : NULL;
+  char w[480], h[200], sub[300];
+  long long port = rvi(c, "port", 0);
+  usnprintf(sub, sizeof(sub), "%s:%lld", host, port);
+  bool failed = !strcmp(last, "bad") || !strcmp(last, "err");
+  if (rvb(c, "needs_tls")) {
+    usnprintf(w, sizeof(w), "%s expects TLS, but tls is off: bots cannot connect", sub);
+    warn(ctx, out, w);
+    usnprintf(h, sizeof(h), "server set %s tls=verify", sub);
+    hint(out, h);
+  } else if (!strcmp(tls, "noverify") && !strcmp(rvs(c, "tls_by") ? rv(c, "tls_by") : "", "auto")) {
+    if (!strcmp(last, "ok")) {
+      /* the warning becomes a note: the certificate checks out now */
+      usnprintf(w, sizeof(w), "note: the certificate of %s now checks out; verify is safe", sub);
+      line(out, RL_DIM, "   %s", w);
+    } else {
+      usnprintf(w, sizeof(w), "%s: certificate not verified%s%s%s", sub, why ? " (" : "",
+                why ? why : "", why ? ")" : "");
+      warn(ctx, out, w);
+      if (rvs(c, "tls_names")) {
+        usnprintf(w, sizeof(w), "certificate names: %s", rv(c, "tls_names"));
+        line(out, RL_WARN, "     %s", w);
+      }
+      line(out, RL_WARN, "     set to noverify by the 2.5.7 upgrade: encrypted, but the server's "
+                         "identity is unchecked");
+    }
+    usnprintf(h, sizeof(h), "server set %s tls=verify", sub);
+    hint(out, h);
+  } else if (!strcmp(tls, "verify") && failed) {
+    usnprintf(w, sizeof(w), "%s: certificate refused%s%s%s: bots cannot connect", sub,
+              why ? " (" : "", why ? why : "", why ? ")" : "");
+    warn(ctx, out, w);
+    if (rvs(c, "tls_names")) {
+      usnprintf(w, sizeof(w), "certificate names: %s", rv(c, "tls_names"));
+      line(out, RL_WARN, "     %s", w);
+    }
+    usnprintf(h, sizeof(h), "server set %s tls=noverify   (or fix the certificate)", sub);
+    hint(out, h);
+  } else if (!strcmp(tls, "checking")) {
+    usnprintf(w, sizeof(w), "%s: checking: bots use TLS and any certificate while they test it; "
+              "verify is set after a day of good checks, noverify at once on a bad one", sub);
+    line(out, RL_DIM, "   %s", w);
+  }
 }
 
 static void render_pool_list(const fmt_ctx_t *ctx, const creply_t *rep, flines_t *out) {
@@ -4200,11 +4418,12 @@ static void render_pool_list(const fmt_ctx_t *ctx, const creply_t *rep, flines_t
     return;
   }
   qsort(rows, (size_t)nr, sizeof(*rows), pool_row_cmp);
-  static const col_t cols[] = {{"HOST", 'L', 1},     {"PORT", 'R', 1},  {"NETWORK", 'L', 1},
-                               {"STATE", 'L', 1},    {"BOTS", 'R', 1},  {"ASSIGNED", 'R', 1},
-                               {"WEIGHT", 'R', 2},   {"MAX", 'R', 2},   {"MODIFIED", 'L', 2}};
+  static const col_t cols[] = {{"HOST", 'L', 1},     {"PORT", 'R', 1},  {"TLS", 'L', 1},
+                               {"NETWORK", 'L', 1},  {"STATE", 'L', 1}, {"BOTS", 'R', 1},
+                               {"ASSIGNED", 'R', 1}, {"WEIGHT", 'R', 2}, {"MAX", 'R', 2},
+                               {"MODIFIED", 'L', 2}};
   tbl_t t;
-  tbl_init(&t, cols, 9, -1, 1, 1);
+  tbl_init(&t, cols, 10, -1, 1, 1);
   for (int i = 0; i < nr; i++) {
     const crec_t *c = rows[i];
     char port[16], st[96], bots[32], first[16], wt[16], mx[16], when[64];
@@ -4219,13 +4438,16 @@ static void render_pool_list(const fmt_ctx_t *ctx, const creply_t *rep, flines_t
     else usnprintf(mx, sizeof(mx), "%s", GL(G_DASH));
     when_ago(ctx, rvi(c, "ts", 0), when, sizeof(when));
     const char *netn = rvs(c, "network") ? rv(c, "network") : GL(G_DASH);
-    const char *cells[9] = {rv(c, "host"), port, netn, st, bots, first, wt, mx, when};
-    bool bad = rv(c, "state") && strcmp(rv(c, "state"), "ok") != 0;
+    char tls[24];
+    pool_tls_cell(c, tls, sizeof(tls));
+    const char *cells[10] = {rv(c, "host"), port, tls, netn, st, bots, first, wt, mx, when};
+    bool bad = !rv(c, "state") || strcmp(rv(c, "state"), "ok") != 0;
     bool over = rvi(c, "max", 0) > 0 && rvi(c, "assigned", 0) > rvi(c, "max", 0);
     tbl_row(ctx, &t, bad || over ? RL_WARN : RL_NORMAL, NULL, cells);
   }
   tbl_render(ctx, out, &t);
   tbl_free(&t);
+  for (int i = 0; i < nr; i++) pool_tls_notes(ctx, rows[i], out);
   free(rows);
   if (usable == 0)
     warn(ctx, out, "no usable server: bots that disconnect cannot reconnect");
@@ -4324,7 +4546,8 @@ static void render_network_show(const fmt_ctx_t *ctx, const creply_t *rep, fline
   long long peers = rvi(r, "peers", 0), bots = rvi(r, "bots", 0), held = rvi(r, "held", 0);
   /* peers = the other hubs this one is configured with, bots = every bot in the
    * network's store: the hub count includes this hub */
-  const long long hubs = peers + 1;
+  if (peers < 0) peers = 0;
+  const long long hubs = peers < LLONG_MAX ? peers + 1 : peers;
   usnprintf(v, sizeof(v), "%lld hub%s, %lld bot%s", hubs, hubs == 1 ? "" : "s", bots,
            bots == 1 ? "" : "s");
   fmt_card_line(ctx, out, L, "links", v, RL_NORMAL);
@@ -4465,7 +4688,7 @@ static void render_pool_order(const fmt_ctx_t *ctx, const creply_t *rep, flines_
       usnprintf(first, sizeof(first), "%s:%lld", rv(c, "first"), rvi(c, "first_port", 0));
     else
       usnprintf(first, sizeof(first), "%s", GL(G_DASH));
-    if (rvi(c, "slots", 1) > 1)
+    if (rvi(c, "slots", 1) > 1 && rvi(c, "slot", 0) >= 0 && rvi(c, "slot", 0) < rvi(c, "slots", 1))
       usnprintf(slot, sizeof(slot), "%lld of %lld", rvi(c, "slot", 0) + 1, rvi(c, "slots", 1));
     else
       usnprintf(slot, sizeof(slot), "%s", GL(G_DASH));
@@ -4513,7 +4736,8 @@ static void render_pool_rebalance(const fmt_ctx_t *ctx, const creply_t *rep, fli
     fmt_card_line(ctx, out, L, "off", msg, off ? RL_WARN : RL_NORMAL);
     if (!strcmp(st, "running")) {
       char m[96];
-      usnprintf(m, sizeof(m), "%lld moved in %lld wave%s", rvi(r, "moved", 0), rvi(r, "waves", 0),
+      usnprintf(m, sizeof(m), "%lld of %lld queued moves confirmed in %lld wave%s",
+               rvi(r, "moved", 0), rvi(r, "queued", rvi(r, "moved", 0)), rvi(r, "waves", 0),
                rvi(r, "waves", 0) == 1 ? "" : "s");
       fmt_card_line(ctx, out, L, "so far", m, RL_NORMAL);
     } else if (off) {
@@ -4558,8 +4782,8 @@ static void render_pool_change(const fmt_ctx_t *ctx, const creply_t *rep, flines
   if (moved) {
     char mv[200];
     long long np = rvi(r, "port", 0), op = rvi(r, "was_port", 0);
-    usnprintf(mv, sizeof(mv), "was port %lld %s bots on it stay until they disconnect, then dial %lld%s",
-             op, GL(G_DOT), np, np == 6697 ? " (TLS)" : op == 6697 ? " (no TLS)" : "");
+    usnprintf(mv, sizeof(mv), "was port %lld %s bots on it stay until they disconnect, then dial %lld",
+             op, GL(G_DOT), np);
     effect(ctx, out, mv);
   }
   if (!strcmp(code, "pool.removed")) {
@@ -4575,6 +4799,21 @@ static void render_pool_change(const fmt_ctx_t *ctx, const creply_t *rep, flines
       usnprintf(ph, sizeof(ph), "weight %lld %s no cap %s %s", rvi(r, "weight", 1), GL(G_DOT),
                GL(G_DOT), st);
     effect(ctx, out, ph);
+    if (rvs(r, "tls")) {
+      /* 2.5.7: the reply says which TLS setting is in force, and when it is
+       * the default because none was typed */
+      char tl[200];
+      const char *t = rv(r, "tls");
+      if (rvb(r, "tls_default"))
+        usnprintf(tl, sizeof(tl), "tls %s: no tls= given, so plain text on every port (server set %s tls=verify)",
+                  t, subj);
+      else if (!strcmp(t, "checking"))
+        usnprintf(tl, sizeof(tl), "tls checking: TLS with any certificate while the bots check it");
+      else
+        usnprintf(tl, sizeof(tl), "tls %s%s", t,
+                  !strcmp(t, "noverify") ? ": encrypted, but the server's identity is unchecked" : "");
+      effect(ctx, out, tl);
+    }
   }
   push_effects(ctx, r, out);
 }
@@ -4913,6 +5152,7 @@ static void render_upg_current(const fmt_ctx_t *ctx, const creply_t *rep, flines
     } else {
       fmt_card_line(ctx, out, L, "roll-up plan", "none", RL_NORMAL);
     }
+    upg_rolled(ctx, rep, L, out);   /* roll-up outcomes do not need a run */
     if (rvb(r, "frozen")) warn(ctx, out, "config is frozen: clear option flag F to lift it");
     hint(out, "upgrade releases lists what can be installed");
     return;
@@ -5266,6 +5506,10 @@ static void render_upg_releases(const fmt_ctx_t *ctx, const creply_t *rep, fline
   /* self, then hubs, then bots, each by name (rule 4) */
   int nn = 0;
   sortrow_t *nodes = collect(rep, "node", "name", NULL, &nn);
+  if (!nodes) {
+    tbl_free(&t);
+    return;
+  }
   for (int pass = 0; pass < 3; pass++)
     for (int i = 0; i < nn; i++) {
       const crec_t *r = nodes[i].r;
@@ -5383,7 +5627,7 @@ static void render_network_tree(const fmt_ctx_t *ctx, const creply_t *rep, fline
     const crec_t *r = &rep->r[i];
     bool H = !strcmp(r->type, "H"), B = !strcmp(r->type, "B");
     if (!H && !B) continue;
-    int depth = atoi(pos(r, 0));
+    int raw = atoi(pos(r, 0)), depth = raw;
     if (depth < 0) depth = 0;
     if (depth > 8) depth = 8;
     sb_t n = {0};
@@ -5397,11 +5641,11 @@ static void render_network_tree(const fmt_ctx_t *ctx, const creply_t *rep, fline
       bool last = true;
       for (int k = i + 1; k < rep->n; k++) {
         const crec_t *x = &rep->r[k];
-        if (!strcmp(x->type, "B") && atoi(pos(x, 0)) == depth) {
+        if (!strcmp(x->type, "B") && atoi(pos(x, 0)) == raw) {
           last = false;
           break;
         }
-        if (strcmp(x->type, "B") || atoi(pos(x, 0)) < depth) break;
+        if (strcmp(x->type, "B") || atoi(pos(x, 0)) < raw) break;
       }
       sb_addf(&n, "%s %s", last ? GL(G_TEND) : GL(G_TMID), pos(r, 1));
     }
@@ -5478,14 +5722,17 @@ static void render_bot_change(const fmt_ctx_t *ctx, const creply_t *rep, flines_
                here == 1 ? "" : "s", hubs, hubs == 1 ? "" : "s");
     } else {
       usnprintf(subj, sizeof(subj), "%s  %s", rv(r, "nick") ? rv(r, "nick") : "?", uuid);
-      fmt_ok(ctx, "Full config queued", subj, out);
-      if (here)
-        usnprintf(e, sizeof(e), "it is connected to this hub: sent now");
-      else if (hubs)
-        usnprintf(e, sizeof(e), "it is not on this hub: %lld other hub%s asked to send it", hubs,
-                 hubs == 1 ? "" : "s");
-      else
-        usnprintf(e, sizeof(e), "it is not on this hub, and no other hub is linked to ask");
+      if (!here && !hubs) {
+        line(out, RL_WARN, " %s Full config not queued   %s", GL(G_WARN), subj);
+        usnprintf(e, sizeof(e), "it is not on this hub, and no other hub is linked to ask: nothing was sent");
+      } else {
+        fmt_ok(ctx, "Full config queued", subj, out);
+        if (here)
+          usnprintf(e, sizeof(e), "it is connected to this hub: sent now");
+        else
+          usnprintf(e, sizeof(e), "it is not on this hub: %lld other hub%s asked to send it", hubs,
+                   hubs == 1 ? "" : "s");
+      }
     }
     effect(ctx, out, e);
   } else if (!strcmp(code, "bot.rekey_howto")) {
@@ -5558,11 +5805,12 @@ static void render_peer_change(const fmt_ctx_t *ctx, const creply_t *rep, flines
                                           : "the next connection uses the new key");
     }
   } else {
-    long long peers = rvi(r, "peers", 0);
+    long long peers = 0;   /* the hubs the sync was queued for, not the linked ones */
     sb_t names = {0}, skipped = {0};
     for (int i = 0; i < rep->n; i++) {
       const crec_t *p = &rep->r[i];
       if (strcmp(p->type, "peer")) continue;
+      peers += rvb(p, "sent");
       sb_t *b = rvb(p, "sent") ? &names : &skipped;
       if (b->len) sb_add(b, ", ");
       sb_add(b, peer_name(p));
@@ -5571,12 +5819,15 @@ static void render_peer_change(const fmt_ctx_t *ctx, const creply_t *rep, flines
     usnprintf(what, sizeof(what), "Full sync sent to %lld other hub%s", peers, peers == 1 ? "" : "s");
     fmt_ok(ctx, what, names.p, out);
     char sz[32], c[32];
-    fmt_bytes((unsigned long long)rvi(r, "bytes", 0), sz, sizeof(sz));
-    fmt_count((unsigned long long)rvi(r, "records", 0), c, sizeof(c));
+    long long bytes = rvi(r, "bytes", 0), records = rvi(r, "records", 0);
+    if (bytes < 0) usnprintf(sz, sizeof(sz), "unavailable");
+    else fmt_bytes((unsigned long long)bytes, sz, sizeof(sz));
+    if (records < 0) usnprintf(c, sizeof(c), "unavailable");
+    else fmt_count((unsigned long long)records, c, sizeof(c));
     usnprintf(subj, sizeof(subj), "%s records %s %s", c, GL(G_DOT), sz);
     effect(ctx, out, subj);
     if (skipped.len) {
-      usnprintf(subj, sizeof(subj), "%s %s down and %s skipped", skipped.p,
+      usnprintf(subj, sizeof(subj), "%s %s down or not ready and %s skipped", skipped.p,
                strchr(skipped.p, ',') ? "are" : "is", strchr(skipped.p, ',') ? "were" : "was");
       warn(ctx, out, subj);
     }
@@ -5716,7 +5967,9 @@ void fmt_reply(const fmt_ctx_t *ctx, const creply_t *rep, const char *words, fli
   else if (!strcmp(c, "peer.list")) render_peer_list(ctx, rep, out);
   else if (!strcmp(c, "peer.show")) render_peer_show(ctx, rep, out);
   else if (!strcmp(c, "peer.refs")) render_peer_refs(ctx, rep, out);
-  else if (!strncmp(c, "peer.", 5) || !strcmp(c, "mesh.synced")) render_peer_change(ctx, rep, out);
+  else if (!strcmp(c, "peer.added") || !strcmp(c, "peer.removed") || !strcmp(c, "peer.set") ||
+           !strcmp(c, "mesh.synced"))
+    render_peer_change(ctx, rep, out);
   else if (!strcmp(c, "hub.show")) render_hub_show(ctx, &rep->res, out);
   else if (!strcmp(c, "hub.set")) render_hub_set(ctx, rep, out);
   else if (!strcmp(c, "hub.rekeyed")) render_hub_rekeyed(ctx, rep, out);
@@ -5752,7 +6005,10 @@ void fmt_reply(const fmt_ctx_t *ctx, const creply_t *rep, const char *words, fli
   else if (!strcmp(c, "upg.releases")) render_upg_releases(ctx, rep, out);
   else if (!strcmp(c, "upg.history")) render_upg_history(ctx, rep, out);
   else if (!strcmp(c, "upg.run")) render_upg_run(ctx, rep, out);
-  else if (!strncmp(c, "upg.", 4) || !strcmp(c, "cron.set")) render_upg_change(ctx, rep, out); /* FM2-2 */
+  else if (!strcmp(c, "upg.started") || !strcmp(c, "upg.aborted") || !strcmp(c, "upg.continued") ||
+           !strcmp(c, "upg.keep") || !strcmp(c, "upg.abort_sent") || !strcmp(c, "upg.forgotten") ||
+           !strcmp(c, "cron.set"))
+    render_upg_change(ctx, rep, out); /* FM2-2 */
   else if (!strcmp(c, "network.tree")) render_network_tree(ctx, rep, out);
   else if (!strcmp(c, "network.show")) render_network_show(ctx, rep, out);
   else if (!strcmp(c, "network.join")) render_network_join(ctx, rep, out);

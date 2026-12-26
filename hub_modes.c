@@ -158,9 +158,13 @@ static bool settings_walk(const char *settings, tok_fn f, void *ctx) {
         memcpy(value, eq + 1, vl);
         value[vl] = '\0';
         if (!f(name, value, ctx)) return false;
-      } else if (!f("", "", ctx)) {
-        return false;  /* over-long token: unknown to every table */
-      }
+      } else if (nl < sizeof(name)) {
+        /* a value too long for any setting: a known name fails on it, an
+         * unknown (newer) name is kept as it is */
+        memcpy(name, p, nl);
+        name[nl] = '\0';
+        if (!f(name, "", ctx)) return false;
+      } /* else: a name no table has: kept as it is, not looked at */
     } else if (!f("", "", ctx)) {
       return false;
     }
@@ -506,7 +510,8 @@ hub_modes_status_t hub_ban_protected(const hub_state_t *state, const char *mask,
     char h[MAX_MASK_LEN], n[MAX_NICK];
     if (!b->is_active || !bot_entry_value(b, "h", h, sizeof(h)) || !h[0]) continue;
     field_unescape_inplace(h);
-    if (!glob_match(mask, h)) continue;  /* h is a literal host, not a pattern */
+    /* h is a literal host, not a pattern; a CIDR ban host may cover it */
+    if (!glob_match(mask, h) && !(strchr(mask, '/') && hostmask_overlap(mask, h))) continue;
     if (who && who_cap) {
       bot_entry_value(b, "n", n, sizeof(n));
       usnprintf(who, who_cap, "bot %s", n[0] ? n : b->uuid);
@@ -650,6 +655,10 @@ static int ban_cmp_ts(const void *a, const void *b) {
   return x->ts < y->ts ? -1 : x->ts > y->ts ? 1 : strcmp(x->mask, y->mask);
 }
 
+/* Collects at most max live bans in storage order, then sorts that selection
+ * oldest first: when more than max match, the result is a sorted prefix, not
+ * the globally oldest.  Callers either size max above the per-channel and
+ * global ban limits or only report that the list was cut. */
 int hub_ban_list(const hub_state_t *state, const char *chan, hub_ban_t *out, int max) {
   int n = 0;
   for (int i = 0; i < state->global_entry_count && n < max; i++) {
@@ -731,9 +740,13 @@ bool hub_ban_bot_write(hub_state_t *state, const char *bot_uuid, const char *val
   long long cap_s = (bt > 0 ? (long long)bt : 525600LL) * 60 + BAN_BOT_SLACK;
   if (expires - (long long)now > cap_s) return false;
   if (idx >= 0 && entry_live(&state->global_entries[idx])) {
-    char stored[BAN_SETTER_MAX];
+    char stored[BAN_SETTER_MAX], sex[16];
     entry_field(&state->global_entries[idx], 4, stored, sizeof(stored));
-    if (strcmp(stored, bot_uuid) != 0) return false;
+    entry_field(&state->global_entries[idx], 2, sex, sizeof(sex));
+    long long sx = atoll(sex);
+    /* another setter's record that has already run out is not a live ban: the
+     * sweep only clears it up to a minute later */
+    if (strcmp(stored, bot_uuid) != 0 && !(sx > 0 && sx <= (long long)now)) return false;
   }
   /* Never over a trusted bot's or an admin's / oper's own mask. */
   if (hub_ban_protected(state, mask, NULL, 0) != HUB_MODES_OK) {

@@ -110,12 +110,9 @@ fail_clean:
 }
 
 // --- UUID Logic ---
-void generate_uuid_v4(char *buffer, size_t len) {
+bool hub_try_uuid_v4(char *buffer, size_t len) {
     unsigned char b[16];
-    if (RAND_bytes(b, 16) != 1) {
-        hub_log("RAND_bytes failed in generate_uuid_v4; aborting\n");
-        abort();
-    }
+    if (len < 37 || RAND_bytes(b, 16) != 1) return false;
 
     b[6] = (unsigned char)((b[6] & 0x0F) | 0x40);
     b[8] = (unsigned char)((b[8] & 0x3F) | 0x80);
@@ -124,6 +121,14 @@ void generate_uuid_v4(char *buffer, size_t len) {
         "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
         b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
         b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+    return true;
+}
+
+void generate_uuid_v4(char *buffer, size_t len) {
+    if (!hub_try_uuid_v4(buffer, len)) {
+        hub_log("RAND_bytes failed in generate_uuid_v4; aborting\n");
+        abort();
+    }
 }
 
 // --- Curve25519 Keypair Generation ---

@@ -66,9 +66,10 @@ static bool key_is_modes(const char *key) {
   return key[0] && !key[1] && (key[0] == 'C' || key[0] == 'D' || key[0] == 'B');
 }
 
-/* The server pool's records (N| network, S| server entry), 2.5.4. */
+/* The server pool's records (N| network, S| server entry, 2.5.4; J| a
+ * server's TLS setting, 2.5.7). */
 static bool key_is_pool(const char *key) {
-  return key[0] && !key[1] && (key[0] == 'N' || key[0] == 'S');
+  return key[0] && !key[1] && (key[0] == 'N' || key[0] == 'S' || key[0] == 'J');
 }
 
 /* Every record kind written through hub_storage_put_record. */
@@ -186,6 +187,8 @@ void hub_global_note_new(hub_state_t *state, int i) {
   if (key_is_pool(e->key)) {
     if (e->key[0] == 'N') {
       state->global_n_N++;
+    } else if (e->key[0] == 'J') {
+      state->global_n_J++;
     } else {
       state->global_n_S++;
       if (hub_global_value_active(e->value)) state->global_n_S_live++;
@@ -205,7 +208,7 @@ void hub_global_reindex(hub_state_t *state) {
   memset(state->global_idx, 0, sizeof(state->global_idx));
   memset(state->global_ban_chan, 0, sizeof(state->global_ban_chan));
   state->global_n_old = state->global_n_C = state->global_n_D = state->global_n_B = 0;
-  state->global_n_N = state->global_n_S = state->global_n_S_live = 0;
+  state->global_n_N = state->global_n_S = state->global_n_S_live = state->global_n_J = 0;
   for (int i = 0; i < state->global_entry_count; i++) hub_global_note_new(state, i);
 }
 
@@ -221,7 +224,7 @@ static int global_entry_find(const hub_state_t *state, const char *key,
 static bool global_room(const hub_state_t *state, const char *key) {
   int n, cap;
   if (key_is_pool(key)) {
-    n = key[0] == 'N' ? state->global_n_N : state->global_n_S;
+    n = key[0] == 'N' ? state->global_n_N : key[0] == 'J' ? state->global_n_J : state->global_n_S;
     cap = key[0] == 'N' ? MAX_NETWORKS : MAX_POOL_SERVERS + MAX_POOL_TOMBS;
   } else if (key_is_modes(key)) {
     n = key[0] == 'C' ? state->global_n_C
@@ -254,6 +257,13 @@ bool hub_storage_update_global_entry(hub_state_t *state, const char *key,
    * hub_storage_put_record, never through this c/m/o composer. */
   if (key_is_record(key)) {
     hub_log_warning("[STORAGE] Global %s: not a c/m/o record (use put_record)\n", key);
+    return false;
+  }
+
+  /* A channel name no bot can join (rec_chan_ok's bound) is never stored: cut
+   * to stored_chan below it would leave an entry that misses its hash slot. */
+  if (strcmp(key, "c") == 0 && strlen(value) >= MAX_CHAN) {
+    hub_log_warning("[STORAGE] Global c: REJECTED (channel name too long)\n");
     return false;
   }
 
@@ -553,6 +563,7 @@ static bool storage_update_entry(hub_state_t *state, const char *uuid,
   /* Only now, with the key and value known good, may the bot record exist:
    * creating it first let any unknown key (a newer hub's N|/S| sync line read
    * as "uuid|key|...") leave a phantom bot named after the tag. */
+  if (strcmp(key, "t") == 0 && ts <= 0) return false;
   bot_config_t *b = get_or_create_bot(state, uuid);
   if (!b)
     return false;
@@ -994,6 +1005,7 @@ bool hub_record_valid(const char *key, const char *value) {
    * live in pool_rec.c, shared with the bot. */
   if (strcmp(key, "N") == 0) return pool_net_parse(value, NULL);
   if (strcmp(key, "S") == 0) return pool_srv_parse(value, NULL);
+  if (strcmp(key, "J") == 0) return pool_tls_parse(value, NULL);
   char buf[1100];
   char *f[REC_MAX_FIELDS];
   if (strcmp(key, "C") == 0) {
@@ -1081,21 +1093,35 @@ static int ban_ceiling(const char *chan) {
 
 /* Drop the oldest tombstone of class `key` to make room.  One younger than
  * the purge horizon (7 days when purge is off) is never dropped: it may still
- * be the only thing that stops an old add coming back.  False if none. */
-static bool evict_oldest_tombstone(hub_state_t *state, const char *key) {
+ * be the only thing that stops an old add coming back.  False if none.
+ * M-25: a full class keeps the newest tombstones in one total order (stamp,
+ * then the value bytes), so every hub ends with the same set whatever the
+ * arrival order.  An incoming tombstone (`in_tomb`) that is not newer than
+ * the one it would evict is refused: stored, it would evict a tombstone
+ * another hub still holds, and the pair would pass between hubs for ever. */
+static bool evict_oldest_tombstone(hub_state_t *state, const char *key, bool in_tomb,
+                                   time_t in_ts, const char *in_val) {
   long keep = state->purge_days_setting > 0 ? (long)state->purge_days_setting * 86400L
                                             : TOMB_MIN_AGE_OFF;
   time_t newest_ok = time(NULL) - keep;
   /* S| tombstones have their own MAX_POOL_TOMBS share and are never purged
    * by age, so the oldest goes whatever its age. */
-  if (key[0] == 'S' && !key[1]) newest_ok = (time_t)LLONG_MAX;
+  if ((key[0] == 'S' || key[0] == 'J') && !key[1]) newest_ok = (time_t)LLONG_MAX;
   int best = -1;
   for (int i = 0; i < state->global_entry_count; i++) {
     const config_entry_t *e = &state->global_entries[i];
     if (strcmp(e->key, key) != 0 || entry_active(e) || e->timestamp > newest_ok) continue;
-    if (best < 0 || e->timestamp < state->global_entries[best].timestamp) best = i;
+    if (best < 0 || e->timestamp < state->global_entries[best].timestamp ||
+        (e->timestamp == state->global_entries[best].timestamp &&
+         strcmp(e->value, state->global_entries[best].value) < 0))
+      best = i;
   }
   if (best < 0) return false;
+  if (in_tomb) {
+    const config_entry_t *v = &state->global_entries[best];
+    if (in_ts < v->timestamp || (in_ts == v->timestamp && strcmp(in_val, v->value) <= 0))
+      return false;
+  }
   state->global_entries[best] = state->global_entries[--state->global_entry_count];
   hub_global_reindex(state);
   return true;
@@ -1124,8 +1150,16 @@ bool hub_storage_put_record(hub_state_t *state, const char *key, const char *val
       memcpy(norm, e->value, il);
       memcpy(norm + il, value + vl, strlen(value + vl) + 1);
     }
-    if (!rec_accepts(ts, norm, in_active, e->timestamp, e->value, entry_active(e)))
-      return false;
+    if (!rec_accepts(ts, norm, in_active, e->timestamp, e->value, entry_active(e))) {
+      /* The same record under another spelling of its channel / mask (made on
+       * two hubs before they met): the greater spelling wins, so every hub
+       * keeps the same text whatever came first (CL-14). */
+      if (key[0] == 'D' || ts != e->timestamp || in_active != entry_active(e) ||
+          strcmp(norm, e->value) != 0 || strcmp(value, e->value) <= 0 ||
+          strlen(value) >= sizeof(norm))
+        return false;
+      memcpy(norm, value, strlen(value) + 1);
+    }
     if (key[0] == 'B' && in_active && !entry_active(e)) {
       /* A deleted ban coming back counts against the ceilings again. */
       char chan[MAX_CHAN];
@@ -1172,9 +1206,12 @@ bool hub_storage_put_record(hub_state_t *state, const char *key, const char *val
                     MAX_POOL_SERVERS);
     return false;
   }
-  if (!global_room(state, key) && !(evict_oldest_tombstone(state, key) &&
+  if (!global_room(state, key) && !(evict_oldest_tombstone(state, key, !in_active, ts, value) &&
                                     global_room(state, key))) {
-    hub_log_warning("[STORAGE] %s| record REJECTED (max entries reached)\n", key);
+    if (in_active)
+      hub_log_warning("[STORAGE] %s| record REJECTED (max entries reached)\n", key);
+    else /* an old deletion mark a 2.5.6 hub may offer at every sync: no warning each time */
+      hub_log_debug("[STORAGE] %s| tombstone older than all kept: not stored\n", key);
     return false;
   }
   config_entry_t *e = &state->global_entries[state->global_entry_count++];
@@ -1256,6 +1293,7 @@ bool hub_pool_bot_write(hub_state_t *state, const char *who, const char *data,
   if (pool_srv_format(&next, out, cap) < 0) return false;
   if (!hub_storage_put_record(state, "S", out, (time_t)ts)) return false;
   *out_ts = (time_t)ts;
+  if (next.deleted) hub_pool_tls_forget(state, next.uuid); /* its TLS setting goes with it */
   hub_log_info("[POOL] %s %s server %s (%s)%s\n", who, next.deleted ? "removed" : "added",
                next.host, next.uuid, migrated ? ", migrated from its s| list" : "");
   return true;

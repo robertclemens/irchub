@@ -55,7 +55,7 @@ static const cset_t SETS[] = {
    {1000, 86400, SSH_BLOCK_MAX}, "N:S[:B], N 1 to 1000, S 1 to 86400, B 30 to 86400"},
   {HUB_CONN_CONN, "startups", K_RATE3, {O(startups_start), O(startups_rate), O(startups_full)},
    {STARTUPS_DEF_START, STARTUPS_DEF_RATE, STARTUPS_DEF_FULL}, {1, 1, 1},
-   {MAX_CLIENTS, 100, MAX_CLIENTS}, "S:R[:F], S 1 to 100, R 1 to 100 (%), F 1 to 100"},
+   {STARTUPS_MAX, 100, STARTUPS_MAX}, "S:R[:F], S 1 to 64, R 1 to 100 (%), F 1 to 64"},
 };
 #undef O
 #define NSETS ((int)(sizeof(SETS) / sizeof(SETS[0])))
@@ -137,7 +137,8 @@ int hub_conn_cfg_preauthip(const hub_conn_cfg_t *c) {
 /* Strict "N", "N:S" or "N:S:B": decimal digits only, each part inside its
  * range.  A two-part value for a three-part setting keeps the current
  * third part (cur). */
-static bool parse_value(const cset_t *s, const char *in, const int cur[3], int out[3]) {
+static bool parse_value(const cset_t *s, const char *in, const int cur[3], int out[3],
+                        bool load, bool *clamped) {
   if (!in || !*in || strlen(in) > 40) return false;
   char buf[48];
   usnprintf(buf, sizeof(buf), "%s", in);
@@ -157,13 +158,24 @@ static bool parse_value(const cset_t *s, const char *in, const int cur[3], int o
   int need = nparts(s);
   if (n == need - 1 && s->kind == K_RATE3) out[n++] = cur[2];
   if (n != need) return false;
-  for (int k = 0; k < need; k++)
+  for (int k = 0; k < need; k++) {
+    /* startups: an older config may hold S or F up to the old 100 (then
+     * MAX_CLIENTS); a load lowers them to STARTUPS_MAX rather than drop the
+     * setting.  R is a percentage and stays strict. */
+    if (load && k != 1 && strcmp(s->name, "startups") == 0 && out[k] > s->hi[k]) {
+      out[k] = s->hi[k];
+      if (clamped) *clamped = true;
+    }
     if (out[k] < s->lo[k] || out[k] > s->hi[k]) return false;
+  }
   return true;
 }
 
-hub_conn_set_t hub_conn_cfg_set(hub_conn_cfg_t *c, int group, const char *name,
-                                const char *value, char *why, size_t whycap) {
+/* strict: also check preauthip against the current preauth (interactive
+ * edits); a config load checks each value on its own and the effective
+ * limit is reconciled by hub_conn_cfg_preauthip(). */
+static hub_conn_set_t cfg_set(hub_conn_cfg_t *c, int group, const char *name, const char *value,
+                              char *why, size_t whycap, bool strict, bool *clamped) {
   const cset_t *s = find_set(group, name);
   if (!s) return HUB_CONN_UNKNOWN;
   int cur[3] = {0, 0, 0}, nv[3] = {0, 0, 0};
@@ -171,19 +183,25 @@ hub_conn_set_t hub_conn_cfg_set(hub_conn_cfg_t *c, int group, const char *name,
   if (!value || strcmp(value, "default") == 0) {
     for (int k = 0; k < 3; k++) nv[k] = s->def[k];
   } else {
-    if (!parse_value(s, value, cur, nv)) {
+    if (!parse_value(s, value, cur, nv, !strict, clamped)) {
       usnprintf(why, whycap, "%s %s takes %s", group == HUB_CONN_SSH ? "ssh" : "conn", s->name,
                s->range);
       return HUB_CONN_BAD;
     }
     /* preauthip cannot exceed preauth */
-    if (group == HUB_CONN_SSH && strcmp(s->name, "preauthip") == 0 && nv[0] > c->preauth) {
+    if (strict && group == HUB_CONN_SSH && strcmp(s->name, "preauthip") == 0 &&
+        nv[0] > c->preauth) {
       usnprintf(why, whycap, "ssh preauthip takes 1 to %d (the preauth value)", c->preauth);
       return HUB_CONN_BAD;
     }
   }
   for (int k = 0; k < nparts(s); k++) mem_set(c, s, k, nv[k]);
   return HUB_CONN_OK;
+}
+
+hub_conn_set_t hub_conn_cfg_set(hub_conn_cfg_t *c, int group, const char *name,
+                                const char *value, char *why, size_t whycap) {
+  return cfg_set(c, group, name, value, why, whycap, true, NULL);
 }
 
 /* A config line body "<name>|<value>"; false (and nothing changed) if the
@@ -197,7 +215,14 @@ bool hub_conn_cfg_load(hub_conn_cfg_t *c, int group, const char *body) {
   *sep = '\0';
   char why[96];
   if (strcmp(sep + 1, "default") == 0) return false;
-  return hub_conn_cfg_set(c, group, buf, sep + 1, why, sizeof(why)) == HUB_CONN_OK;
+  bool clamped = false;
+  if (cfg_set(c, group, buf, sep + 1, why, sizeof(why), false, &clamped) != HUB_CONN_OK) return false;
+  if (clamped) {
+    char now[48];
+    hub_conn_cfg_get(c, group, buf, now, sizeof(now));
+    hub_log_warning("[CONFIG] conn %s above its limit (an older setting): loaded as %s\n", buf, now);
+  }
+  return true;
 }
 
 /* Config lines for everything that differs from the built-ins. */
@@ -241,12 +266,17 @@ static ssh_ip_t *ssh_find(ssh_ip_t *tab, int *count, const char *ip, time_t now)
      * that, the one whose block ends first.  Never refuses a newcomer. */
     slot = -1;
     /* CN-1: entries with no escalation memory go first, so recycling cannot be
-     * used to wipe the doubling of an address that was blocked before. */
+     * used to wipe the doubling of an address that was blocked before.  A block
+     * older than SSH_BLOCK_MEMORY is no longer memory (start_block resets it). */
     for (int pass = 0; pass < 2 && slot < 0; pass++)
       for (int i = 0; i < *count; i++) {
         bool bl = tab[i].blocked_until > now;
         if (bl) continue;
-        if (pass == 0 && (tab[i].level > 0 || tab[i].last_block > 0)) continue;
+        if (pass == 0 && tab[i].last_block > 0 && now - tab[i].last_block < SSH_BLOCK_MEMORY)
+          continue;
+        /* a recent console login is memory too: it is the admin's exemption */
+        if (pass == 0 && tab[i].last_success > 0 && now - tab[i].last_success < SSH_SUCCESS_MEMORY)
+          continue;
         if (slot < 0 || tab[i].last_seen < tab[slot].last_seen) slot = i;
       }
     if (slot < 0) {
@@ -344,6 +374,9 @@ void hub_ssh_table_failed(ssh_ip_t *tab, int *count, const hub_conn_cfg_t *cfg,
     e->conn_n = 0;
     e->fail_n = 0;
   }
+  /* Inactivity window by design: every refusal restarts it, so slow guessing
+   * that never pauses for authfail_s seconds still ends in a block.  A gap of
+   * exactly authfail_s keeps the count. */
   if (e->fail_last > 0 && now - e->fail_last > cfg->authfail_s) e->fail_n = 0;
   e->fail_n++;
   e->fail_last = now;

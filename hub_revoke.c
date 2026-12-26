@@ -138,7 +138,7 @@ bool hub_cron_set_one(hub_state_t *state, char kind, const char *uuid, bool on, 
   /* a deleted bot keeps no setting: no success, nothing for the peers (RV-4;
    * the console says so before it gets here) */
   if (kind == 'b' && hub_revoke_find(state, uuid)) return false;
-  if (!cron_rec_put(state, kind, uuid, on ? 1 : 0, ts, &changed)) return false;
+  if (!cron_rec_put(state, kind, uuid, on ? 1 : 0, ts, &changed) || !changed) return false;
   usnprintf(line, cap, "hs|cr.%c.%s|%d|%lld\n", kind, uuid, on ? 1 : 0, (long long)ts);
   return true;
 }
@@ -150,6 +150,17 @@ int hub_gsetting_format(hub_state_t *state, const char *name, char *buf, size_t 
                   (long long)*gs_ts(state, g));
 }
 
+/* A network join: every mesh-wide setting back to unset (value 0, stamp 0), so
+ * a stamp made in the old network cannot win in the new one.  Hub-local
+ * settings are not in the table. */
+void hub_gsettings_reset(hub_state_t *state) {
+  for (int i = 0; i < GSET_COUNT; i++) {
+    *gs_val(state, &GSET[i]) = 0;
+    *gs_ts(state, &GSET[i]) = 0;
+  }
+  state->config_dirty = true;
+}
+
 bool hub_gsetting_set(hub_state_t *state, const char *name, int value) {
   const gsetting_t *g = gs_find(name, strlen(name));
   if (!g || value < 0 || value > g->max) return false;
@@ -157,6 +168,18 @@ bool hub_gsetting_set(hub_state_t *state, const char *name, int value) {
   *gs_val(state, g) = value;
   state->config_dirty = true;
   hub_uhist_trim(state);
+  return true;
+}
+
+/* An automatic value for a setting nobody has stamped (stamp 0): stored at
+ * POOL_AUTO_TS, the oldest stamp, so any admin's value is newer and wins.
+ * False if the setting is stamped already or the value is out of range. */
+bool hub_gsetting_set_auto(hub_state_t *state, const char *name, int value) {
+  const gsetting_t *g = gs_find(name, strlen(name));
+  if (!g || value < 0 || value > g->max || *gs_ts(state, g) != 0) return false;
+  *gs_ts(state, g) = POOL_AUTO_TS;
+  *gs_val(state, g) = value;
+  state->config_dirty = true;
   return true;
 }
 
@@ -179,8 +202,9 @@ bool hub_gsetting_ingest(hub_state_t *state, const char *rest, bool *changed) {
     long on = strtol(p1 + 1, &e, 10);
     if (e == p1 + 1 || *e != '|' || errno || on < 0 || on > 1) return false;
     const char *ts_c = e + 1;
+    errno = 0;
     long long t = strtoll(ts_c, &e, 10);
-    if (e == ts_c || *e || t <= 0 || hub_ts_ahead((time_t)t)) return false;
+    if (e == ts_c || *e || errno || t <= 0 || hub_ts_ahead((time_t)t)) return false;
     return cron_rec_put(state, kind, u, (int)on, (time_t)t, changed);
   }
   /* hs|sgrant: 2.5.4's one-time +s grant marker (pool plan D11), dropped in
@@ -193,8 +217,9 @@ bool hub_gsetting_ingest(hub_state_t *state, const char *rest, bool *changed) {
   long v = strtol(p1 + 1, &end, 10);
   if (end == p1 + 1 || *end != '|' || errno || v < 0 || v > g->max) return false;
   const char *ts_s = end + 1;
+  errno = 0;
   long long ts = strtoll(ts_s, &end, 10);
-  if (end == ts_s || *end || ts <= 0 || hub_ts_ahead((time_t)ts)) return false;
+  if (end == ts_s || *end || errno || ts <= 0 || hub_ts_ahead((time_t)ts)) return false;
   time_t *cur_ts = gs_ts(state, g);
   int *cur = gs_val(state, g);
   if ((time_t)ts > *cur_ts || ((time_t)ts == *cur_ts && (int)v > *cur)) {

@@ -77,6 +77,12 @@ bool hub_console_log_ring_init(void) {
   return true;
 }
 
+/* The ring's lock is lost at fork (daemonize): lock it again.  Silent: the
+ * first lock warned already, and stderr is /dev/null by now. */
+void hub_console_log_ring_relock(void) {
+  if (g_log_ring) (void)mlock(g_log_ring, sizeof(console_log_entry_t) * CONSOLE_LOG_RING);
+}
+
 void hub_console_log_append(int level, const char *line, size_t len) {
   if (!g_log_ring) return;
   console_log_entry_t *e = &g_log_ring[g_log_next % CONSOLE_LOG_RING];
@@ -183,12 +189,13 @@ static void console_refresh_creds(hub_state_t *state, bool force) {
   int n = build_creds(state, creds, MAX_HUB_USER_RECORDS);
   unsigned char h[32];
   EVP_Digest(creds, sizeof(creds[0]) * (size_t)n, h, NULL, EVP_sha256(), NULL);
+  /* every pass: a rename changes no admin record, and new consoles need it */
+  console_publish_hubname(state->hub_friendly_name[0] ? state->hub_friendly_name
+                                                      : "hub");
   if (!force && g_cred_published && memcmp(h, g_cred_hash, 32) == 0) return;
   memcpy(g_cred_hash, h, 32);
   g_cred_published = true;
   console_publish_creds(creds, n);
-  console_publish_hubname(state->hub_friendly_name[0] ? state->hub_friendly_name
-                                                      : "hub");
   /* A console whose admin was removed, or whose key changed, ends now. */
   for (int i = 0; i < state->client_count; i++) {
     hub_client_t *c = state->clients[i];
@@ -383,24 +390,9 @@ static void ctl_frame(hub_state_t *state, char *text) {
   }
 }
 
-void hub_console_ctl_read(hub_state_t *state) {
-  for (;;) {
-    if (g_ctl_len == sizeof(g_ctl_buf)) {
-      hub_log_error("[CONSOLE] Control channel overflow — stopping the console\n");
-      hub_console_stop(state);
-      return;
-    }
-    ssize_t n = read(state->console_ctl_fd, g_ctl_buf + g_ctl_len,
-                     sizeof(g_ctl_buf) - g_ctl_len);
-    if (n == 0) {
-      hub_log_error("[CONSOLE] Console thread went away\n");
-      close(state->console_ctl_fd);
-      state->console_ctl_fd = -1;
-      return;
-    }
-    if (n < 0) break;   /* EAGAIN: all read */
-    g_ctl_len += (size_t)n;
-  }
+/* Take every whole frame out of the buffer.  false when the console was
+ * stopped (a bad frame) or the control fd closed under a frame. */
+static bool ctl_parse(hub_state_t *state) {
   size_t off = 0;
   while (g_ctl_len - off >= 4) {
     uint32_t nl;
@@ -409,7 +401,7 @@ void hub_console_ctl_read(hub_state_t *state) {
     if (len == 0 || len > sizeof(g_ctl_buf) - 5) {
       hub_log_error("[CONSOLE] Bad control frame — stopping the console\n");
       hub_console_stop(state);
-      return;
+      return false;
     }
     if (g_ctl_len - off - 4 < len) break;
     char text[sizeof(g_ctl_buf)];
@@ -417,10 +409,36 @@ void hub_console_ctl_read(hub_state_t *state) {
     text[len] = '\0';
     off += 4 + len;
     ctl_frame(state, text);
-    if (state->console_ctl_fd < 0) return;
+    if (state->console_ctl_fd < 0) return false;
   }
   memmove(g_ctl_buf, g_ctl_buf + off, g_ctl_len - off);
   g_ctl_len -= off;
+  return true;
+}
+
+/* Read while parsing: a buffer full of valid frames is emptied before the next
+ * read, so only a frame that cannot fit (larger than the buffer allows) or is
+ * malformed stops the console. */
+void hub_console_ctl_read(hub_state_t *state) {
+  for (;;) {
+    if (g_ctl_len == sizeof(g_ctl_buf)) {
+      /* still full after parsing: no whole frame in it, none can ever fit */
+      hub_log_error("[CONSOLE] Control channel overflow — stopping the console\n");
+      hub_console_stop(state);
+      return;
+    }
+    ssize_t n = read(state->console_ctl_fd, g_ctl_buf + g_ctl_len,
+                     sizeof(g_ctl_buf) - g_ctl_len);
+    if (n == 0) {
+      hub_log_error("[CONSOLE] Console thread went away\n");
+      hub_console_stop(state);   /* join it, wipe the host key and creds */
+      return;
+    }
+    if (n < 0) break;   /* EAGAIN: all read */
+    g_ctl_len += (size_t)n;
+    if (!ctl_parse(state)) return;
+  }
+  (void)ctl_parse(state);
 }
 
 /* ---- Session frames ----------------------------------------------------- */
@@ -474,9 +492,20 @@ static bool send_event(hub_client_t *c, const char *topic, const char *data) {
   memcpy(buf, topic, tl);
   buf[tl] = '|';
   memcpy(buf + tl + 1, data, dl);
+  unsigned long drops0 = c->console->drops;
   bool ok = hub_console_send(c, CMD_CONSOLE, buf, tl + 1 + dl);
   free(buf);
-  return ok;
+  /* a full queue drops the event and counts it: not queued */
+  return ok && c->console->drops == drops0;
+}
+
+/* A state snapshot: the next tick sends it again when the queue is full, so
+ * nothing is lost and it is not counted as dropped. */
+static bool send_snapshot(hub_client_t *c, const char *topic, const char *data) {
+  unsigned long drops0 = c->console->drops;
+  if (send_event(c, topic, data)) return true;
+  c->console->drops = drops0;
+  return false;
 }
 
 bool hub_console_has_pending(const hub_client_t *c) {
@@ -539,7 +568,7 @@ static void console_subscribe(struct hub_console_link *l, const char *topics) {
   g_snap_now = true;
   if (want_log >= 0 && l->log_level < 0) {
     l->log_next = !replay ? g_log_next
-                  : g_log_next > CONSOLE_LOG_RING ? g_log_next - CONSOLE_LOG_RING + 1
+                  : g_log_next > CONSOLE_LOG_RING ? g_log_next - CONSOLE_LOG_RING
                                                   : 1;
   }
   l->log_level = want_log;
@@ -613,7 +642,7 @@ static void push_log(hub_client_t *c) {
     l->log_next = g_log_next;
     return;
   }
-  uint64_t oldest = g_log_next > CONSOLE_LOG_RING ? g_log_next - CONSOLE_LOG_RING + 1 : 1;
+  uint64_t oldest = g_log_next > CONSOLE_LOG_RING ? g_log_next - CONSOLE_LOG_RING : 1;
   if (l->log_next < oldest) {
     l->drops += (unsigned long)(oldest - l->log_next);
     l->log_next = oldest;
@@ -673,18 +702,19 @@ void hub_console_tick(hub_state_t *state) {
     struct hub_console_link *l = c->console;
     if (now != last_snap) {
       if (l->sub_status && status[0] && strcmp(status, l->status_last) != 0) {
-        usnprintf(l->status_last, sizeof(l->status_last), "%s", status);
-        send_event(c, "status", status);
+        if (send_snapshot(c, "status", status))
+          usnprintf(l->status_last, sizeof(l->status_last), "%s", status);
       }
       if (l->sub_tree && rows &&
           (!l->tree_sent || memcmp(tree_hash, l->tree_hash, 32) != 0)) {
-        memcpy(l->tree_hash, tree_hash, 32);
-        l->tree_sent = true;
-        send_event(c, "tree", rows);
+        if (send_snapshot(c, "tree", rows)) {
+          memcpy(l->tree_hash, tree_hash, 32);
+          l->tree_sent = true;
+        }
       }
       if (l->sub_upg && upg[0] && strcmp(upg, l->upg_last) != 0) {
-        usnprintf(l->upg_last, sizeof(l->upg_last), "%s", upg);
-        send_event(c, "upg", upg);
+        if (send_snapshot(c, "upg", upg))
+          usnprintf(l->upg_last, sizeof(l->upg_last), "%s", upg);
       }
     }
     /* "me|flags=<letters>": this admin's flags, once a subscription is in
@@ -695,7 +725,7 @@ void hub_console_tick(hub_state_t *state) {
       if (!l->me_sent || strcmp(f, l->me_last) != 0) {
         char ev[16];
         usnprintf(ev, sizeof(ev), "flags=%s", f);
-        if (send_event(c, "me", ev)) {
+        if (send_snapshot(c, "me", ev)) {
           usnprintf(l->me_last, sizeof(l->me_last), "%s", f);
           l->me_sent = true;
         }

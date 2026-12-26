@@ -23,6 +23,7 @@
 #include <sys/statvfs.h>
 #include <sys/utsname.h>
 #include "elf_needs.h"
+#include "ca_certs.h"
 #include "utf8_cut.h"
 #include <sys/wait.h>
 #include <signal.h>
@@ -106,6 +107,7 @@ void hub_update_host_libc(char *out, size_t out_size) {
 static int run_bounded(const char *const argv[], int timeout_s, char *out, size_t out_size);
 #endif
 
+#ifdef HAVE_CURL /* only the curl-based updater asks */
 /* The host's glibc version (the highest GLIBC_x.y its libc.so.6 defines,
  * read from that file's version table — elf_needs.c), or NULL when there is
  * none; asked once.  The same in a static and a glibc build, and in the Rust
@@ -119,6 +121,7 @@ static const char *host_glibc(void) {
   }
   return ver[0] ? ver : NULL;
 }
+#endif
 
 const char *hub_update_host_variant(void) { return HUB_UPDATE_VARIANT; }
 
@@ -271,14 +274,24 @@ static const char *const FAILBACK_BODY[] = {
   "    if [ -n \"$h\" ] && kill -0 \"$h\" 2>/dev/null; then\n",
   "      i=$((i + 1)); [ \"$i\" -ge \"$2\" ] && return 1\n",
   "      sleep 1\n",
-  "    elif ( set -C; echo $$ >\"$1.take\" ) 2>/dev/null; then\n",
-  "      # Only the holder of $1.take clears a stale $1, and only while it still\n",
-  "      # names the dead holder it saw: two waiters can never both take over.\n",
+  "    elif { rm -f \"$1.tk$$\"; ( set -C; echo $$ >\"$1.tk$$\" ) 2>/dev/null; } &&\n",
+  "         [ -s \"$1.tk$$\" ] && ln \"$1.tk$$\" \"$1.take\" 2>/dev/null; then\n",
+  "      # $1.take is only ever linked in with its pid already written, so it is\n",
+  "      # never empty (a full disk fails the write, and no name appears).  Only its\n",
+  "      # holder clears a stale $1, and only while it still names the dead holder it\n",
+  "      # saw: two waiters can never both take over.\n",
+  "      rm -f \"$1.tk$$\"\n",
   "      [ \"$(cat \"$1\" 2>/dev/null)\" = \"$h\" ] && rm -f \"$1\"\n",
   "      rm -f \"$1.take\"\n",
   "    else\n",
+  "      rm -f \"$1.tk$$\"\n",
   "      t=$(cat \"$1.take\" 2>/dev/null)\n",
-  "      [ -n \"$t\" ] && ! kill -0 \"$t\" 2>/dev/null && rm -f \"$1.take\"\n",
+  "      # An empty .take can only be an older script's, left by a failed write: look\n",
+  "      # once more, then remove it.\n",
+  "      if [ -z \"$t\" ] && [ -e \"$1.take\" ]; then\n",
+  "        sleep 1; t=$(cat \"$1.take\" 2>/dev/null)\n",
+  "        [ -z \"$t\" ] && rm -f \"$1.take\"\n",
+  "      elif [ -n \"$t\" ] && ! kill -0 \"$t\" 2>/dev/null; then rm -f \"$1.take\"; fi\n",
   "      i=$((i + 1)); [ \"$i\" -ge \"$2\" ] && return 1\n",
   "      sleep 1\n",
   "    fi\n",
@@ -435,9 +448,16 @@ static const char *const FAILBACK_BODY[] = {
   "  exit 1\n",
   "}\n",
   "\n",
+  "# CL-25: a saved pid is the installer's only while its command line says so.\n",
+  "ours() { # pid\n",
+  "  [ -n \"$SCRIPT\" ] && [ -r \"/proc/$1/cmdline\" ] || return 1\n",
+  "  case \"$(tr '\\0' ' ' <\"/proc/$1/cmdline\" 2>/dev/null)\" in *\"$SCRIPT\"*) return 0 ;; esac\n",
+  "  return 1\n",
+  "}\n",
+  "\n",
   "restore() { # reason\n",
   "  read_state\n",
-  "  [ -n \"$spid\" ] && [ \"$spid\" != \"$PPID\" ] && [ \"$spid\" != \"$$\" ] && kill \"$spid\" 2>/dev/null\n",
+  "  [ -n \"$spid\" ] && [ \"$spid\" != \"$PPID\" ] && [ \"$spid\" != \"$$\" ] && ours \"$spid\" && kill \"$spid\" 2>/dev/null\n",
   "  if alive; then\n",
   "    p=$(pid_now); kill \"$p\" 2>/dev/null\n",
   "    i=0\n",
@@ -455,9 +475,12 @@ static const char *const FAILBACK_BODY[] = {
   "    set_state failback-gave-up \"\" \"$1; could not restore the previous build\"\n",
   "    return\n",
   "  fi\n",
-  "  [ -f \"$CFG.prev\" ] && cp -f \"$CFG.prev\" \"$CFG\"\n",
+  "  cn=\"\"\n",
+  "  if [ -s \"$CFG.prev\" ]; then\n",
+  "    chmod 600 \"$CFG.prev\" && mv -f \"$CFG.prev\" \"$CFG\" || cn=\"; could not restore the previous config\"\n",
+  "  fi\n",
   "  rm -f \"$PIDF\"\n",
-  "  set_state restored \"\" \"$1\"\n",
+  "  set_state restored \"\" \"$1$cn\"\n",
   "  start_exe\n",
   "}\n",
   "\n",
@@ -504,7 +527,7 @@ static const char *const FAILBACK_BODY[] = {
   "    cron_edit add \"$FAILTAG\" \"$(fail_line)\"; exit $? ;;\n",
   "  phase) take_lock \"$LOCK\" 20 && set_state \"$2\" \"$3\" \"\" ;;\n",
   "  restore) take_lock \"$LOCK\" 20 && restore \"$2\" ;;\n",
-  "  done) take_lock \"$LOCK\" 20; finish ;;\n",
+  "  done) take_lock \"$LOCK\" 20 || exit 5; finish ;;\n",
   "  # A loop names its upgrade: a loop that outlived it stops here, touching nothing.\n",
   "  tick) [ -n \"${2:-}\" ] && [ \"$2\" != \"$ID\" ] && exit 1\n",
   "    take_lock \"$LOCK\" 2 || exit 0; tick ;;\n",
@@ -578,7 +601,7 @@ static bool failback_write(const char *path, const char *exe, const char *id, bo
     fputs(FAILBACK_BODY[i], f);
   (void)fchmod(fileno(f), 0700);
   /* On disk before it is renamed into place: cron runs it after a crash. */
-  bool synced = fflush(f) == 0 && fsync(fileno(f)) == 0;
+  bool synced = fflush(f) == 0 && !ferror(f) && fsync(fileno(f)) == 0;
   if (fclose(f) != 0 || !synced) {
     remove(path);
     return false;
@@ -601,17 +624,76 @@ static int failback_run(const char *arg) {
 }
 
 /* Takes the upgrade back out of cron and off the disk. */
-static void failback_clear(void) {
-  if (access(FAILBACK_FILE, X_OK) == 0) (void)failback_run("done");
+/* False when the script stays busy twice (exit 5): a tick holds its lock inside finish()
+ * and would delete what a new upgrade lays down (DL-27, as the Rust hub). */
+static bool failback_clear_checked(void) {
+  if (access(FAILBACK_FILE, X_OK) == 0) {
+    int rc = failback_run("done");
+    if (rc == 5) rc = failback_run("done");
+    if (rc == 5) return false;
+  }
   remove(FAILBACK_STATE);
   remove(FAILBACK_CONFIRM);
+  return true;
 }
+
+static void failback_clear(void) {
+  if (!failback_clear_checked()) {
+    remove(FAILBACK_STATE);
+    remove(FAILBACK_CONFIRM);
+  }
+}
+
+/* CL-26: an in-process rollback must not take its own safety net away before the
+ * old build is running.  The script is left in place with the state set to
+ * "restored": its tick starts the old build if the exec below fails or the
+ * build exits at once, and cleans up once it is alive.  No script, or a state
+ * that cannot be rewritten: the plain clear, as before. */
+static void failback_mark_restored(const char *why) {
+  char line[256], tmp[64];
+  FILE *f = access(FAILBACK_FILE, X_OK) == 0 ? fopen(FAILBACK_STATE, "r") : NULL;
+  bool got = f && fgets(line, sizeof(line), f) != NULL;
+  if (f) fclose(f);
+  char *bar = got ? strchr(line, '|') : NULL;
+  if (!bar || bar == line) {
+    failback_clear();
+    return;
+  }
+  if (strncmp(bar + 1, "restored|", 9) == 0 || strncmp(bar + 1, "failback-gave-up|", 17) == 0)
+    return; /* the script is already on it */
+  *bar = '\0';
+  usnprintf(tmp, sizeof(tmp), "%s.tmp", FAILBACK_STATE);
+  unlink(tmp);
+  int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+  f = fd >= 0 ? fdopen(fd, "w") : NULL;
+  if (!f) {
+    if (fd >= 0) close(fd);
+  } else {
+    char note[161];
+    size_t n = 0;
+    for (const char *q = why ? why : ""; *q && n < sizeof(note) - 1; q++)
+      if (*q != '|' && *q != '\r' && *q != '\n') note[n++] = *q;
+    note[n] = '\0';
+    fprintf(f, "%s|restored|%lld||%s\n", line, (long long)time(NULL), note);
+    if (fclose(f) == 0 && rename(tmp, FAILBACK_STATE) == 0) return;
+  }
+  unlink(tmp);
+  failback_clear();
+}
+
+/* CL-24: set when the confirm could not be written; the hub tick tries again
+ * while the state still says "started", or a good build is rolled back. */
+static bool g_confirm_retry = false;
 
 /* The new build is up and has proved it can do its job. */
 void hub_update_failback_confirm(void) {
   char line[256];
+  g_confirm_retry = false;
   FILE *f = fopen(FAILBACK_STATE, "r");
-  if (!f) return;
+  if (!f) {
+    if (errno != ENOENT) g_confirm_retry = true; /* a state we could not open is read again */
+    return;
+  }
   bool got = fgets(line, sizeof(line), f) != NULL;
   fclose(f);
   if (!got) return;
@@ -626,10 +708,16 @@ void hub_update_failback_confirm(void) {
   f = cfd >= 0 ? fdopen(cfd, "w") : NULL;
   if (!f) {
     if (cfd >= 0) close(cfd);
+    g_confirm_retry = true;
     return;
   }
   fprintf(f, "%s\n", line);
-  if (fclose(f) == 0) (void)rename(tmp, FAILBACK_CONFIRM);
+  if (fclose(f) != 0 || rename(tmp, FAILBACK_CONFIRM) != 0) g_confirm_retry = true;
+}
+
+/* From the hub tick: a confirm that failed is written again. */
+void hub_update_failback_confirm_retry(void) {
+  if (g_confirm_retry) hub_update_failback_confirm();
 }
 
 /* Why this build is running instead of the one asked for: the note the script
@@ -763,6 +851,7 @@ bool hub_update_cron_tick(const char *exe) {
     const char *arg = cron_helper_run_arg(exe, &fail);
     if (!arg) {
       usnprintf(g_cron_status, sizeof(g_cron_status), "failed:%s", fail);
+      g_cron_ours = false; /* a failed check is not "ours": no later line may overwrite it */
       g_cron_next = now + CRON_CHECK_SECS;
     } else {
       pid_t pid = fork();
@@ -779,6 +868,7 @@ bool hub_update_cron_tick(const char *exe) {
       } else {
         remove(CRON_HELPER);
         usnprintf(g_cron_status, sizeof(g_cron_status), "failed:cannot start the helper");
+        g_cron_ours = false; /* a failed check is not "ours": no later line may overwrite it */
       }
       /* Set before it finishes: an order that arrives meanwhile clears this, and
        * must not be overwritten when this child ends. */
@@ -815,6 +905,60 @@ bool hub_update_install_in_progress(void) {
   return kill((pid_t)pid, 0) == 0;
 }
 
+
+/* The same bytes?  Both regular files, read in blocks. */
+static bool rollback_same_bytes(const char *a, const char *b) {
+  FILE *fa = fopen(a, "rb"), *fb = fopen(b, "rb");
+  bool same = fa && fb;
+  while (same) {
+    char x[4096], y[4096];
+    size_t nx = fread(x, 1, sizeof(x), fa), ny = fread(y, 1, sizeof(y), fb);
+    if (nx != ny || memcmp(x, y, nx) != 0) same = false;
+    else if (nx == 0) break;
+  }
+  if (fa) fclose(fa);
+  if (fb) fclose(fb);
+  return same;
+}
+
+/* Keep the live config under `saved` until the binary is back (UP-5).  A
+ * rollback runs in the one process that holds the pid lock, so a `saved` that
+ * exists when it starts is always a leftover of an earlier rollback that died
+ * or could not clean up (never a live one).  The leftover must neither block
+ * every later rollback nor be destroyed, as it may be the only copy of a
+ * config: the same file as the live config (a hard link) or one with its bytes
+ * is dropped; a different one is kept as <saved>.old and the live config is
+ * linked afresh. */
+static bool rollback_save_live(const char *saved) {
+  if (link(HUB_CONFIG_FILE, saved) == 0) return true;
+  int err = errno;
+  struct stat a, b;
+  if (err != EEXIST || lstat(saved, &a) != 0 || !S_ISREG(a.st_mode) ||
+      lstat(HUB_CONFIG_FILE, &b) != 0) {
+    hub_log_error("[UPGRADE] Could not save the live config as %s: %s\n", saved, strerror(err));
+    return false;
+  }
+  if (a.st_dev == b.st_dev && a.st_ino == b.st_ino) return true; /* the same file: a link */
+  if (rollback_same_bytes(saved, HUB_CONFIG_FILE)) {
+    if (unlink(saved) != 0) {
+      hub_log_error("[UPGRADE] Could not remove the leftover %s: %s\n", saved, strerror(errno));
+      return false;
+    }
+  } else {
+    char old[PATH_MAX];
+    usnprintf(old, sizeof(old), "%s.old", saved);
+    if (rename(saved, old) != 0) {
+      hub_log_error("[UPGRADE] Could not set aside the leftover %s: %s\n", saved, strerror(errno));
+      return false;
+    }
+    hub_log_warning("[UPGRADE] A different config was left at %s; kept as %s\n", saved, old);
+  }
+  if (link(HUB_CONFIG_FILE, saved) != 0) {
+    hub_log_error("[UPGRADE] Could not save the live config as %s: %s\n", saved, strerror(errno));
+    return false;
+  }
+  return true;
+}
 
 /* ---- Rollback -----------------------------------------------------------
  * Put back the binary and config an upgrade retained, then restart onto them.
@@ -854,12 +998,9 @@ bool hub_update_rollback(hub_state_t *state, const char *reason) {
       hub_log_error("[UPGRADE] Could not read %s: %s\n", prev_cfg, strerror(errno));
       return false;
     }
-    /* Preserve an existing recovery copy. A failed link leaves both configs alone. */
-    if (link(HUB_CONFIG_FILE, saved_cfg) != 0) {
-      hub_log_error("[UPGRADE] Could not save the live config as %s: %s\n",
-                    saved_cfg, strerror(errno));
-      return false;
-    }
+    /* A failed link leaves both configs alone; a leftover .live from an
+     * earlier rollback is dealt with, never overwritten and never a block. */
+    if (!rollback_save_live(saved_cfg)) return false;
     cfg_replaced = live.st_dev != retained.st_dev || live.st_ino != retained.st_ino;
     if (cfg_replaced && rename(prev_cfg, HUB_CONFIG_FILE) != 0) {
       hub_log_error("[UPGRADE] Could not restore %s: %s\n", prev_cfg, strerror(errno));
@@ -888,7 +1029,7 @@ bool hub_update_rollback(hub_state_t *state, const char *reason) {
   if (cfg_restored && unlink(saved_cfg) != 0)
     hub_log_error("[UPGRADE] Could not remove %s: %s\n", saved_cfg, strerror(errno));
   remove(HUB_UPGRADE_MARKER_FILE);
-  failback_clear();
+  failback_mark_restored(reason ? reason : "the upgrade was aborted");
 
   /* Not over a restored config: it is the retained build's own file, and
    * this build would write it in its format (2.5.0+: a PBKDF2 count older
@@ -976,37 +1117,6 @@ static size_t write_file_callback(void *ptr, size_t size, size_t nmemb, void *us
   return fwrite(ptr, 1, real, cf->fp);
 }
 
-/* A statically linked release binary carries the CA-bundle path of the distro
- * it was built on (Alpine: /etc/ssl/certs/ca-certificates.crt), which RHEL /
- * Rocky / Fedora do not have — every https fetch would then fail closed.  If
- * that compiled-in bundle is missing here, point curl at the first readable
- * bundle this host does have.  A distro-built (dynamic) libcurl's default is
- * right for its own host and is left alone.  Peer verification stays on
- * either way; this only chooses which trust store it uses. */
-static void hub_update_set_ca(CURL *h) {
-#if LIBCURL_VERSION_NUM >= 0x074600 /* 7.70: curl_version_info()->cainfo */
-  static const char *const bundles[] = {
-      "/etc/ssl/certs/ca-certificates.crt",               /* Debian/Ubuntu/Alpine */
-      "/etc/pki/tls/certs/ca-bundle.crt",                 /* RHEL/Rocky/Fedora    */
-      "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", /* RHEL (extracted)     */
-      "/etc/ssl/ca-bundle.pem",                           /* openSUSE             */
-      "/etc/ssl/cert.pem",                                /* Alpine/BSD           */
-  };
-  const curl_version_info_data *vi = curl_version_info(CURLVERSION_NOW);
-  if (vi && vi->age >= CURLVERSION_SEVENTH && vi->cainfo &&
-      access(vi->cainfo, R_OK) == 0)
-    return;
-  for (size_t i = 0; i < sizeof(bundles) / sizeof(bundles[0]); i++) {
-    if (access(bundles[i], R_OK) == 0) {
-      curl_easy_setopt(h, CURLOPT_CAINFO, bundles[i]);
-      return;
-    }
-  }
-#else
-  (void)h;
-#endif
-}
-
 /* Manifest reads made from the event loop (a PREPARE answer, the admin console
  * release list) run on a short budget: the hub serves nothing while curl
  * blocks, and a peer link that misses its pings is a worse outcome than a
@@ -1023,6 +1133,13 @@ static void curl_common(CURL *h, const char *url) {
   curl_easy_setopt(h, CURLOPT_CONNECTTIMEOUT, g_fetch_quick ? 5L : 30L);
   curl_easy_setopt(h, CURLOPT_TIMEOUT,
                    g_fetch_quick ? g_fetch_quick : HUB_UPDATE_FETCH_TIMEOUT);
+#if LIBCURL_VERSION_NUM >= 0x075700 /* 7.87.0: CURLOPT_QUICK_EXIT */
+  /* M-27: a main-loop fetch must end when its limit does.  With the threaded
+   * resolver curl_easy_cleanup() waits for a lookup that hangs; QUICK_EXIT lets
+   * it return and leaves the resolver thread to finish and free its own data.
+   * Older libcurl has no such option and keeps waiting. */
+  if (g_fetch_quick) (void)curl_easy_setopt(h, CURLOPT_QUICK_EXIT, 1L);
+#endif
   /* Fail-closed transport: a 404 page is not a manifest.  Without
    * FAILONERROR curl reports CURLE_OK for a 4xx/5xx and hands the error body
    * to the caller, so a missing release tree arrives as a signature failure
@@ -1031,7 +1148,7 @@ static void curl_common(CURL *h, const char *url) {
    * with. */
   curl_easy_setopt(h, CURLOPT_FAILONERROR, 1L);
   UPDATER_SET_PROTOCOLS(h);
-  hub_update_set_ca(h);
+  (void)ca_curl_apply(h);
 }
 
 static bool fetch_url(const char *url, hub_http_response_t *response) {
@@ -1125,13 +1242,23 @@ static bool verify_sha256(const char *filepath, const char *expected_hash) {
   unsigned char buf[4096];
   size_t n;
   bool ok = true;
-  while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
-    if (EVP_DigestUpdate(ctx, buf, n) != 1) {
+  for (;;) {
+    n = fread(buf, 1, sizeof(buf), f);
+    int err = errno;
+    if (n && EVP_DigestUpdate(ctx, buf, n) != 1) {
       ok = false;
       break;
     }
+    if (ferror(f)) {
+      if (err == EINTR) {
+        clearerr(f);
+        continue;
+      }
+      ok = false;
+      break;
+    }
+    if (feof(f)) break;
   }
-  if (ferror(f)) ok = false;
   fclose(f);
   if (ok) ok = (EVP_DigestFinal_ex(ctx, hash, &hash_len) == 1);
   EVP_MD_CTX_free(ctx);
@@ -1287,7 +1414,8 @@ static char *fetch_verified_manifest(const char *base, const char **err) {
 /* A short-lived copy of a VERIFIED manifest per tree URL, for the callers
  * that run on the event loop (a plan step, `upgrade start`, a roll-up
  * presence burst): one fetch serves them all.  Only text that passed the
- * signature check is stored; a failure is never cached.  The manifest is
+ * signature check is stored; a failure is only remembered for
+ * MANIFEST_FAIL_TTL_S (M-21), never as text.  The manifest is
  * public data, so freeing is enough.  Returns a malloc'd copy the caller
  * may tokenise and must free, as fetch_verified_manifest does. */
 #define MANIFEST_CACHE_SLOTS 4
@@ -1298,6 +1426,17 @@ static struct {
   char *text;
   time_t at; /* CLOCK_MONOTONIC seconds */
 } g_man_cache[MANIFEST_CACHE_SLOTS];
+
+/* M-21: a failed read is remembered for MANIFEST_FAIL_TTL_S per tree, with the
+ * message it gave, so one request that asks about many nodes asks a dead
+ * release server once.  The same answer comes back as the failed fetch gave
+ * (callers see NULL and the same *err); the admin's next command clears it. */
+#define MANIFEST_FAIL_TTL_S 15
+static struct {
+  char tree[600];
+  const char *err; /* a string literal of fetch_verified_manifest, NULL = free */
+  time_t at;       /* CLOCK_MONOTONIC seconds */
+} g_man_fail[MANIFEST_CACHE_SLOTS];
 
 static time_t man_cache_now(void) {
   struct timespec ts;
@@ -1311,6 +1450,7 @@ void hub_update_manifest_cache_clear(void) {
   for (int i = 0; i < MANIFEST_CACHE_SLOTS; i++) {
     free(g_man_cache[i].text);
     g_man_cache[i].text = NULL;
+    g_man_fail[i].err = NULL;
   }
 }
 
@@ -1333,8 +1473,25 @@ static char *fetch_manifest_cached(const char *tree, const char **err) {
     }
     if (g_man_cache[i].at < g_man_cache[oldest].at) oldest = i;
   }
+  int fail_slot = 0;
+  for (int i = 0; i < MANIFEST_CACHE_SLOTS; i++) {
+    if (g_man_fail[i].err && now - g_man_fail[i].at >= MANIFEST_FAIL_TTL_S) g_man_fail[i].err = NULL;
+    if (g_man_fail[i].err && strcmp(g_man_fail[i].tree, tree) == 0) {
+      *err = g_man_fail[i].err;
+      return NULL;
+    }
+    if (!g_man_fail[i].err) fail_slot = i;
+    else if (g_man_fail[fail_slot].err && g_man_fail[i].at < g_man_fail[fail_slot].at) fail_slot = i;
+  }
   char *m = fetch_verified_manifest(tree, err);
-  if (!m) return NULL;
+  if (!m) {
+    if (*err && strlen(tree) < sizeof(g_man_fail[0].tree)) {
+      usnprintf(g_man_fail[fail_slot].tree, sizeof(g_man_fail[fail_slot].tree), "%s", tree);
+      g_man_fail[fail_slot].err = *err;
+      g_man_fail[fail_slot].at = man_cache_now();
+    }
+    return NULL;
+  }
   size_t len = strlen(m);
   if (len == 0 || len > MANIFEST_CACHE_MAX || strlen(tree) >= sizeof(g_man_cache[0].tree)) return m;
   int slot = free_slot >= 0 ? free_slot : oldest;
@@ -1439,6 +1596,17 @@ static const char *row_cpu_missing(const hub_manifest_row_t *r) {
   return NULL;
 }
 
+/* Can a host of arch/libc take a row with these columns?  A binary row with libc "any" is a
+ * static Linux build: only gnu / musl hosts take it; source fits any libc.  Shared by
+ * row_fits_host and hub_update_has_build. */
+static bool row_platform_fits(const char *row_arch, const char *row_libc, const char *row_kind,
+                              const char *arch, const char *libc) {
+  if (strcmp(row_arch, "any") != 0 && strcasecmp(row_arch, arch) != 0) return false;
+  if (strcmp(row_libc, "any") == 0)
+    return strcasecmp(row_kind, "bin") != 0 || strcmp(libc, "gnu") == 0 || strcmp(libc, "musl") == 0;
+  return strcasecmp(row_libc, libc) == 0;
+}
+
 /* `why` (may be NULL) says what does not fit.  A binary row with libc "any"
  * is a static Linux build: only Linux hosts (gnu / musl) take it.  A gnu row
  * whose libc_min is newer than this host's known glibc is skipped without a
@@ -1448,13 +1616,8 @@ static bool row_fits_host(const hub_manifest_row_t *r, char *why, size_t why_siz
   hub_update_host_arch(arch, sizeof(arch));
   hub_update_host_libc(libc, sizeof(libc));
   if (why && why_size) why[0] = '\0';
-  if (strcmp(r->arch, "any") != 0 && strcasecmp(r->arch, arch) != 0) {
-    if (why) usnprintf(why, why_size, "no artifact for this host arch/libc");
-    return false;
-  }
-  bool linux_host = strcmp(libc, "gnu") == 0 || strcmp(libc, "musl") == 0;
   bool bin = strcasecmp(r->kind, "bin") == 0;
-  if (strcmp(r->libc, "any") == 0 ? (bin && !linux_host) : strcasecmp(r->libc, libc) != 0) {
+  if (!row_platform_fits(r->arch, r->libc, r->kind, arch, libc)) {
     if (why) usnprintf(why, why_size, "no artifact for this host arch/libc");
     return false;
   }
@@ -1790,12 +1953,12 @@ bool hub_update_can_take(const char *target_ver, const char *variant,
     usnprintf(reason, reason_size, "%s", verr ? verr : "manifest fetch failed");
     return false;
   }
-  hub_manifest_row_t row;
-  memset(&row, 0, sizeof(row));
+  hub_manifest_row_t rows[MANIFEST_CANDIDATES_MAX]; /* the stage tries each in turn: so does this */
   g_select_variant = want_variant;
-  bool picked = manifest_select(manifest, target_ver, &row, reason, reason_size);
+  int ncand = manifest_candidates(manifest, target_ver, rows, MANIFEST_CANDIDATES_MAX, reason,
+                                  reason_size);
   free(manifest);
-  if (!picked) {
+  if (ncand == 0) {
     /* Can't run this build here — would the other one?  Say so, never
      * switch: which build a node runs is the admin's call. */
     const char *other = strcmp(want_variant, "c") == 0 ? "rs" : "c";
@@ -1824,17 +1987,27 @@ bool hub_update_can_take(const char *target_ver, const char *variant,
     return false;
   }
   g_select_variant = NULL;
-  if (strncmp(strrchr(row.url, '/') ? strrchr(row.url, '/') + 1 : row.url,
-              "irchub-", 7) != 0) {
-    usnprintf(reason, reason_size, "manifest artifact is not a irchub release");
-    return false;
-  }
   char exe[PATH_MAX];
   ssize_t el = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
   if (el <= 0) return true; /* unknown: the commit's own check will say */
   exe[el] = '\0';
-  return preflight_host(exe, HUB_CONFIG_FILE, row.url, row.size, row.kind,
-                        want_variant, reason, reason_size);
+  /* One candidate that fits is enough; when none does, the best one's reason is told. */
+  char first[320] = "", why[320];
+  for (int i = 0; i < ncand; i++) {
+    const hub_manifest_row_t *row = &rows[i];
+    const char *base = strrchr(row->url, '/') ? strrchr(row->url, '/') + 1 : row->url;
+    if (strncmp(base, "irchub-", 7) != 0) {
+      if (!first[0]) usnprintf(first, sizeof(first), "manifest artifact is not a irchub release");
+      continue;
+    }
+    if (preflight_host(exe, HUB_CONFIG_FILE, row->url, row->size, row->kind, want_variant, why,
+                       sizeof(why)))
+      return true;
+    if (!first[0]) usnprintf(first, sizeof(first), "%s", why);
+    if (strncmp(why, "net: cannot reach", 17) == 0) break; /* the host does not answer: no 8 s for each row */
+  }
+  usnprintf(reason, reason_size, "%s", first);
+  return false;
 }
 
 /* List the distinct versions a release tree offers, newest first — what
@@ -2086,6 +2259,15 @@ static void stage_fail(const char *code, const char *note) {
   _exit(1);
 }
 
+/* CL-04: the staged build reaches the disk before it counts as staged, so a
+ * power loss after the swap cannot leave an empty or partial binary. */
+static bool stage_fsync_file(const char *path) {
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return false;
+  bool ok = fsync(fd) == 0;
+  return close(fd) == 0 && ok;
+}
+
 /* The whole job, in the child. */
 /* One candidate, in the stage child: fetch, verify, unpack, build (source),
  * -selftest, and keep it as new in the worker directory.  False with *code / why on any
@@ -2150,7 +2332,9 @@ static bool stage_one(const hub_manifest_row_t *row, const char **code, char *wh
   if (rc != 0)
     STAGE_NO("selftest", "new build failed its selftest: %.*s",
              uprec(out[0] ? out : (rc < 0 ? "timed out" : "it exited with an error"), 200), out[0] ? out : (rc < 0 ? "timed out" : "it exited with an error"));
+  if (!stage_fsync_file(bin)) STAGE_NO("dir", "could not sync the staged build");
   if (rename(bin, staged) != 0) STAGE_NO("dir", "could not keep the staged build");
+  (void)fsync_parent(staged);
 #undef STAGE_NO
   run_bounded(rmb, 60, NULL, 0);
   return true;
@@ -2225,17 +2409,20 @@ static void stage_stop(pid_t pid) {
   (void)waitpid(pid, NULL, 0);
 }
 
-/* A hub's STAGE.  Starting again for the same build is a no-op, so a repeat costs
- * nothing. */
+/* A hub's STAGE.  Starting again for the same run and build is a no-op, so a repeat costs
+ * nothing; a changed version or variant restarts the stage. */
 void hub_update_stage_start(const char *exe, const char *id, const char *ver, const char *variant) {
-  if (g_stage_id[0] && strcmp(g_stage_id, id) == 0 && (g_stage_pid > 0 || g_stage_ready)) return;
+  const char *want_var = (variant && variant[0]) ? variant : hub_update_host_variant();
+  if (g_stage_id[0] && strcmp(g_stage_id, id) == 0 && strcmp(g_stage_ver, ver) == 0 &&
+      strcmp(g_stage_var, want_var) == 0 &&
+      (g_stage_pid > 0 || (g_stage_ready && access(STAGE_DIR "/new", X_OK) == 0)))
+    return; /* a ready stage whose files are gone is restarted below */
   hub_update_stage_clear();
   stage_rm();
   usnprintf(g_stage_id, sizeof(g_stage_id), "%s", id);
   usnprintf(g_stage_ver, sizeof(g_stage_ver), "%s", ver);
   /* UP-9: the build this stage is for; a COMMIT naming another one must not use it */
-  usnprintf(g_stage_var, sizeof(g_stage_var), "%s",
-            (variant && variant[0]) ? variant : hub_update_host_variant());
+  usnprintf(g_stage_var, sizeof(g_stage_var), "%s", want_var);
   usnprintf(g_stage_phase, sizeof(g_stage_phase), "fetching");
   g_stage_code[0] = g_stage_note[0] = '\0';
   g_stage_started = time(NULL);
@@ -2293,6 +2480,12 @@ void hub_update_stage_clear(void) {
   if (g_stage_id[0]) stage_rm();
   g_stage_id[0] = g_stage_phase[0] = '\0';
   g_stage_ready = false;
+}
+
+/* Clear the stage only when it belongs to run `id`: a late abort of an
+ * older run must not drop the build staged for a newer one. */
+void hub_update_stage_clear_for(const char *id) {
+  if (id && id[0] && strcmp(g_stage_id, id) == 0) hub_update_stage_clear();
 }
 
 /* True when the hub should hear: "phase|code|note" in out, with the run's id. */
@@ -2401,8 +2594,8 @@ int hub_update_stage_main(const char *ver, const char *variant, const char *work
   return 1; /* stage_child ends in _exit */
 }
 
-/* The last report could not be sent (no hub link, or the driver's peer link is
- * down): say the current state again on the next tick. */
+/* The last report could not be sent (link unavailable or send rejected);
+ * say the current state again on the next tick. */
 void hub_update_stage_unsaid(void) { g_stage_said = 0; }
 
 /* A stage belongs to one process: whatever a dead one left is rubbish. */
@@ -2456,6 +2649,16 @@ time_t hub_update_tidy_due(const char *exe) {
   return t ? t + HUB_UPGRADE_TIDY_SECS : 0;
 }
 
+/* Removes one kept file: true when it was removed, false when it was not there; any other
+ * failure is logged and counted in *errs. */
+static bool tidy_remove(const char *path, int *errs) {
+  if (remove(path) == 0) return true;
+  if (errno == ENOENT) return false;
+  (*errs)++;
+  hub_log_warning("[UPGRADE] Could not remove %s: %s\n", path, strerror(errno));
+  return false;
+}
+
 /* Once a minute from the hub tick.  `busy`: an upgrade or plan is active on
  * this hub (the caller's state); a marker, an install or a stage here count
  * too.  True when it removed something. */
@@ -2470,12 +2673,13 @@ bool hub_update_tidy_tick(const char *exe, bool busy) {
   char pe[PATH_MAX + 8], pc[PATH_MAX];
   time_t t = tidy_newest(exe, pe, sizeof(pe), pc, sizeof(pc));
   if (!t || now < t + HUB_UPGRADE_TIDY_SECS) return false;
-  bool had_exe = exe && exe[0] && access(pe, F_OK) == 0, had_cfg = access(pc, F_OK) == 0;
-  if (had_exe) remove(pe);
-  if (had_cfg) remove(pc);
+  bool had_exe = false, had_cfg = false, had_failed = false;
+  int errs = 0;
+  if (exe && exe[0]) had_exe = tidy_remove(pe, &errs);
+  had_cfg = tidy_remove(pc, &errs);
   char failed[PATH_MAX + 8];
   usnprintf(failed, sizeof(failed), "%s.failed", exe ? exe : "");
-  bool had_failed = exe && exe[0] && remove(failed) == 0;
+  if (exe && exe[0]) had_failed = tidy_remove(failed, &errs);
   int stages = 0;
   DIR *d = opendir(".");
   if (d) {
@@ -2487,8 +2691,10 @@ bool hub_update_tidy_tick(const char *exe, bool busy) {
       }
     closedir(d);
   }
+  if (errs > 0) next = now + 3600; /* a file that will not go: look again in an hour */
+  if (!(had_exe || had_cfg || had_failed || stages > 0)) return false;
   hub_log_info("[UPGRADE] Removed what the last upgrade kept for rollback (previous build: %s, "
-               "previous config: %s, failed build: %s, set-aside stages: %d) after %d days\n",
+               "previous config: %s, failed build: %s, set-aside stages scheduled: %d) after %d days\n",
                had_exe ? "yes" : "no", had_cfg ? "yes" : "no", had_failed ? "yes" : "no", stages,
                HUB_UPGRADE_TIDY_SECS / 86400);
   return true;
@@ -2768,7 +2974,10 @@ bool hub_update_commit(hub_state_t *state, const char *upgrade_id,
    * more before removing the state, the script and upgrade.sh: whatever this
    * upgrade had written by then would go with them (nightly 2026-11-06).
    * "done" waits on the lock a tick holds, so that tick is over when it returns. */
-  failback_clear();
+  if (!failback_clear_checked()) {
+    *err = "previous failback cleanup incomplete";
+    return false;
+  }
 
   /* Flush the live config, then snapshot the pair we may have to restore.
    * Both are copied: <exe> stays in place until the new one is renamed over it,
@@ -2833,6 +3042,8 @@ bool hub_update_commit(hub_state_t *state, const char *upgrade_id,
   remove(prev_exe);
   remove(prev_cfg); /* holds the hub key: no leftover snapshot */
   remove(HUB_UPGRADE_MARKER_FILE);
+  /* CL-03: the old build is still in place, so start it rather than leave the hub down. */
+  execl(state->executable_path, state->executable_path, (char *)NULL);
   exit(1);
 }
 
@@ -2874,8 +3085,7 @@ bool hub_update_has_build(const char *root, const char *variant, const char *ver
                                  hash, deps, kind, a, l) < 5)
       continue;
     if (!version_eq(v, ver)) continue;
-    if ((!strcmp(a, "any") || !strcasecmp(a, arch)) && (!strcmp(l, "any") || !strcasecmp(l, libc)))
-      found = true;
+    if (row_platform_fits(a, l, kind, arch, libc)) found = true;
   }
   free(manifest);
   return found;
@@ -3043,6 +3253,7 @@ void hub_update_stage_start(const char *exe, const char *id, const char *ver, co
   (void)exe; (void)id; (void)ver; (void)variant;
 }
 void hub_update_stage_clear(void) {}
+void hub_update_stage_clear_for(const char *id) { (void)id; }
 int hub_update_stage_state(const char *id, const char *ver, const char *variant, char *code,
                            size_t code_size, char *note, size_t note_size) {
   (void)id; (void)ver; (void)variant;

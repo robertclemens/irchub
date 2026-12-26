@@ -88,7 +88,7 @@ bool console_ctl_write(int fd, const char *text) {
   size_t off = 0, total = 4 + len;
   int waits = 0;
   while (off < total) {
-    ssize_t n = send(fd, buf + off, total - off, MSG_NOSIGNAL);
+    ssize_t n = send(fd, buf + off, total - off, MSG_NOSIGNAL | MSG_DONTWAIT);
     if (n > 0) {
       off += (size_t)n;
       continue;
@@ -249,10 +249,22 @@ static csess_t *g_sessions;
 static unsigned char g_ctl_in[8192];
 static size_t g_ctl_len;
 
+/* Monotonic, so grace, idle and eviction age survive a clock step; shifted
+ * once to the wall clock's epoch, as the UI's clock display and its minute
+ * redraw are aligned to wall time. */
 static long long now_ms(void) {
-  struct timeval tv;
-  gettimeofday(&tv, NULL);
-  return (long long)tv.tv_sec * 1000 + tv.tv_usec / 1000;
+  static long long off;
+  static bool have_off;
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  long long mono = (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+  if (!have_off) {
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    off = (long long)tv.tv_sec * 1000 + tv.tv_usec / 1000 - mono;
+    have_off = true;
+  }
+  return mono + off;
 }
 
 static void ctl_log(int level, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
@@ -636,10 +648,16 @@ static int cb_core_fd(socket_t fd, int revents, void *ud) {
         sess_drop(x, "frame from the hub too large");
         return 0;
       }
-      unsigned char *nb = realloc(x->core_in, cap);
+      /* malloc + copy + wipe: realloc would leave the old block unwiped */
+      unsigned char *nb = malloc(cap);
       if (!nb) {
         sess_drop(x, "out of memory");
         return 0;
+      }
+      if (x->core_in) {
+        memcpy(nb, x->core_in, x->core_in_len);
+        secure_wipe(x->core_in, x->core_in_cap);
+        free(x->core_in);
       }
       x->core_in = nb;
       x->core_in_cap = cap;
@@ -675,6 +693,7 @@ static int cb_core_fd(socket_t fd, int revents, void *ud) {
   if (off) {
     memmove(x->core_in, x->core_in + off, x->core_in_len - off);
     x->core_in_len -= off;
+    secure_wipe(x->core_in + x->core_in_len, off);
   }
   return 0;
 }
@@ -820,13 +839,31 @@ static void sess_new(int fd, const char *ip) {
   g_sessions = x;
 }
 
+/* Give a closing console up to 250 ms to take its last output (ssh_disconnect
+ * does not flush): the window, libssh's out buffer and the socket.  100 ms when
+ * the hub stops: its main loop waits for this thread.  It is one thread for
+ * every console, so it also stops at once when the socket takes no more data:
+ * a client that does not read must not hold up the others. */
+static void sess_drain(csess_t *x) {
+  long long end = now_ms() + (g_stop ? 100 : 250);
+  for (;;) {
+    sess_flush(x);
+    if (ssh_get_status(x->s) & (SSH_CLOSED | SSH_CLOSED_ERROR)) break;
+    if (!x->ch || !ssh_channel_is_open(x->ch) || now_ms() >= end) break;
+    if (ui_term_out(x->ui)->len == 0 && !(ssh_get_status(x->s) & SSH_WRITE_PENDING)) break;
+    struct pollfd pf = {.fd = ssh_get_fd(x->s), .events = POLLOUT};
+    if (pf.fd < 0 || poll(&pf, 1, 0) != 1 || !(pf.revents & POLLOUT)) break;
+    ssh_event_dopoll(x->ev, 50);
+  }
+}
+
 static void sess_free(csess_t *x) {
   const char *uwhy = NULL;
   bool ui_closed = x->ui && ui_closing(x->ui, &uwhy);
   const char *why = x->drop ? x->why : ui_closed ? uwhy : "closed";
   if (x->ui) {
     ui_goodbye(x->ui, why);
-    sess_flush(x);
+    sess_drain(x);
   }
   if (!x->authed && x->refused > 0) report_fail(x, "key refused");
   if (x->shell)
@@ -847,6 +884,7 @@ static void sess_free(csess_t *x) {
   ssh_free(x->s);
   if (x->ev) ssh_event_free(x->ev);
   ui_free(x->ui);
+  if (x->core_in) secure_wipe(x->core_in, x->core_in_cap);
   free(x->core_in);
   secure_wipe(x, sizeof(*x));
   free(x);
@@ -977,6 +1015,7 @@ static void *console_main(void *arg) {
   g_ev = ssh_event_new();
   if (!g_ev) {
     g_stop = 1;
+    shutdown(g_ctl, SHUT_RDWR);   /* the core sees EOF and stops the console */
     return NULL;
   }
   ssh_event_add_fd(g_ev, g_ctl, POLLIN, cb_ctl, NULL);
@@ -1012,6 +1051,7 @@ static void *console_main(void *arg) {
   if (g_bind) ssh_bind_free(g_bind);
   g_bind = NULL;
   ssh_finalize();
+  shutdown(g_ctl, SHUT_RDWR);   /* ended by itself: the core sees EOF */
   return NULL;
 }
 

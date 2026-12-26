@@ -11,8 +11,7 @@
  *      slot (0-based) of slots = the bots of one origin with this first
  *      server; with slots > 1 a dial waits for a second t where
  *      t % (slots * pace_gap) == slot * pace_gap (one host, one clock);
- *      no uuids (2.5.5) = unplaced: no server has room under maxperhost,
- *      the bot stays off IRC until a new order
+ *      no uuids = no current candidates; U distinguishes placed from unplaced
  *      a bot's server order, computed by the hubs (never stored on a hub,
  *      cached by the bot; server order plan 2026-11-24)
  *   I: <hub-seen ip>|<its fcrdns name|->|<irc src ip|->|<its fcrdns name|->|
@@ -32,8 +31,18 @@
  * SHA-256(<net_id> "|" <key>) with the RFC 9562 version-8 / variant bits set,
  * where <key> = lower(host without one trailing '.') ":" port.  Every entry
  * has an explicit port (1..65535): one typed without gets POOL_DEFAULT_PORT,
- * so "host" and "host:6667" are one entry; TLS is port 6697 (the bot's rule).  The same server added on any hub or bot is the same record, and a
- * value whose uuid does not match its own net_id/host/port is refused. */
+ * so "host" and "host:6667" are one entry.  The same server added on any hub or bot is the same record, and a
+ * value whose uuid does not match its own net_id/host/port is refused.
+ *
+ *   J: <uuid>|<verify|noverify|off>|<admin|auto>|<add|del>   (2.5.7, stamp ts)
+ *      the TLS setting of the S| entry <uuid>: its own record, so S| stays
+ *      byte for byte what 2.5.6 parses.  Any port.  `admin`: typed by an
+ *      admin; `auto`: decided by the hubs from the bots' certificate checks
+ *      (hub_pool.c), always stamped POOL_AUTO_TS so any admin record wins
+ *      after a split, and between two automatic ones verify beats noverify
+ *      (the byte-wise greater value wins a stamp tie, "verify" > "noverify").
+ *      A server with no J record was added before 2.5.7: on 6697 it is
+ *      "checking" (TLS, any certificate, the result reported), else off. */
 #ifndef POOL_REC_H
 #define POOL_REC_H
 
@@ -73,10 +82,24 @@
 #define POOL_I_LINE_MAX \
   (2 + 3 * (POOL_IP_TEXT_MAX + 1 + POOL_DNS_NAME_MAX + 1) + 20 + 16)
 #define POOL_U_LINE_MAX      (2 + 1 + 1 + 20 + 16)
+/* J| (2.5.7): tag + uuid + mode + by + op + separators + stamp, rounded up. */
+#define POOL_J_LINE_MAX      (2 + POOL_UUID_LEN + 1 + 8 + 1 + 5 + 1 + 3 + 1 + 20 + 16)
+#define POOL_AUTO_TS         1    /* the oldest stamp: any admin record is newer */
+#define POOL_TLS_DEFAULT_PORT 6697 /* a server with no J| on this port is "checking" */
 /* What I| and U| add to a bot's payload (one each). */
 #define POOL_IU_LINES_MAX    (POOL_I_LINE_MAX + POOL_U_LINE_MAX)
 
 typedef enum { POOL_OK = 0, POOL_WRONGNET, POOL_DISABLED } pool_state_t;
+
+/* The TLS setting of a server (J|).  Values are ordered loosest first. */
+typedef enum { POOL_TLS_OFF = 0, POOL_TLS_NOVERIFY, POOL_TLS_VERIFY } pool_tlsmode_t;
+
+typedef struct {
+  char uuid[POOL_UUID_LEN + 1];
+  pool_tlsmode_t mode;
+  bool by_auto;            /* decided by the hubs, not typed by an admin */
+  bool deleted;
+} pool_tls_t;
 
 typedef struct {
   char net_id[POOL_NET_ID_MAX + 1];
@@ -105,7 +128,7 @@ typedef struct {
   int slot;                /* 0..slots-1                                 */
   int slots;               /* 1..POOL_ORDER_SLOTS_MAX                    */
   int gap;                 /* the network's pace gap                     */
-  int n;                   /* 0..POOL_ORDER_MAX (0 = unplaced)           */
+  int n;                   /* 0..POOL_ORDER_MAX (0 = no current candidates)           */
   char ids[POOL_ORDER_MAX][POOL_UUID_LEN + 1];
 } pool_order_t;
 
@@ -119,11 +142,52 @@ typedef struct {
   char pub_name[POOL_DNS_NAME_MAX + 1]; /* its fcrdns name                 */
 } pool_addr_t;
 
+/* J| values (see the top).  parse: false on any shape error or a uuid that
+ * is not 36 lower-case hex-and-dash characters; `out` may be NULL.  format
+ * returns the length or -1. */
+bool pool_tls_parse(const char *value, pool_tls_t *out);
+int pool_tls_format(const pool_tls_t *t, char *buf, size_t cap);
+const char *pool_tls_mode_name(pool_tlsmode_t m);
+bool pool_tls_mode_parse(const char *s, pool_tlsmode_t *out);
+/* Is `s` shaped like a pool uuid (8-4-4-4-12 lower-case hex)? */
+bool pool_uuid_shape(const char *s);
+
+/* The bot's certificate-check reports (CMD_SERVER_REPORT, 2.5.7).  The frame
+ * is the 2.5.6 one, <uuid>|<kind>|<network>|<detail>, with a kind a 2.5.6 hub
+ * does not know (it reads the shape, then ignores the kind):
+ *   tlsok     the certificate verified             (detail empty)
+ *   tlsbad    a real certificate failure           (detail: reason[; names: n n])
+ *   tlsnoca   no CA certificates on this host      (detail: reason)
+ *   tlserr    the handshake failed for another reason (detail: reason)
+ *   tlsneeds  a plain connection got a TLS alert: this port expects TLS
+ * network is always empty.  The detail is printable ASCII, no '|', at most
+ * POOL_TLS_DETAIL_MAX bytes.  All of it is untrusted: pool_tls_detail_parse
+ * cuts and cleans what it takes. */
+#define POOL_TLS_REASON_MAX  120
+#define POOL_TLS_NAMES_MAX   120
+#define POOL_TLS_NAME_MAX    64
+#define POOL_TLS_DETAIL_MAX  (POOL_TLS_REASON_MAX + 9 + POOL_TLS_NAMES_MAX)
+bool pool_tls_kind_ok(const char *kind);
+/* Printable ASCII only (other bytes become '?'), '|' and ',' dropped to ' ',
+ * at most cap-1 bytes; returns the length. */
+size_t pool_tls_clean(const char *in, char *out, size_t cap);
+/* A name list: names of [A-Za-z0-9.*_:-] (at most POOL_TLS_NAME_MAX each),
+ * single-space separated; anything else in `in` is a separator.  Returns the
+ * length.  cap is at least POOL_TLS_NAMES_MAX + 1. */
+size_t pool_tls_clean_names(const char *in, char *out, size_t cap);
+/* detail <- reason ["; names: " names]; its length, or -1. */
+int pool_tls_detail_format(const char *reason, const char *names, char *out, size_t cap);
+/* The reverse, cleaned; either out may be NULL. */
+void pool_tls_detail_parse(const char *detail, char *reason, size_t rcap, char *names,
+                           size_t ncap);
+
 /* A net_id: 1..POOL_NET_ID_MAX of [a-z0-9-]. */
 bool pool_net_id_ok(const char *s);
 /* A host: 1..POOL_HOST_MAX of [A-Za-z0-9.-] not starting with '-', or a
  * bracketed IPv6 literal [hex:.]. */
 bool pool_host_ok(const char *s);
+/* pool_host_ok plus: a bracketed host must hold a real IPv6 address (admin entry). */
+bool pool_host_dialable(const char *s);
 /* A NETWORK= value: 1..POOL_NET_NAME_MAX printable ASCII, no '|' or ','. */
 bool pool_net_name_ok(const char *s);
 
@@ -142,8 +206,8 @@ int pool_net_format(const pool_net_t *n, char *buf, size_t cap);
 int pool_srv_format(const pool_srv_t *s, char *buf, size_t cap);
 
 /* R| values.  Format fills o->gen from the rest and returns the length or
- * -1; parse refuses a gen that does not match, a repeated or malformed id,
- * and an empty order.  `out` may be NULL. */
+ * -1; parse refuses a gen that does not match and a repeated or malformed id.
+ * An empty order (no ids) is valid: U| says why it is empty.  `out` may be NULL. */
 int pool_order_format(pool_order_t *o, char *buf, size_t cap);
 bool pool_order_parse(const char *value, pool_order_t *out);
 

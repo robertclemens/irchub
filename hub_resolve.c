@@ -78,28 +78,34 @@ static int lookup(const char *name, hub_resolve_result_t *out) {
   return out->err;
 }
 
+/* A lookup that did not get an answer (DNS down) is no answer about the name. */
+static bool dns_temporary(int rc) { return rc == EAI_AGAIN || rc == EAI_FAIL || rc == EAI_SYSTEM; }
+
 /* The PTR name of ip, kept only when it is a valid host name whose forward
- * lookup holds ip itself; "" otherwise.  Runs on a resolver thread. */
-static void fcrdns(const char *ip, char *out, size_t cap) {
+ * lookup holds ip itself; "" otherwise.  False when DNS gave no answer at all
+ * (temporary failure): the caller keeps what it held.  Runs on a resolver
+ * thread. */
+static bool fcrdns(const char *ip, char *out, size_t cap) {
   out[0] = '\0';
   struct sockaddr_storage ss;
   socklen_t sl = 0;
-  if (!hub_sockaddr_from_ip(ip, 0, &ss, &sl)) return;
+  if (!hub_sockaddr_from_ip(ip, 0, &ss, &sl)) return true;
   char host[1025]; /* NI_MAXHOST (not exposed under _POSIX_C_SOURCE) */
-  if (getnameinfo((const struct sockaddr *)&ss, sl, host, sizeof(host), NULL, 0, NI_NAMEREQD) != 0)
-    return;
+  int rc = getnameinfo((const struct sockaddr *)&ss, sl, host, sizeof(host), NULL, 0, NI_NAMEREQD);
+  if (rc != 0) return !dns_temporary(rc);
   host[sizeof(host) - 1] = '\0';
   size_t n = strnlen(host, sizeof(host));
   if (n > 0 && host[n - 1] == '.') host[--n] = '\0'; /* one root dot */
   for (size_t i = 0; i < n; i++)
     if (host[i] >= 'A' && host[i] <= 'Z') host[i] = (char)(host[i] - 'A' + 'a');
   /* a DNS answer is hostile too: only a plain LDH name is looked at */
-  if (n >= cap || !hub_hostname_valid(host)) return;
+  if (n >= cap || !hub_hostname_valid(host)) return true;
   struct addrinfo hints, *res = NULL;
   memset(&hints, 0, sizeof(hints));
   hints.ai_family = AF_UNSPEC;
   hints.ai_socktype = SOCK_STREAM;
-  if (getaddrinfo(host, NULL, &hints, &res) != 0) return;
+  rc = getaddrinfo(host, NULL, &hints, &res);
+  if (rc != 0) return !dns_temporary(rc);
   bool ok = false;
   int seen = 0;
   for (const struct addrinfo *a = res; a && !ok && seen < 64; a = a->ai_next, seen++) {
@@ -114,6 +120,20 @@ static void fcrdns(const char *ip, char *out, size_t cap) {
   }
   freeaddrinfo(res);
   if (ok) usnprintf(out, cap, "%s", host);
+  return true;
+}
+
+/* Under g_mu: take a lookup's result.  Not answered (DNS down): the held name
+ * stands, `changed` is left alone, and it is asked again after a miss's wait. */
+static void fc_store(fc_t *f, bool answered, const char *name, time_t now) {
+  if (answered) {
+    if (strcmp(f->name, name) != 0) f->changed = true; /* a first "" is no change */
+    usnprintf(f->name, sizeof(f->name), "%s", name);
+  } else if (f->name[0]) {
+    now -= HUB_FCRDNS_TTL - HUB_FCRDNS_NEG_TTL;
+  }
+  f->have = true;
+  f->at = now;
 }
 
 static void *resolver_main(void *arg) {
@@ -138,15 +158,12 @@ static void *resolver_main(void *arg) {
       pthread_mutex_unlock(&g_mu);
 
       char name[HUB_ADDR_MAX];
-      fcrdns(ip, name, sizeof(name));
+      bool answered = fcrdns(ip, name, sizeof(name));
 
       pthread_mutex_lock(&g_mu);
       g_fc_running--;
       /* the entry stays this ip's while it runs: eviction takes FC_DONE only */
-      if (!f->have || strcmp(f->name, name) != 0) f->changed = true;
-      usnprintf(f->name, sizeof(f->name), "%s", name);
-      f->have = true;
-      f->at = time(NULL);
+      fc_store(f, answered, name, time(NULL));
       f->st = FC_DONE;
       pthread_cond_broadcast(&g_cv); /* a waiting FCrDNS lookup may run now */
       pthread_mutex_unlock(&g_mu);
@@ -266,7 +283,7 @@ bool hub_fcrdns_name(const char *ip, char *out, size_t cap, time_t now) {
     fc_queue(f);
     if (f->st != FC_QUEUED) f->st = FC_FREE; /* no thread: asked again later */
   } else if (f && f->st == FC_DONE &&
-             now - f->at >= (f->name[0] ? HUB_FCRDNS_TTL : HUB_FCRDNS_NEG_TTL)) {
+             (now < f->at || now - f->at >= (f->name[0] ? HUB_FCRDNS_TTL : HUB_FCRDNS_NEG_TTL))) {
     fc_queue(f); /* stale: refreshed, the old answer stands meanwhile */
     if (f->st != FC_QUEUED) f->st = FC_DONE;
   }

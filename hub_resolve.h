@@ -2,11 +2,12 @@
  * docs/plans/2026-12-07_hub_hostname_plan.md).
  *
  * A peer address may be a host name.  getaddrinfo blocks, and the dial, hub
- * add and network join all run on the event loop, so those lookups go to one
- * resolver thread: hub_resolve_start queues a name, the thread looks it up,
- * and the core collects the answer with hub_resolve_take on a later pass of
- * the loop.  The thread starts with the first lookup (a hub whose peers are
- * all IP literals never starts it) and never touches hub_state_t.
+ * add and network join all run on the event loop, so those lookups go to a
+ * small pool of resolver threads (HUB_RESOLVE_THREADS): hub_resolve_start
+ * queues a name, a thread looks it up, and the core collects the answer with
+ * hub_resolve_take on a later pass of the loop.  The threads start with the
+ * first lookup (a hub whose peers are all IP literals never starts them) and
+ * never touch hub_state_t.
  *
  * -setup runs before the loop and asks with hub_resolve_now (blocking).
  *
@@ -50,7 +51,9 @@ typedef struct {
  * of an ip, kept only when it is a valid host name and resolves back to
  * that ip.  Answers are cached per ip (HUB_FCRDNS_CACHE entries, least
  * recently asked evicted), a confirmed name for HUB_FCRDNS_TTL, a miss
- * (no PTR, a bad name, no confirm, a DNS failure) for HUB_FCRDNS_NEG_TTL.
+ * (no PTR, a bad name, no confirm) for HUB_FCRDNS_NEG_TTL.  A DNS failure
+ * (no answer at all) keeps the name held, if any, and asks again after
+ * HUB_FCRDNS_NEG_TTL.
  * At most HUB_FCRDNS_RUNNING lookups run at once, so one thread is always
  * left for peer dials, which go first. */
 #define HUB_FCRDNS_CACHE   256

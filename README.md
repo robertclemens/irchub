@@ -57,6 +57,8 @@ sudo apt install build-essential cmake libssl-dev libcurl4-openssl-dev   # Debia
 sudo dnf install gcc make cmake openssl-devel libcurl-devel               # Fedora / RHEL
 ```
 
+A CA list on the host, usually the package `ca-certificates`: the hub downloads updates over HTTPS and checks the server against it. No list is built in; without one the hub runs, but cannot fetch updates, and says so in the log. `SSL_CERT_FILE=/path` names another file.
+
 The SSH console uses [libssh](https://www.libssh.org/) 0.12.2 (LGPL-2.1), built from the tarball in `third_party/` after a SHA-256 check and linked statically.
 
 ## Quick reference
@@ -84,7 +86,7 @@ ssh -i <ts>_admin_ed25519 -o IdentitiesOnly=yes -p 8001 admin@hub1.example.net
 hub add <ip> <port> <uuid> <name> <pubkey>     # link a hub (from its -id); do it on both hubs,
                                                # the link comes up on the next dial (up to 2 min)
 bot add <nick> <uuid> <pubkey>                 # register a bot (from its ircbot -id)
-server add irc.example.net:6697                # the IRC servers every bot dials from
+server add irc.example.net:6697 tls=verify     # the IRC servers every bot dials from (tls= off when not given)
 channel add #demo                              # every bot joins
 user add admin|oper <name> <pubkey> <mask> …   # more admins and opers
 
@@ -94,12 +96,14 @@ user add admin|oper <name> <pubkey> <mask> …   # more admins and opers
 ## Setup
 
 1. **Admin key.** The first admin runs `keygen <name>` on their own machine. The private files stay there. The hub only gets the `.public.b64`.
-2. **Hub.** `./irchub -setup` in the hub's directory. It makes the hub's own keypair (the private key lives only inside the encrypted config), registers the first admin and exits. `./irchub` starts it.
+2. **Hub.** `./irchub -setup` in the hub's directory. It makes the hub's own keypair (the private key lives only inside the encrypted config), registers the first admin and exits. `./irchub` starts it. A new network starts with option `h` on (see below).
 3. **Console.** `ssh -i <ts>_<name>_ed25519 -p <port> <name>@<hub>`. On first login, compare the host key with `./irchub -id` or `keygen --ssh-fingerprint hub_public.b64`. Only admins log in. `TERM=dumb` gives a plain line mode for scripts.
 4. **More hubs.** Set each one up the same way, then `hub add` each hub on the other.
-5. **Bots.** On the bot's machine, `ircbot -setup` (hub-managed) asks for each hub's address and public key, and prints the bot's UUID and key. Then run `bot add` in the console. The bot gets everything else from the hub, its IRC servers included (`server add`; the bots spread over them and check the network's `NETWORK=` name). Hub-managed is the recommended way to run bots.
+5. **Bots.** On the bot's machine, `ircbot -setup` (hub-managed) asks for each hub's address and public key, and prints the bot's UUID and key. Then run `bot add` in the console. The bot gets everything else from the hub, its IRC servers included (`server add`; the bots spread over them and check the network's `NETWORK=` name). Set `tls=verify` on every server that supports it: without a setting the connection is plain text, on port 6697 too. Hub-managed is the recommended way to run bots. With `h` on (a new network's default) a bot cannot push admins, opers, usermasks, channels or servers, so a hubless bot that joins with its own admins or IRC servers has them refused (the hub logs it): add them from the console (`user add`, `channel add`, `server add`).
 
-Admin flags: `+a` is a full admin. Otherwise pick letters: `b` bots, `c` channels, `h` hub, `o` opers, `s` servers, `u` upgrades. Opers are bound to `*` or a channel list. `option set h` limits all user, mask, key and channel changes to the hub console.
+Admin flags: `+a` is a full admin. Otherwise pick letters: `b` bots, `c` channels, `h` hub, `o` opers, `s` servers, `u` upgrades. Opers are bound to `*` or a channel list. `option set h` limits all user, mask, key and channel changes to the hub console. A network set up with 2.5.7 starts with `h` on (set at stamp 1, so any `option set` wins); an upgraded network keeps what it has, and a hub that joins a network takes the network's setting. `option set -` turns it off and asks first: any single bot could then create admins. `option list` and `hub show` warn while it is off.
+
+Clocks: linked hubs measure each other's clock (`hub stats`, `hub show <hub>`): a warning above 30 s, and a hub more than 60 s off from most of its linked hubs refuses console changes that replicate until its clock is fixed (views, `hub add`/`del`, `network join`, hub settings and `upgrade abort` still work). Replicated stamps may run at most 5 minutes ahead.
 
 ## Commanding bots from IRC
 
@@ -116,7 +120,7 @@ Admins and opers sign in to a bot with their `.private.b64`, using the client sc
 - Bot↔hub and hub↔hub traffic is AES-256-GCM with keys from X25519. Peers and bots authenticate with Ed25519.
 - No private key ever crosses the network. The hub never holds a bot's or an admin's private key.
 - `.irchub.cnf` is AES-256-GCM, keyed by PBKDF2-SHA256 at 600k rounds. `.irchub.pass` is bound to the machine and user (0600).
-- Per-IP connection limits and failed-auth blocking (`hub set conn …`), and allow/deny lists (`acl …`).
+- Per-IP connection limits and failed-auth blocking (`hub set conn …`), and allow/deny lists (`acl …`; with `global` a deny holds on every hub).
 - Key material is wiped from memory after use. The console log ring is `mlock`ed and kept out of core dumps.
 
 ## Files

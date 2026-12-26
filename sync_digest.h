@@ -28,8 +28,8 @@ typedef struct {
   char hex[SDG_HEX + 1];
 } sdg_entry_t;
 
-/* The digest of `packet` into `out`: its length, or -1 (a kind over
- * SDG_KIND_MAX bytes or more than SDG_KINDS_MAX kinds, `cap` too small, OOM,
+/* The digest of `packet` into `out`: its length, or -1 (an invalid kind
+ * or more than SDG_KINDS_MAX kinds, `cap` too small, OOM,
  * a digest failure). */
 long sdg_digest(const char *packet, size_t len, char *out, size_t cap);
 

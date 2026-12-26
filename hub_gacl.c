@@ -183,11 +183,11 @@ hub_gacl_t *hub_gacl_merge(hub_state_t *state, const hub_gacl_t *in, int *change
   bool was = hub_gacl_live(cur), touched = false;
   /* GA-2: equal stamps settle by the mesh tie rule (greater string wins), so
    * hubs that saw the same second's writes keep the same by/reason: the
-   * formatted tail "by_uuid|by_name(escaped)|by_hub|reason" for an add, the
-   * del_by text for a delete. */
+   * full formatted tail "by_uuid|by_name(escaped)|by_hub|reason" for an
+   * add, the del_by text for a delete. */
   bool add_tie = false;
   if (in->add_ts == cur->add_ts) {
-    char ta[320], tb[320];
+    char ta[GACL_LINE_MAX], tb[GACL_LINE_MAX];
     usnprintf(ta, sizeof(ta), "%s|%s|%s|%s", in->e.by_uuid, field_esc_tmp(in->e.by_name),
               in->by_hub, in->e.reason);
     usnprintf(tb, sizeof(tb), "%s|%s|%s|%s", cur->e.by_uuid, field_esc_tmp(cur->e.by_name),
@@ -240,6 +240,14 @@ int hub_gacl_purge(hub_state_t *state, time_t cutoff) {
   state->gacl_count = keep;
   if (purged) state->config_dirty = true;
   return purged;
+}
+
+/* A network join: the old network's entries, tombstones included, are not
+ * the new one's. */
+void hub_gacl_reset(hub_state_t *state) {
+  memset(state->gacl, 0, sizeof(state->gacl));
+  state->gacl_count = 0;
+  state->config_dirty = true;
 }
 
 /* The trusted loopback addresses: same host, as the console's loopback

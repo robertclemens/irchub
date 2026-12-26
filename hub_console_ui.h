@@ -28,6 +28,7 @@
 typedef struct {
   unsigned char *p;
   size_t len, cap;
+  bool oom;   /* an append failed: the output is incomplete, the session ends */
 } cbuf_t;
 
 void cbuf_add(cbuf_t *b, const void *data, size_t n);

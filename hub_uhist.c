@@ -255,7 +255,20 @@ bool hub_uhist_format(const uhist_view_t *v, char *out, size_t cap) {
 
 /* ---- Store ---------------------------------------------------------------- */
 
+/* While the config file loads, the history lines may come before the hs|
+ * line that stamps `upgrade keep` (2.5.6 wrote them in that order): hold up to
+ * the hard maximum and trim once at the end. */
+static bool uh_loading;
+
+void hub_uhist_load_begin(void) { uh_loading = true; }
+
+void hub_uhist_load_end(hub_state_t *state) {
+  uh_loading = false;
+  hub_uhist_trim(state);
+}
+
 int hub_uhist_keep(const hub_state_t *state) {
+  if (uh_loading) return MAX_UPGRADE_HISTORY;
   int k = state->uhist_keep_setting;
   return k >= 1 && k <= MAX_UPGRADE_HISTORY ? k : UHIST_DEFAULT_KEEP;
 }
@@ -288,23 +301,30 @@ void hub_uhist_trim(hub_state_t *state) {
   }
 }
 
+/* Every record goes (a network join: the old network's runs are not this one's). */
+void hub_uhist_clear(hub_state_t *state) {
+  for (int i = 0; i < MAX_UPGRADE_HISTORY; i++) uh_rec_free(&state->uhist[i]);
+  state->uhist_count = 0;
+}
+
 int hub_uhist_find(const hub_state_t *state, const char *id) {
   for (int i = 0; i < state->uhist_count; i++)
     if (strcmp(state->uhist[i].id, id) == 0) return i;
   return -1;
 }
 
-/* Merge a parsed body.  True when the store changed. */
-static bool uh_merge(hub_state_t *state, const uhist_view_t *v, const char *body) {
+/* Merge a parsed body.  1 when the store changed, 0 when it did not, -1 when it could
+ * not be stored (out of memory): that is no "unchanged". */
+static int uh_merge(hub_state_t *state, const uhist_view_t *v, const char *body) {
   int at = hub_uhist_find(state, v->id);
   if (at >= 0) {
     const uhist_rec_t *r = &state->uhist[at];
-    if (v->rev < r->rev || (v->rev == r->rev && strcmp(body, r->body) <= 0)) return false;
+    if (v->rev < r->rev || (v->rev == r->rev && strcmp(body, r->body) <= 0)) return 0;
   }
   char *copy = strdup(body);
   if (!copy) {
     hub_log_error("[UPGRADE] OOM storing upgrade history\n");
-    return false;
+    return -1;
   }
   if (at >= 0) uh_remove_at(state, at);
 
@@ -317,7 +337,7 @@ static bool uh_merge(hub_state_t *state, const uhist_view_t *v, const char *body
    * revision removed above is a change the caller must save and flood. */
   if (pos >= keep) {
     free(copy);
-    return at >= 0;
+    return at >= 0 ? 1 : 0;
   }
   if (state->uhist_count >= MAX_UPGRADE_HISTORY) {
     uh_remove_at(state, state->uhist_count - 1);
@@ -331,15 +351,15 @@ static bool uh_merge(hub_state_t *state, const uhist_view_t *v, const char *body
   usnprintf(n->id, sizeof(n->id), "%s", v->id);
   state->uhist_count++;
   hub_uhist_trim(state);
-  return true;
+  return 1;
 }
 
 bool hub_uhist_load_line(hub_state_t *state, const char *body) {
   uhist_view_t v;
   if (!hub_uhist_parse(body, &v)) return false;
-  uh_merge(state, &v, body);
+  bool stored = uh_merge(state, &v, body) >= 0; /* out of memory: refused, not "loaded" */
   hub_uhist_view_free(&v);
-  return true;
+  return stored;
 }
 
 /* ---- Wire ----------------------------------------------------------------- */
@@ -366,6 +386,17 @@ static void uh_flood(hub_state_t *state, const char *body, const hub_client_t *e
   }
 }
 
+/* First eight SHA-256 bytes, encoded as lowercase hex. */
+static bool uh_fingerprint(const char *body, char out[17]) {
+  unsigned char hash[32];
+  unsigned int len;
+  if (EVP_Digest(body, strlen(body), hash, &len, EVP_sha256(), NULL) != 1 ||
+      len != sizeof(hash)) return false;
+  for (size_t i = 0; i < 8; i++)
+    usnprintf(out + 2 * i, 3, "%02x", (unsigned int)hash[i]);
+  return true;
+}
+
 void hub_uhist_send_digest(hub_state_t *state, hub_client_t *c) {
   char d[UHIST_DIGEST_MAX];
   int o = usnprintf(d, sizeof(d), "D|%d|", hub_uhist_keep(state));
@@ -373,6 +404,11 @@ void hub_uhist_send_digest(hub_state_t *state, hub_client_t *c) {
     const uhist_rec_t *r = &state->uhist[i];
     o += usnprintf(d + o, sizeof(d) - (size_t)o, "%s%s:%lld:%lld", i ? "," : "", r->id, r->rev,
                   (long long)r->started);
+    if (c->p2_h) {
+      char fingerprint[17];
+      if (!uh_fingerprint(r->body, fingerprint)) return;
+      o += usnprintf(d + o, sizeof(d) - (size_t)o, ":%s", fingerprint);
+    }
   }
   hub_peer_enqueue_sync(state, c, CMD_UPGRADE_HISTORY, LANE_BULK, d, NULL, 0);
 }
@@ -390,10 +426,12 @@ static void uh_on_digest(hub_state_t *state, hub_client_t *from, const char *res
   struct {
     char id[64];
     long long rev, started;
+    char fingerprint[17];
   } peer[MAX_UPGRADE_HISTORY];
   int pn = 0;
   const char *p = end + 1;
-  while (*p && pn < MAX_UPGRADE_HISTORY) {
+  while (*p) {
+    if (pn >= MAX_UPGRADE_HISTORY) goto bad;
     const char *c1 = strchr(p, ':');
     if (!c1 || (size_t)(c1 - p) >= sizeof(peer[0].id)) goto bad;
     memcpy(peer[pn].id, p, (size_t)(c1 - p));
@@ -401,12 +439,22 @@ static void uh_on_digest(hub_state_t *state, hub_client_t *from, const char *res
     const char *c2 = strchr(c1 + 1, ':');
     if (!c2 || !uh_num(c1 + 1, (size_t)(c2 - c1 - 1), &peer[pn].rev)) goto bad;
     const char *q = strchr(c2 + 1, ',');
-    size_t sl = q ? (size_t)(q - c2 - 1) : strlen(c2 + 1);
+    const char *entry_end = q ? q : c2 + 1 + strlen(c2 + 1);
+    const char *c3 = memchr(c2 + 1, ':', (size_t)(entry_end - c2 - 1));
+    peer[pn].fingerprint[0] = '\0';
+    if (c3) {
+      if (entry_end - c3 - 1 != 16 || strspn(c3 + 1, "0123456789abcdef") != 16)
+        goto bad;
+      memcpy(peer[pn].fingerprint, c3 + 1, 16);
+      peer[pn].fingerprint[16] = '\0';
+    }
+    size_t sl = (size_t)((c3 ? c3 : entry_end) - c2 - 1);
     if (!uh_num(c2 + 1, sl, &peer[pn].started)) goto bad;
     if (!uh_id_ok(peer[pn].id)) goto bad;
     pn++;
     if (!q) break;
     p = q + 1;
+    if (!*p) goto bad;
   }
 
   int oldest = -1;
@@ -420,7 +468,12 @@ static void uh_on_digest(hub_state_t *state, hub_client_t *from, const char *res
     for (int j = 0; j < pn; j++)
       if (strcmp(peer[j].id, r->id) == 0) at = j;
     if (at >= 0) {
-      if (peer[at].rev < r->rev) uh_send_record(state, from, r->body);
+      char fingerprint[17];
+      if (peer[at].rev < r->rev ||
+          (peer[at].rev == r->rev && peer[at].fingerprint[0] &&
+           uh_fingerprint(r->body, fingerprint) &&
+           strcmp(peer[at].fingerprint, fingerprint) != 0))
+        uh_send_record(state, from, r->body);
       continue;
     }
     /* Outside its window: it would evict this straight away. */
@@ -450,7 +503,7 @@ void hub_uhist_process(hub_state_t *state, hub_client_t *from, const char *paylo
                     hub_who_client(state, from));
     return;
   }
-  if (uh_merge(state, &v, body)) {
+  if (uh_merge(state, &v, body) > 0) {
     state->config_dirty = true;
     uh_flood(state, body, from);
   }
@@ -462,6 +515,9 @@ void hub_uhist_process(hub_state_t *state, hub_client_t *from, const char *paylo
 bool hub_uhist_put_own(hub_state_t *state, uhist_view_t *v) {
   int at = hub_uhist_find(state, v->id);
   v->rev = at >= 0 ? (state->uhist[at].rev >= UHIST_REV_MAX ? UHIST_REV_MAX : state->uhist[at].rev + 1) : 1;
+  /* a clock stepped back during the run leaves `started` ahead of now: the parse below
+   * (and every other hub) would refuse the record, and this hub its own upgrade */
+  if (v->started > (long long)time(NULL) + LWW_MAX_FUTURE) v->started = (long long)time(NULL);
   char *body = malloc(UHIST_LINE_MAX);
   if (!body) {
     hub_log_error("[UPGRADE] OOM recording upgrade %s\n", v->id);
@@ -473,13 +529,15 @@ bool hub_uhist_put_own(hub_state_t *state, uhist_view_t *v) {
     free(body);
     return false;
   }
-  if (uh_merge(state, &checked, body)) {
+  int merged = uh_merge(state, &checked, body);
+  if (merged > 0) {
     state->config_dirty = true;
     uh_flood(state, body, NULL);
   }
   free(body);
   hub_uhist_view_free(&checked);
-  return hub_config_write(state);
+  /* not stored (out of memory): saving the old state would claim the new record */
+  return merged >= 0 && hub_config_write(state);
 }
 
 /* What the plan's earlier steps recorded as the admin who typed it. */
@@ -548,8 +606,8 @@ void hub_uhist_boot(hub_state_t *state) {
       }
     }
     if (amend) {
-      hub_uhist_put_own(state, &v);
-      changed = true;
+      if (hub_uhist_put_own(state, &v)) changed = true;
+      else hub_log_warning("[UPGRADE] Could not amend the history of run %s after the restart\n", ids[i]);
     }
     hub_uhist_view_free(&v);
   }

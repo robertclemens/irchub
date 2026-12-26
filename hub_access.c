@@ -10,6 +10,7 @@
 #include "utf8_cut.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -155,6 +156,14 @@ bool hub_uflag_put(hub_state_t *state, const char *uuid, const char *flags, time
   return true;
 }
 
+/* A live (active) user record of this hub. */
+static bool live_user_here(const hub_state_t *state, const char *uuid) {
+  for (int u = 0; u < state->user_record_count; u++)
+    if (state->user_records[u].is_active && strcmp(state->user_records[u].uuid, uuid) == 0)
+      return true;
+  return false;
+}
+
 /* Store a uc| if it wins LWW.  true = stored (a change). */
 bool hub_uchan_put(hub_state_t *state, const char *uuid, const char *chan, bool active,
                    time_t ts) {
@@ -162,8 +171,12 @@ bool hub_uchan_put(hub_state_t *state, const char *uuid, const char *chan, bool 
     return false;
   hub_uchan_record_t *r = hub_uchan_find(state, uuid, chan);
   if (!r) {
-    /* a tombstone older than the last purge is not re-created */
-    if (!active && hub_purge_floor_blocks(state, ts)) return false;
+    /* A tombstone older than the last purge is not re-created -- except a
+     * "*" del of a live oper, the one hub_access_purge keeps: without it
+     * hub_access_migrate would make that oper global (2026-12-22). */
+    if (!active && hub_purge_floor_blocks(state, ts) &&
+        !(strcmp(chan, "*") == 0 && live_user_here(state, uuid)))
+      return false;
     if (state->uchan_record_count >= MAX_HUB_CHAN_BINDS) {
       hub_log_warning("[ACCESS] Binding table full (%d): uc| %s for %s dropped\n",
                       MAX_HUB_CHAN_BINDS, chan, hub_who(state, 'u', uuid));
@@ -174,7 +187,17 @@ bool hub_uchan_put(hub_state_t *state, const char *uuid, const char *chan, bool 
     usnprintf(r->uuid, sizeof(r->uuid), "%s", uuid);
     usnprintf(r->chan, sizeof(r->chan), "%s", chan);
   } else if (!hub_lww_accepts(ts, active, r->timestamp, r->is_active)) {
-    return false;
+    /* The name matches without case, so two hubs can hold the same binding
+     * as #Ops and #ops and repair it for ever.  Same stamp and state: both
+     * keep the byte-wise smaller spelling; a newer record brings its own
+     * (below).  A 2.5.6 hub never changes a spelling, so against it this only
+     * ever moves towards the smaller one and ends: no worse than before. */
+    if (ts != r->timestamp || active != r->is_active || strcmp(chan, r->chan) >= 0) return false;
+    usnprintf(r->chan, sizeof(r->chan), "%s", chan);
+    state->config_dirty = true;
+    return true;
+  } else if (chan != r->chan) { /* hub_chan_cascade_del passes the record's own name: no self copy */
+    usnprintf(r->chan, sizeof(r->chan), "%s", chan);
   }
   r->is_active = active;
   r->timestamp = ts;
@@ -238,6 +261,17 @@ static int split_pipes(char *v, char **f, int max) {
   return n;
 }
 
+/* A stamp field: decimal digits only, in range (never "123junk" read as 123). */
+static bool ts_field(const char *s, time_t *out) {
+  if (!s || *s < '0' || *s > '9') return false;
+  char *end = NULL;
+  errno = 0;
+  long long v = strtoll(s, &end, 10);
+  if (*end || errno == ERANGE) return false;
+  *out = (time_t)v;
+  return true;
+}
+
 /* One record body (after "uf|" / "uc|").  kind 'f' or 'c'.  *changed set when
  * it was stored; false on a malformed line.  need_user: drop a record whose
  * user this hub does not hold (peer sync, bot push: the a|/o| lines come
@@ -259,12 +293,15 @@ bool hub_access_ingest(hub_state_t *state, char kind, const char *body, bool nee
     if (!known) return false;
   }
   bool ok;
+  time_t ts;
   if (kind == 'f') {
-    if (n != 3) return false;
-    ok = hub_uflag_put(state, f[0], f[1], (time_t)atoll(f[2]));
+    if (n != 3 || !ts_field(f[2], &ts)) return false;
+    ok = hub_uflag_put(state, f[0], f[1], ts);
   } else {
-    if (n != 4 || (strcmp(f[2], "add") != 0 && strcmp(f[2], "del") != 0)) return false;
-    ok = hub_uchan_put(state, f[0], f[1], f[2][0] == 'a', (time_t)atoll(f[3]));
+    if (n != 4 || (strcmp(f[2], "add") != 0 && strcmp(f[2], "del") != 0) ||
+        !ts_field(f[3], &ts))
+      return false;
+    ok = hub_uchan_put(state, f[0], f[1], f[2][0] == 'a', ts);
   }
   if (changed) *changed = ok;
   return true;
@@ -367,10 +404,7 @@ int hub_access_purge(hub_state_t *state, time_t cutoff) {
   int o = 0, dropped = 0;
   for (int i = 0; i < state->uchan_record_count; i++) {
     const hub_uchan_record_t *r = &state->uchan_records[i];
-    bool live_user = false;
-    for (int u = 0; u < state->user_record_count && !live_user; u++)
-      live_user = state->user_records[u].is_active &&
-                  strcmp(state->user_records[u].uuid, r->uuid) == 0;
+    bool live_user = live_user_here(state, r->uuid);
     if (!r->is_active && (cutoff == 0 || r->timestamp < cutoff) &&
         !(live_user && strcmp(r->chan, "*") == 0)) {
       dropped++;
@@ -431,7 +465,12 @@ void hub_user_chans(hub_state_t *state, const char *uuid, char *out, size_t cap)
     if (!r->is_active || strcmp(r->uuid, uuid) != 0) continue;
     int w = usnprintf(out + o, cap - o, "%s%s", o ? "," : "", r->chan);
     if (w < 0 || (size_t)w >= cap - o) {
-      out[o] = '\0';
+      /* the rest does not fit: end on ",..." so the list does not look complete */
+      while (o && o + 5 > cap) {
+        while (o && out[--o] != ',') {}
+      }
+      if (cap >= 4) usnprintf(out + o, cap - o, "%s...", o ? "," : "");
+      else out[0] = '\0';
       return;
     }
     o += (size_t)w;

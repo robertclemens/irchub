@@ -1,6 +1,7 @@
 /* Admin console replies as records — the builder.  hub_reply.h for the
  * grammar.  Main thread only; a reply lives for one admin command. */
 #include "hub_reply.h"
+#include "hub.h"
 #include "utf8_cut.h"
 #include "field_codec.h"
 #include <stdio.h>
@@ -16,17 +17,31 @@ static void grow(char **p, size_t *cap, size_t need, bool *oom) {
   if (need <= *cap) return;
   size_t c = *cap ? *cap : 1024;
   while (c < need) c *= 2;
-  char *np = realloc(*p, c);
+  /* malloc + copy + wipe: a reply can hold a channel key */
+  char *np = malloc(c);
   if (!np) {
     *oom = true;
     return;
+  }
+  if (*p) {
+    memcpy(np, *p, *cap);
+    secure_wipe(*p, *cap);
+    free(*p);
   }
   *p = np;
   *cap = c;
 }
 
 static void line_add(reply_t *r, const char *s, size_t n) {
-  if (r->oom) return;
+  if (r->oom || r->over) return;
+  /* a record past what the reply can still take is dropped whole: stop
+   * buffering it */
+  size_t room = CONSOLE_REPLY_MAX - REPLY_MORE_RESERVE;
+  size_t used = r->len + (r->len ? 1 : 0);
+  if (r->dropped || used > room || r->line_len + n > room - used) {
+    r->over = true;
+    return;
+  }
   grow(&r->line, &r->line_cap, r->line_len + n + 1, &r->oom);
   if (r->oom) return;
   memcpy(r->line + r->line_len, s, n);
@@ -40,7 +55,7 @@ static void commit(reply_t *r) {
   r->in_line = false;
   if (r->oom) return;
   size_t need = r->len + (r->len ? 1 : 0) + r->line_len;
-  if (r->dropped || need > CONSOLE_REPLY_MAX - REPLY_MORE_RESERVE) {
+  if (r->dropped || r->over || need > CONSOLE_REPLY_MAX - REPLY_MORE_RESERVE) {
     r->dropped++;
     r->line_len = 0;
     return;
@@ -57,6 +72,7 @@ static void commit(reply_t *r) {
 static void start(reply_t *r, const char *type) {
   commit(r);
   r->in_line = true;
+  r->over = false;
   r->line_len = 0;
   line_add(r, type, strlen(type));
 }
@@ -161,6 +177,8 @@ const char *reply_text(reply_t *r) {
 }
 
 void reply_free(reply_t *r) {
+  if (r->p) secure_wipe(r->p, r->cap);
+  if (r->line) secure_wipe(r->line, r->line_cap);
   free(r->p);
   free(r->line);
   memset(r, 0, sizeof(*r));

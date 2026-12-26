@@ -18,16 +18,29 @@
 /* ==========================================================================
  * Byte buffers
  * ========================================================================== */
-void cbuf_add(cbuf_t *b, const void *data, size_t n) {
-  if (n == 0) return;
-  if (b->len + n > b->cap) {
-    size_t cap = b->cap ? b->cap : 4096;
-    while (cap < b->len + n) cap *= 2;
-    unsigned char *np = realloc(b->p, cap);
-    if (!np) return;   /* out of memory: output is lost, the session goes on */
-    b->p = np;
-    b->cap = cap;
+/* Room for n more bytes; false (and b->oom) when it cannot be had.  The old
+ * block is wiped: it may hold a typed key. */
+static bool cbuf_room(cbuf_t *b, size_t n) {
+  if (b->len + n <= b->cap) return true;
+  size_t cap = b->cap ? b->cap : 4096;
+  while (cap < b->len + n) cap *= 2;
+  unsigned char *np = malloc(cap);
+  if (!np) {
+    b->oom = true;
+    return false;
   }
+  if (b->p) {
+    memcpy(np, b->p, b->len);
+    secure_wipe(b->p, b->cap);
+    free(b->p);
+  }
+  b->p = np;
+  b->cap = cap;
+  return true;
+}
+
+void cbuf_add(cbuf_t *b, const void *data, size_t n) {
+  if (n == 0 || !cbuf_room(b, n)) return;
   memcpy(b->p + b->len, data, n);
   b->len += n;
 }
@@ -48,11 +61,13 @@ static void cbuf_addf(cbuf_t *b, const char *fmt, ...) {
 
 void cbuf_consume(cbuf_t *b, size_t n) {
   if (n >= b->len) {
+    if (b->p) secure_wipe(b->p, b->len);
     b->len = 0;
     return;
   }
   memmove(b->p, b->p + n, b->len - n);
   b->len -= n;
+  secure_wipe(b->p + b->len, n);
 }
 
 void cbuf_free(cbuf_t *b) {
@@ -381,7 +396,7 @@ enum { RQ_USER = 0, RQ_PRE, RQ_VIEW_UPG, RQ_VIEW_STATS, RQ_VIEW_RUN };
  * (D2): what it reads, and what the question is built from. */
 enum pre {
   PRE_NONE = 0, PRE_BOT_DEL, PRE_PEER_DEL, PRE_OPT, PRE_USER_DEL,
-  PRE_USER_KEY, PRE_UPG_START, PRE_NET_JOIN
+  PRE_USER_KEY, PRE_UPG_START, PRE_NET_JOIN, PRE_POOL_TLS
 };
 
 typedef struct {
@@ -391,6 +406,7 @@ typedef struct {
   char audit[320];       /* what the audit line says was asked */
   int  audit_level;
   int  mode;             /* FMT_MODE_* */
+  char run_id[64];       /* RQ_VIEW_RUN: the run asked for */
 } pending_rq_t;
 
 #define MAX_PENDING_RQ 16
@@ -413,7 +429,7 @@ typedef struct {
   unsigned char payload[1024];
   size_t        len;
   char          arg[256];      /* the object: uuid, #, name, flags        */
-  char          extra[2][256]; /* upgrade start: hub=, nodes= */
+  char          extra[2][CONSOLE_INPUT_MAX]; /* upgrade start: hub=, nodes= (never cut: M-18) */
   pending_rq_t  rq;
 } pend_cmd_t;
 
@@ -546,16 +562,17 @@ enum bk {
   B_CHAN_MODES, B_BAN, B_NET_SET, B_USER_CHAN, B_CHAN_KICK, B_POOL, B_NET_JOIN, B_FLOOD
 };
 
-#define POOL_ADD_USAGE "server add <host[:port]> [weight=<1-100>] [max=<0-100>]"
+#define POOL_ADD_USAGE \
+  "server add <host[:port]> [tls=verify|noverify|off] [weight=<1-100>] [max=<0-100>]"
 #define POOL_SET_USAGE \
-  "server set <host[:port]|uuid> [weight=<1-100>] [max=<0-100>] [enabled=on|off] [port=<1-65535>]"
+  "server set <host[:port]|uuid> [tls=verify|noverify|off] [weight=<1-100>] [max=<0-100>] [enabled=on|off] [port=<1-65535>]"
 
 /* A server setting typed as two words ("port 6697"): the words server add
  * and server set take. */
 static bool pool_set_key(const char *w, bool add) {
-  static const char *const keys[] = {"weight", "max", "enabled", "port"};
+  static const char *const keys[] = {"weight", "max", "tls", "enabled", "port"};
   for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++)
-    if (!strcmp(w, keys[i])) return !add || i < 2;
+    if (!strcmp(w, keys[i])) return !add || i < 3;
   return false;
 }
 
@@ -626,13 +643,13 @@ static const cmd_def_t CMDS[] = {
   {"channel", "kick", CMD_ADMIN_KICK_USER, B_CHAN_KICK, 2, 0, CF_NONE, 0, NULL, "channel kick <#chan> <nick> [reason]", "have one opped bot kick a user (never a bot or authorised user)", NULL},
   {"channel", "ban", CMD_ADMIN_BAN, B_BAN, 2, 0, CF_NONE, 0, NULL, "channel ban <#chan|*> <mask> [<min>|perm] [sticky] [reason]", "the same as ban add: list a ban, and one opped bot sets it now", NULL},
   {"server", "list", CMD_ADMIN_POOL, B_POOL, 0, 0, CF_NONE, 0, NULL, "server list", "the IRC servers every hub-managed bot dials from, and the bots on each", NULL},
-  {"server", "add", CMD_ADMIN_POOL, B_POOL, 1, 4, CF_NONE, 0, NULL, POOL_ADD_USAGE, "add a server to the pool (or bring back a removed one)", NULL},
-  {"server", "set", CMD_ADMIN_POOL, B_POOL, 2, 8, CF_NONE, 0, NULL, POOL_SET_USAGE, "change one server's weight, cap, port or whether bots use it", NULL},
+  {"server", "add", CMD_ADMIN_POOL, B_POOL, 1, 4, CF_NONE, 0, NULL, POOL_ADD_USAGE, "add a server to the pool (or bring back a removed one); tls= says how bots connect (off when not given)", NULL},
+  {"server", "set", CMD_ADMIN_POOL, B_POOL, 2, 8, CF_NONE, PRE_POOL_TLS, NULL, POOL_SET_USAGE, "change one server's tls setting, weight, cap, port or whether bots use it", NULL},
   {"server", "del", CMD_ADMIN_POOL, B_POOL, 1, 1, CF_YN, 0, NULL, "server del <host[:port]|uuid> [force]", "remove a server (asks y/N; the last usable one only with force)", NULL},
   {"server", "clear", CMD_ADMIN_POOL, B_POOL, 1, 0, CF_NONE, 0, NULL, "server clear <host[:port]|uuid>", "undo a wrong-network flag", NULL},
   {"server", "order", CMD_ADMIN_POOL, B_POOL, 0, 1, CF_NONE, 0, NULL, "server order [nick|uuid]", "each bot's assigned server and where it is now; name one for its whole order", NULL},
   {"server", "rebalance", CMD_ADMIN_POOL, B_POOL, 0, 1, CF_NONE, 0, NULL, "server rebalance [force|stop]", "how many bots are off their assigned server; force moves them there in waves", NULL},
-  {"server", "network", CMD_ADMIN_POOL, B_POOL, 0, 4, CF_NONE, 0, NULL, "server network [show | set name=<NETWORK> alias=<a,b,...|-> pace=<0-600> maxperhost=<0-100>]", "the IRC network the bots check for: show it, or set its name, other names, the pace gap, maxperhost", NULL},
+  {"server", "network", CMD_ADMIN_POOL, B_POOL, 0, 5, CF_NONE, 0, NULL, "server network [show | set name=<NETWORK> alias=<a,b,...|-> pace=<0-600> maxperhost=<0-100>]", "the IRC network the bots check for: show it, or set its name, other names, the pace gap, maxperhost", NULL},
   {"network", "show", CMD_ADMIN_NETWORK, B_FIXED, 0, 0, CF_NONE, 0, "show", "network show", "this hub's network id, whether it is sealed, the hubs the network knows, held bots", NULL},
   {"network", "join", CMD_ADMIN_NETWORK, B_NET_JOIN, 6, 0, CF_YN, PRE_NET_JOIN, NULL, "network join <netid> <ip|host> <port> <uuid> <name|-> <key>", "join a network (only a hub with no hubs and no bots; asks y/N)", "netid: network show on a hub of it; the rest as hub add"},
   {"ban", "list", CMD_ADMIN_BAN, B_BAN, 0, 1, CF_NONE, 0, NULL, "ban list [#chan|*]", "the network's listed bans (one channel, or * = every channel)", NULL},
@@ -643,7 +660,7 @@ static const cmd_def_t CMDS[] = {
   {"upgrade", "status", CMD_ADMIN_UPGRADE_STATUS, B_FIXED, 0, 0, CF_NONE, 0, "", "upgrade status", "the upgrade run on this hub", NULL},
   {"upgrade", "releases", CMD_ADMIN_UPGRADE_STATUS, B_UPG_RELEASES, 0, 0, CF_NONE, 0, NULL, "upgrade releases", "releases both products offer, and the nodes", NULL},
   {"upgrade", "history", CMD_ADMIN_UPGRADE_STATUS, B_UPG_HISTORY, 0, 1, CF_NONE, 0, NULL, "upgrade history [<run>]", "the last upgrade runs; <run> shows one with every node", NULL},
-  {"upgrade", "keep", CMD_ADMIN_UPGRADE_STATUS, B_UPG_KEEP, 1, 1, CF_NONE, 0, NULL, "upgrade keep <1-20>", "how many runs every hub keeps (default 10)", NULL},
+  {"upgrade", "keep", CMD_ADMIN_UPGRADE_STATUS, B_UPG_KEEP, 1, 0, CF_NONE, 0, NULL, "upgrade keep <1-20>", "how many runs every hub keeps (default 10)", NULL},
   {"upgrade", "start", CMD_ADMIN_UPGRADE_NET, B_UPG_START, 1, 4, CF_YN, PRE_UPG_START, NULL, "upgrade start bot=<ver> [hub=<ver>] [nodes=<a,b=c>]", "start a rolling network upgrade (shows the plan, asks y/N)", NULL},
   {"upgrade", "abort", CMD_ADMIN_UPGRADE_STATUS, B_FIXED, 0, 0, CF_YN, 0, "abort", "upgrade abort", "stop the run and roll back", NULL},
   {"upgrade", "continue", CMD_ADMIN_UPGRADE_STATUS, B_FIXED, 0, 0, CF_YN, 0, "continue", "upgrade continue", "resume an upgrade on hold, leaving behind the node it waits for", NULL},
@@ -1025,19 +1042,22 @@ static const struct {
    "ip|host port uuid name key\tone hub of that network, as hub add takes it",
    "network join 3f9a0c...e1c1 203.0.113.5 7777 <uuid> hub1 <key>"},
   {"server", "add",
-   "host[:port]\tthe server; no port = 6667; 6697 is TLS\n"
+   "host[:port]\tthe server; no port = 6667\n"
+   "tls=\tverify (a bad certificate is refused), noverify (encrypted, any certificate) or off "
+   "(plain text; the default, on every port)\n"
    "weight=\t1-100 (default 1): a weight-2 server takes twice the bots\n"
    "max=\t0-100 (default 0, no cap): at most this many bots start on it",
-   "server add irc.example.net\nserver add irc.example.net:6697 weight=2 max=20"},
+   "server add irc.example.net\nserver add irc.example.net:6697 tls=verify weight=2 max=20"},
   {"server", "set",
    "host[:port]|uuid\tas server list shows it (a host alone: its only entry)\n"
+   "tls=\tverify, noverify or off: how bots connect (any port)\n"
    "weight=\t1-100: its share of the bots\nmax=\t0-100 (0 = no cap): at most this many start on it\n"
    "enabled=\toff: no bot dials it (bots on it stay); on: back in use\n"
-   "port=\t1-65535: move it to another port (6697 = TLS)\n"
+   "port=\t1-65535: move it to another port (its tls setting goes with it)\n"
    "force\twith enabled=off on the last usable server\n"
    "key value\tthe same as key=value (port 6697); several in one line",
-   "server set irc.example.net weight=3\nserver set irc.example.net enabled=off\n"
-   "server set irc.example.net port 6697"},
+   "server set irc.example.net tls=verify\nserver set irc.example.net weight=3\n"
+   "server set irc.example.net enabled=off\nserver set irc.example.net port 6697"},
   {"server", "del",
    "host[:port]|uuid\tas server list shows it; bots on it stay until they disconnect\n"
    "force\tneeded for the last usable server: without one no bot can reconnect",
@@ -1116,6 +1136,15 @@ typedef struct {
   "weights 1, 1 and 2 and 8 bots, up to 4 start on the weight-2 server and 2 on each other.  "    \
   "Every usable server stays in every bot's order as a fallback.  A new value applies at each "   \
   "bot's next connect; server rebalance force moves them now."
+#define SRV_TLS_TEXT                                                                            \
+  "verify: the bot checks the server's certificate against the host's CA list "  \
+  "and the name it dialled; a bad certificate is refused before anything is sent, and the "  \
+  "bot tries the name's next address, then the next server.  noverify: TLS with any certificate "          \
+  "(encrypted, the server's identity unchecked).  off: plain text, on every port.  Any port can be TLS: "   \
+  "no tls= means off, 6697 included.  A server added before 2.5.7 has no setting: on 6697 it is "          \
+  "'checking' (TLS, any certificate, the result reported: noverify at once if the certificate fails, "     \
+  "verify after a day of good checks), on any other port off.  A round-robin name can be verify too: "     \
+  "the certificate must carry that name."
 #define SRV_MAX_TEXT                                                                            \
   "0-100 (default 0, no cap): at most this many bots get it as their assigned server; the rest "    \
   "start on another under its share.  It is soft: spreading one host's bots over different "      \
@@ -1292,10 +1321,19 @@ static const topic_t TOPICS[] = {
   /* server */
   {"server add weight=", "this server's share of the bots (default 1)", "server add <host[:port]> weight=<1-100>",
    SRV_WEIGHT_TEXT, "server add irc.example.net weight=2"},
+  {"server add tls=", "how bots connect to this server (default off)",
+   "server add <host[:port]> tls=verify|noverify|off", SRV_TLS_TEXT,
+   "server add irc.example.net:6697 tls=verify\nserver add irc.example.net:9999 tls=noverify"},
   {"server add max=", "a soft cap on the bots that start on it (default 0, no cap)",
    "server add <host[:port]> max=<0-100>", SRV_MAX_TEXT, "server add irc.example.net max=20"},
   {"server set weight=", "this server's share of the bots", "server set <host[:port]|uuid> weight=<1-100>",
    SRV_WEIGHT_TEXT, "server set irc.example.net weight=3\nserver set irc.example.net weight 3"},
+  {"server set tls=", "how bots connect to this server", "server set <host[:port]|uuid> tls=verify|noverify|off",
+   SRV_TLS_TEXT "  When the last certificate check of this server failed, tls=verify asks y/N first: with "
+   "verify no bot can connect to it until the certificate is fixed.  An automatic noverify (set by "
+   "the 2.5.7 upgrade when a certificate failed) keeps its warning in server list until verify or "
+   "an explicit tls=noverify is set.",
+   "server set irc.example.net tls=verify\nserver set irc.example.net:6697 tls=noverify"},
   {"server set max=", "a soft cap on the bots that start on it", "server set <host[:port]|uuid> max=<0-100>",
    SRV_MAX_TEXT, "server set irc.example.net max=20\nserver set irc.example.net max=0"},
   {"server set enabled=", "whether bots dial this server", "server set <host[:port]|uuid> enabled=on|off [force]",
@@ -1308,7 +1346,7 @@ static const topic_t TOPICS[] = {
    "max and enabled, and removes host:<old port>.  A wrong-network flag does not carry over: the "
    "bots check the new port afresh.  Bots on the old port stay until they disconnect, then dial the "
    "new one.\n"
-   "6697 is TLS: a bot dials 6697 with TLS and any other port in plain text.  Refused if "
+   "Its tls setting moves with it (any port can be TLS).  Refused if "
    "host:<new port> is already in the pool.",
    "server set irc.example.net port=6697\nserver set irc.example.net port 6697"},
   {"server set force", "turn off the last usable server", "server set <host[:port]|uuid> enabled=off force",
@@ -1562,6 +1600,7 @@ bool ui_take_audit(console_ui_t *ui, int *level, char *buf, size_t cap) {
 
 static void core_frame(console_ui_t *ui, uint8_t op, const void *p, size_t n) {
   uint32_t nl = htonl((uint32_t)(1 + n));
+  if (!cbuf_room(&ui->core, 5 + n)) return;   /* whole frame or none; ui_tick ends the session */
   cbuf_add(&ui->core, &nl, 4);
   cbuf_add(&ui->core, &op, 1);
   cbuf_add(&ui->core, p, n);
@@ -1604,15 +1643,25 @@ static bool line_pending(const console_ui_t *ui) {
  * the prompt and the partial input are printed again.  While a command is in
  * flight it is held until that command's marker. */
 static void lm_async(console_ui_t *ui, const char *text) {
-  if (ui->term.len + ui->held.len > CONSOLE_TERM_OUTQ_MAX) {
-    ui->dropped++;
-    return;
-  }
   bool hold = line_pending(ui);
-  cbuf_t *b = hold ? &ui->held : &ui->term;
-  if (!hold) cbuf_add(b, "\r", 1);
   char *a = ui->ascii ? fmt_ascii(text) : NULL;
   if (a) text = a;
+  /* the size it will take: CRLF per line, the CR over the prompt, and the
+   * prompt printed again; one dropped event counts once */
+  size_t need = hold ? 0 : 1 + 2 + (size_t)ui->in_len;
+  for (const char *p = text; *p;) {
+    const char *nl = strchr(p, '\n');
+    size_t n = nl ? (size_t)(nl - p) : strlen(p);
+    need += n + 2;
+    p = nl ? nl + 1 : p + n;
+  }
+  if (ui->term.len + ui->held.len + need > CONSOLE_TERM_OUTQ_MAX) {
+    ui->dropped++;
+    free(a);
+    return;
+  }
+  cbuf_t *b = hold ? &ui->held : &ui->term;
+  if (!hold) cbuf_add(b, "\r", 1);
   for (const char *p = text; *p;) {           /* one CRLF line per '\n' */
     const char *nl = strchr(p, '\n');
     size_t n = nl ? (size_t)(nl - p) : strlen(p);
@@ -1830,6 +1879,7 @@ static void command_done(console_ui_t *ui, bool from_reply) {
       run_line(ui, next);
       ui->from_queue = false;
     }
+    secure_wipe(next, strlen(next));
     free(next);
   }
   if (ui->line_mode && from_reply && !ui->user_busy && ui->queued_n == 0 && !ui->closing) {
@@ -1950,7 +2000,7 @@ static void on_reply(console_ui_t *ui, const char *text, size_t len) {
     creply_t rep;
     creply_parse(text, len, &rep);
     const char *id = rv(&rep.res, "id");
-    if (!id || !strcmp(id, ui->upg_sel_id)) {
+    if (!strcmp(id ? id : rq.run_id, ui->upg_sel_id)) {
       free(ui->run_text);
       ui->run_text = malloc(len + 1);
       if (ui->run_text) {
@@ -2052,6 +2102,7 @@ static bool request_run(console_ui_t *ui, const char *id) {
   pending_rq_t *r = &ui->rq[ui->rq_n++];
   memset(r, 0, sizeof(*r));
   r->kind = RQ_VIEW_RUN;
+  usnprintf(r->run_id, sizeof(r->run_id), "%s", id);
   char payload[96];
   int n = usnprintf(payload, sizeof(payload), "history|%s", id);
   if (n < 0 || (size_t)n >= sizeof(payload)) {   /* UI1-1: never read past payload */
@@ -2095,6 +2146,7 @@ static void upg_sync_sel(console_ui_t *ui) {
       usnprintf(ui->upg_sel_id, sizeof(ui->upg_sel_id), "%s", id);
       free(ui->run_text);
       ui->run_text = NULL;
+      ui->run_id[0] = '\0';   /* nothing cached: ask again, even for a run asked for before */
     }
     if (id && (strcmp(id, ui->run_id) || rev != ui->run_rev) && request_run(ui, id)) {
       usnprintf(ui->run_id, sizeof(ui->run_id), "%s", id);
@@ -2126,6 +2178,7 @@ typedef struct {
 } trow_t;
 
 static int parse_tree(const char *tree, trow_t *out, int max);
+static bool parse_tree_row(char *row, trow_t *t);
 #define MAX_TROWS 1400
 
 /* A comma list of bot names for one event line, at most EVENT_NAMES_MAX
@@ -2135,10 +2188,14 @@ typedef struct {
   char s[320];
 } sb_line_t;
 
+/* Room kept after the names for " +N more" (N up to 5 digits). */
+#define EVENT_MORE_RESERVE 12
+
 static void sbl_name(sb_line_t *l, const char *name, int idx) {
   size_t o = strlen(l->s);
-  if (idx < EVENT_NAMES_MAX)
-    usnprintf(l->s + o, sizeof(l->s) - o, "%s%.*s", idx ? ", " : "", uprec(name, 40), name);
+  if (idx < EVENT_NAMES_MAX && sizeof(l->s) > o + EVENT_MORE_RESERVE + 1)
+    usnprintf(l->s + o, sizeof(l->s) - o - EVENT_MORE_RESERVE, "%s%.*s", idx ? ", " : "",
+              uprec(name, 40), name);
 }
 
 /* " +N more" after the names when there were more than EVENT_NAMES_MAX. */
@@ -2188,6 +2245,13 @@ typedef struct {
   bool came[MAX_TROWS], went[MAX_TROWS];
 } tree_work_t;
 
+/* The same hub in two trees: by uuid, by name when either row has none. */
+static bool same_hub(const trow_t *a, int i, const trow_t *b, int j) {
+  if (i < 0 || j < 0) return i < 0 && j < 0;
+  if (a[i].uuid[0] && b[j].uuid[0]) return !strcmp(a[i].uuid, b[j].uuid);
+  return !strcmp(a[i].name, b[j].name);
+}
+
 static void tree_events(console_ui_t *ui, const char *old, const char *cur) {
   tree_work_t *w = malloc(sizeof(*w));
   if (!w) return;
@@ -2198,17 +2262,22 @@ static void tree_events(console_ui_t *ui, const char *old, const char *cur) {
   char slog[128];
   ctx_init(ui, &c, FMT_MODE_NORMAL, slog, sizeof(slog));
   char line[512];
-  /* bots in / out / moved: the hub is the nearest H row above */
+  /* bots in / out / moved: the hub is the nearest H row above; hubs are
+   * told apart by uuid, the name is for display (and the fallback when a row
+   * has no uuid) */
+  int ha[MAX_TROWS], hb[MAX_TROWS];
   const char *hub_a[MAX_TROWS], *hub_b[MAX_TROWS];
-  const char *h = "";
+  int h = -1;
   for (int i = 0; i < na; i++) {
-    if (a[i].type == 'H') h = a[i].name;
-    hub_a[i] = h;
+    if (a[i].type == 'H') h = i;
+    ha[i] = h;
+    hub_a[i] = h < 0 ? "" : a[h].name;
   }
-  h = "";
+  h = -1;
   for (int j = 0; j < nb; j++) {
-    if (b[j].type == 'H') h = b[j].name;
-    hub_b[j] = h;
+    if (b[j].type == 'H') h = j;
+    hb[j] = h;
+    hub_b[j] = h < 0 ? "" : b[h].name;
   }
   /* other hubs up / down.  A hub out of reach takes its bots out of our
    * tree, but they may still be on it: they are named with the hub as
@@ -2225,7 +2294,7 @@ static void tree_events(console_ui_t *ui, const char *old, const char *cur) {
         int n = 0;
         if (b[j].online) {
           for (int k = 0; k < nb; k++) {
-            if (b[k].type != 'B' || strcmp(hub_b[k], b[j].name)) continue;
+            if (b[k].type != 'B' || hb[k] != j) continue;
             int m = trow_find(w->ka, nka, b[k].uuid, na);
             if (m < na) continue; /* it was in the tree already */
             came[k] = true;
@@ -2240,7 +2309,7 @@ static void tree_events(console_ui_t *ui, const char *old, const char *cur) {
             usnprintf(line, sizeof(line), "%s hub %s is back", fmt_glyph(&c, G_ON), b[j].name);
         } else {
           for (int k = 0; k < na; k++) {
-            if (a[k].type != 'B' || strcmp(hub_a[k], a[i].name)) continue;
+            if (a[k].type != 'B' || ha[k] != i) continue;
             int m = trow_find(w->kb, nkb, a[k].uuid, nb);
             if (m < nb) continue; /* still in the tree (moved) */
             went[k] = true;
@@ -2268,7 +2337,7 @@ static void tree_events(console_ui_t *ui, const char *old, const char *cur) {
       usnprintf(line, sizeof(line), "%s bot %s connected to %s", fmt_glyph(&c, G_ON), b[j].name,
                 hub_b[j]);
       human_event(ui, line, RL_DIM);
-    } else if (strcmp(hub_a[i], hub_b[j])) {
+    } else if (!same_hub(a, ha[i], b, hb[j])) {
       usnprintf(line, sizeof(line), "%s bot %s moved from %s to %s", fmt_glyph(&c, G_ON),
                 b[j].name, hub_a[i], hub_b[j]);
       human_event(ui, line, RL_DIM);
@@ -2489,7 +2558,7 @@ static bool name_arg(const cmd_def_t *c, const words_t *ws, int argi, int k) {
   } T[] = {
     {"bot", "show", 1u},       {"bot", "del", 1u},          {"bot", "move", 1u},
     {"bot", "resync", 1u},     {"bot", "add", 1u},          {"server", "order", 1u},
-    {"user", "chan", 4u},      {"user", "mask", 4u},        {"channel", "show", 1u},
+    {"user", "chan", 4u},      {"user", "mask", 4u},        {"user", "add", 24u},        {"channel", "show", 1u},
     {"channel", "who", 1u},    {"channel", "add", 1u},      {"channel", "del", 1u},
     {"channel", "mode", 1u},   {"channel", "set", 1u},      {"channel", "op", 3u},
     {"channel", "invite", 3u}, {"channel", "kick", 3u},     {"channel", "ban", 3u},
@@ -2537,6 +2606,54 @@ static const cmd_def_t *find_cmd(const words_t *ws, int *argi) {
     }
   }
   return NULL;
+}
+
+static bool chan_mode_word_ok(const char *m) {
+  return (m[0] == '+' || m[0] == '-') && strlen(m) <= 16 && strspn(m, "+-imnpstkl") == strlen(m);
+}
+
+/* M-15/M-16: does this command line carry a channel key?  `channel add
+ * <#chan> <key>` and `channel mode <#chan> <modes> <key> ...` do; their
+ * words past the channel (add) or past the mode string (mode) are secret.
+ * One rule for the history and the audit line. */
+static bool line_has_key(const cmd_def_t *c, const words_t *ws, int argi) {
+  if (!c) return false;
+  if (c->op == CMD_ADMIN_ADD_CHANNEL) return ws->n > argi + 1;
+  if (c->op == CMD_ADMIN_CHAN_MODE) {
+    if (ws->n <= argi + 2) return false;
+    /* a plain limit (+l 20) is no secret; any other word might be a key */
+    const char *m = ws->w[argi + 1], *v = ws->w[argi + 2];
+    return !(chan_mode_word_ok(m) && !strchr(m, 'k') && ws->n == argi + 3 &&
+             strspn(v, "0123456789") == strlen(v));
+  }
+  return false;
+}
+
+/* The line as the console meant to run it: the leading spaces and the one
+ * optional slash gone (what run_line executes). */
+static const char *line_cmd_text(const char *line) {
+  while (*line == ' ') line++;
+  return line[0] == '/' ? line + 1 : line;
+}
+
+/* What the audit line says was asked.  A command with a key is written
+ * from its parsed parts, never from the typed text. */
+static void audit_text(const cmd_def_t *c, const words_t *ws, int argi, const char *l,
+                       char *out, size_t cap) {
+  if (!line_has_key(c, ws, argi)) {
+    usnprintf(out, cap, "%.*s", uprec(l, 300), l);
+    return;
+  }
+  const char *chan = ws->w[argi];
+  bool chan_ok = chan[0] == '#' || chan[0] == '&';
+  if (c->op == CMD_ADMIN_ADD_CHANNEL) {
+    usnprintf(out, cap, "channel add %.*s <key hidden>", chan_ok ? uprec(chan, 64) : 0, chan_ok ? chan : "");
+    return;
+  }
+  const char *m = ws->w[argi + 1];
+  bool mode_ok = chan_mode_word_ok(m);
+  usnprintf(out, cap, "channel mode %.*s %.*s <key hidden>", chan_ok ? uprec(chan, 64) : 0,
+            chan_ok ? chan : "", mode_ok ? 16 : 0, mode_ok ? m : "");
 }
 
 static bool cmd_known_word(const char *w) {
@@ -3056,10 +3173,11 @@ static void local_command(console_ui_t *ui, const cmd_def_t *c, const words_t *w
       ui->raw = raw;
     } else if (!strcmp(sub, "width")) {
       int was = out_width(ui);
+      unsigned long width = all_digits(a1) ? strtoul(a1, NULL, 10) : 0;
       if (!strcasecmp(a1, "auto")) {
         ui->width_set = -1;
-      } else if (all_digits(a1) && atoi(a1) >= CONSOLE_WIDTH_MIN && atoi(a1) <= CONSOLE_WIDTH_MAX) {
-        ui->width_set = atoi(a1);
+      } else if (width >= CONSOLE_WIDTH_MIN && width <= CONSOLE_WIDTH_MAX) {
+        ui->width_set = (int)width;
       } else {
         refuse(ui, seq, "cmd.bad_arg", "width: 60-250 or auto", "display width <60-250|auto>");
         return;
@@ -3347,6 +3465,7 @@ static bool build_payload(console_ui_t *ui, const cmd_def_t *c, const words_t *w
     }
     size_t off = (size_t)k0;
     int kvn = 0;
+    bool tls_verify = false;
     for (int i = 1; i < na; i++) {
       bool force = !is_add && !strcasecmp(a[i], "force");
       char joined[64];
@@ -3365,6 +3484,7 @@ static bool build_payload(console_ui_t *ui, const cmd_def_t *c, const words_t *w
         *why = pool_use;
         return false;
       }
+      if (!strcasecmp(word, "tls=verify")) tls_verify = true;
       int k = usnprintf(o + off, cap - off, "%s%s", kvn++ ? "," : "", force ? "force=1" : word);
       if (k < 0 || (size_t)k >= cap - off) {
         *why = "arguments too long";
@@ -3376,6 +3496,9 @@ static bool build_payload(console_ui_t *ui, const cmd_def_t *c, const words_t *w
       *why = pool_use;
       return false;
     }
+    /* tls=verify on a server whose last certificate check failed: the console
+     * reads that first (PRE_POOL_TLS) and asks y/N; any other set is sent at once */
+    if (!is_add && tls_verify) *confirm = CF_YN;
     *outlen = off;
     return true;
   }
@@ -3641,6 +3764,13 @@ static bool build_payload(console_ui_t *ui, const cmd_def_t *c, const words_t *w
       }
       const char *rest = ws->line + ws->off[argi + i];
       size_t rl = strlen(rest);
+      /* an unquoted scope word here is a scope typed in the wrong order (or twice),
+       * never a reason: it must not widen the rule */
+      if (rest[0] != '"' && (!strcasecmp(a[i], "console") || !strcasecmp(a[i], "global"))) {
+        *why = "scope words go in the order console, global (quote a reason that starts with one)";
+        *hint = "acl add allow|deny <ip[/n]> [console] [global] [reason]";
+        return false;
+      }
       while (rl > 0 && rest[rl - 1] == ' ') rl--;
       if (rl >= 2 && rest[0] == '"' && rest[rl - 1] == '"') {
         rest++;
@@ -3835,6 +3965,19 @@ static int upg_path_text(const crec_t *p, const char *arrow, char *out, size_t c
   return n;
 }
 
+/* 8-4-4-4-12 hex: a uuid the hub can resolve again. */
+static bool uuid_shape(const char *s) {
+  if (strlen(s) != 36) return false;
+  for (int i = 0; i < 36; i++) {
+    if (i == 8 || i == 13 || i == 18 || i == 23) {
+      if (s[i] != '-') return false;
+    } else if (!isxdigit((unsigned char)s[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /* A pre-read came back: the question names the object, or the command ends
  * here with what the read found (D2). */
 static void pre_reply(console_ui_t *ui, const pending_rq_t *rq, const char *text, size_t len) {
@@ -3871,6 +4014,15 @@ static void pre_reply(console_ui_t *ui, const pending_rq_t *rq, const char *text
     const crec_t *b = NULL;
     for (int i = 0; i < rep.n && !b; i++)
       if (!strcmp(rep.r[i].type, "bot")) b = &rep.r[i];
+    /* no bot record with a uuid: nothing is staged */
+    if (!b || !rv(b, "uuid") || !uuid_shape(rv(b, "uuid"))) {
+      ok = false;
+      fail_code = "bot.not_found";
+      usnprintf(fail_msg, sizeof(fail_msg), "no registered bot is called or has the uuid \"%.*s\"",
+                uprec(pc->arg, 64), pc->arg);
+      usnprintf(fail_hint, sizeof(fail_hint), "bot list");
+      break;
+    }
     const char *nick = b && rvs(b, "nick") ? rv(b, "nick") : pc->arg;
     bool on = b && rvb(b, "online");
     bool local = on && rv(b, "hub") && !strcmp(rv(b, "hub"), "local");
@@ -3957,7 +4109,11 @@ static void pre_reply(console_ui_t *ui, const pending_rq_t *rq, const char *text
       if (!strchr(nf, *p) && co + 1 < sizeof(changes))
         co += (size_t)usnprintf(changes + co, sizeof(changes) - co, "%sremoves %c: %s", co ? "; " : "",
                                 *p, opt_meaning(*p));
-    usnprintf(q, sizeof(q), "Change flags %s %s %s%s%s%s? (y/N)", cur[0] ? cur : "none", arrow,
+    /* 2.5.7: the one change that opens the network to its bots: said first */
+    const char *hoff = strchr(cur, 'h') && !strchr(nf, 'h')
+        ? "Turning h off lets any single bot create admins (who can log in to this console), "
+          "opers, usermasks and channels for the whole network. " : "";
+    usnprintf(q, sizeof(q), "%sChange flags %s %s %s%s%s%s? (y/N)", hoff, cur[0] ? cur : "none", arrow,
               nf[0] ? nf : "none", co ? " (" : "", changes, co ? ")" : "");
     break;
   }
@@ -4103,6 +4259,32 @@ static void pre_reply(console_ui_t *ui, const pending_rq_t *rq, const char *text
     usnprintf(q, sizeof(q), "Start the upgrade? (y/N)");
     break;
   }
+  case PRE_POOL_TLS: {
+    const crec_t *r = &rep.res;
+    const char *last = rvs(r, "tls_last") ? rv(r, "tls_last") : "";
+    if (strcmp(last, "bad") && strcmp(last, "err")) {
+      /* the last check did not fail: nothing to ask, the command goes now */
+      send_request(ui, pc->op, pc->payload, pc->len, &pc->rq);
+      creply_free(&rep);
+      return;
+    }
+    /* confirmed: the hub is told to go ahead, on the TLS setting only */
+    static const char add_force[] = ",tlsyes=1";
+    if (ui->confirm_len + sizeof(add_force) < sizeof(ui->confirm_payload)) {
+      memcpy(ui->confirm_payload + ui->confirm_len, add_force, sizeof(add_force) - 1);
+      ui->confirm_len += sizeof(add_force) - 1;
+    }
+    char sub[300];
+    usnprintf(sub, sizeof(sub), "%s:%lld", rvs(r, "host") ? rv(r, "host") : pc->arg,
+              rvi(r, "port", 0));
+    char l1[400];
+    usnprintf(l1, sizeof(l1), "The last certificate check of %s failed: %s.", sub,
+              rvs(r, "tls_reason") ? rv(r, "tls_reason") : "no reason given");
+    const char *lines[2] = {l1, "With verify no bot can connect to it until the certificate is fixed."};
+    warn_lines(ui, lines, 2);
+    usnprintf(q, sizeof(q), "Set tls=verify on %s anyway? (y/N)", sub);
+    break;
+  }
   case PRE_NET_JOIN: {
     const crec_t *r = &rep.res;
     long long peers = rvi(r, "peers", 0), bots = rvi(r, "bots", 0), rvk = rvi(r, "revoked", 0);
@@ -4167,6 +4349,8 @@ static char ui_flag_needed(const cmd_def_t *c, const words_t *ws, int argi) {
     return na > 1 ? 'c' : 0;
   if (!strcmp(c->cmd, "server") && !strcmp(c->sub, "network"))
     return na > 0 && !strcasecmp(a0, "set") ? 's' : 0;
+  /* the bare preview needs no flag, as at the core (mf_payload_mutates) */
+  if (!strcmp(c->cmd, "server") && !strcmp(c->sub, "rebalance")) return na > 0 ? 's' : 0;
   const char *f = cmd_flag(c);
   return f && !f[1] ? f[0] : 0;
 }
@@ -4283,7 +4467,7 @@ static void run_line(console_ui_t *ui, const char *line) {
   rq.seq = seq;
   rq.mode = mode;
   usnprintf(rq.words, sizeof(rq.words), "%s", words);
-  usnprintf(rq.audit, sizeof(rq.audit), "%.*s", uprec(l, 300), l);
+  audit_text(c, &ws, argi, l, rq.audit, sizeof(rq.audit));
   rq.audit_level = (confirm != CF_NONE || op == CMD_ADMIN_SET_LOG_LEVEL) ? LOG_WARNING : LOG_INFO;
 
   const char *a1 = na > 0 ? ws.w[argi] : "";
@@ -4303,7 +4487,7 @@ static void run_line(console_ui_t *ui, const char *line) {
     pc->rq = rq;
     usnprintf(pc->arg, sizeof(pc->arg), "%s", a1);
     uint8_t pop = 0;
-    char pp[600] = "";
+    char pp[CONSOLE_INPUT_MAX + 256] = "";
     switch (c->pre) {
     case PRE_BOT_DEL:
       pop = CMD_ADMIN_LIST_FULL;
@@ -4331,9 +4515,22 @@ static void run_line(console_ui_t *ui, const char *line) {
         else if ((v = kv_opt(ws.w[i], "nodes"))) usnprintf(pc->extra[1], sizeof(pc->extra[1]), "%s", v);
       }
       /* with the targets, the hub also answers the path the run would take */
-      usnprintf(pp, sizeof(pp), "releases|%s|%s|%s", pc->arg, pc->extra[0], pc->extra[1]);
+      {
+        /* M-18: the card and the preview show the whole selection or the
+         * command is refused; a cut list is never confirmed */
+        int pl = usnprintf(pp, sizeof(pp), "releases|%s|%s|%s", pc->arg, pc->extra[0], pc->extra[1]);
+        if (pl < 0 || (size_t)pl >= sizeof(pp)) {
+          refuse(ui, seq, "cmd.bad_arg", "the upgrade selection is too long to show", NULL);
+          return;
+        }
+      }
       break;
     }
+    case PRE_POOL_TLS:
+      /* what the last certificate check of this server said */
+      pop = CMD_ADMIN_POOL;
+      usnprintf(pp, sizeof(pp), "tlscheck|%s", a1);
+      break;
     case PRE_NET_JOIN:
       /* is this hub empty, and what id does it hold now */
       pop = CMD_ADMIN_NETWORK;
@@ -4432,11 +4629,10 @@ static void confirm_answer(console_ui_t *ui, const char *answer, bool cancelled)
 static void hist_add(console_ui_t *ui, const char *line) {
   if (!*line) return;
   words_t ws;
-  split_words(line, &ws);
+  split_words(line_cmd_text(line), &ws);
   int argi = 0;
-  const cmd_def_t *cmd = find_cmd(&ws, &argi);
-  bool sensitive = cmd && ((cmd->op == CMD_ADMIN_ADD_CHANNEL && ws.n > argi + 1) ||
-                           (cmd->op == CMD_ADMIN_CHAN_MODE && ws.n > argi + 2));
+  const cmd_def_t *cmd = ws.n ? find_cmd(&ws, &argi) : NULL;
+  bool sensitive = line_has_key(cmd, &ws, argi);
   secure_wipe(&ws, sizeof(ws));
   if (sensitive) return;
   if (ui->hist_n > 0 && !strcmp(ui->hist[ui->hist_n - 1], line)) return;
@@ -4541,8 +4737,8 @@ static const arg_comp_t ARG_COMP[] = {
   {"user", "mask", 0, CK_WORDS, "add del"},
   {"channel", "set", 0, CK_WORDS, "default"},
   {"channel", "set", -1, CK_CHSET, NULL},
-  {"server", "add", -1, CK_WORDS, "weight= max="},
-  {"server", "set", -1, CK_WORDS, "weight= max= enabled=on enabled=off port= force"},
+  {"server", "add", -1, CK_WORDS, "tls=verify tls=noverify tls=off weight= max="},
+  {"server", "set", -1, CK_WORDS, "tls=verify tls=noverify tls=off weight= max= enabled=on enabled=off port= force"},
   {"server", "del", 1, CK_WORDS, "force"},
   {"server", "network", 0, CK_WORDS, "show set"},
   {"server", "network", -1, CK_WORDS, "name= alias= pace= maxperhost="},
@@ -4735,27 +4931,23 @@ static int completions(console_ui_t *ui, int word_idx, char w[][64],
     if (ll < sizeof(row)) {
       memcpy(row, p, ll);
       row[ll] = '\0';
-      char *f[10];
-      int nf = 0;
-      char *save = NULL;
-      for (char *t = strtok_r(row, "|", &save); t && nf < 10; t = strtok_r(NULL, "|", &save))
-        f[nf++] = t;
+      trow_t t;
       const char *cand[2] = {NULL, NULL};
-      char ty = nf ? f[0][0] : 0;
-      if ((kind == CK_HUB_NAME || kind == CK_HUB_SELF) && ty == 'H' && nf >= 4 &&
-          (kind == CK_HUB_SELF || strcmp(f[1], "0"))) {
-        cand[0] = f[2];
-        cand[1] = f[3];
-      } else if ((kind == CK_BOT || kind == CK_BOT_ON || kind == CK_BOT_NICK) && ty == 'B' &&
-                 nf >= 4) {
-        cand[0] = f[3];
-        if (kind != CK_BOT) cand[1] = f[2];
-      } else if ((kind == CK_BOT || kind == CK_BOT_NICK) && ty == 'D' && nf >= 3) {
-        cand[0] = f[2];
-        if (kind == CK_BOT_NICK) cand[1] = f[1];
+      if (parse_tree_row(row, &t)) {
+        if ((kind == CK_HUB_NAME || kind == CK_HUB_SELF) && t.type == 'H' &&
+            (kind == CK_HUB_SELF || t.depth != 0)) {
+          cand[0] = t.name;
+          cand[1] = t.uuid;
+        } else if ((kind == CK_BOT || kind == CK_BOT_ON || kind == CK_BOT_NICK) && t.type == 'B') {
+          cand[0] = t.uuid;
+          if (kind != CK_BOT) cand[1] = t.name;
+        } else if ((kind == CK_BOT || kind == CK_BOT_NICK) && t.type == 'D') {
+          cand[0] = t.uuid;
+          if (kind == CK_BOT_NICK) cand[1] = t.name;
+        }
       }
       for (int k = 0; k < 2 && *pooln < 128; k++) {
-        if (!cand[k] || !strcmp(cand[k], "-")) continue;
+        if (!cand[k] || !cand[k][0] || !strcmp(cand[k], "-")) continue;
         usnprintf(pool[*pooln], 72, "%s", cand[k]);
         size_t before = (size_t)n;
         ADD_CAND(pool[*pooln]);
@@ -4877,11 +5069,19 @@ static void cancel_input(console_ui_t *ui) {
  * search text. */
 static bool log_line_visible(const console_ui_t *ui, const sline_t *l);
 
+static long long sb_bottom(const console_ui_t *ui, int view);
+
 static void search_step(console_ui_t *ui, int dir) {
   if (!ui->search[0]) return;
   sback_t *sb = &ui->sb[V_LOG];
-  long long cur = ui->anchor[V_LOG] < 0 ? sb->next - 1 : ui->anchor[V_LOG];
-  for (long long s = cur + dir; s >= sb->first && s < sb->next; s += dir) {
+  /* live: from the bottom shown, that row included going back; an anchor
+   * outside the retained rows starts at the nearest end */
+  long long at = ui->anchor[V_LOG], first;
+  if (at < 0) first = dir < 0 ? sb_bottom(ui, V_LOG) : sb_bottom(ui, V_LOG) + 1;
+  else if (at < sb->first) first = dir < 0 ? sb->first - 1 : sb->first;
+  else if (at >= sb->next) first = dir < 0 ? sb->next - 1 : sb->next;
+  else first = at + dir;
+  for (long long s = first; s >= sb->first && s < sb->next; s += dir) {
     const sline_t *l = sb_get(sb, s);
     if (l && l->text && log_line_visible(ui, l) && ci_contains(l->text, ui->search)) {
       ui->anchor[V_LOG] = s;
@@ -4976,7 +5176,7 @@ static void handle_key(console_ui_t *ui, ckey_t k, long long now_ms) {
     /* With nothing typed, Home is End's opposite: the top of the view. */
     if (empty && ui->in_cur == 0) {
       if (ui->view == V_CONSOLE || ui->view == V_LOG)
-        ui->anchor[ui->view] = sb_floor(ui, ui->view, ui->cols, ui->rows - 3);
+        ui->anchor[ui->view] = sb_floor(ui, ui->view, main_width(ui), ui->rows - 3);
       else if (ui->view == V_UPG || ui->view == V_STATS)
         ui->anchor[ui->view] = -1;
       else if (ui->view == V_NET)
@@ -5109,10 +5309,22 @@ static void feed_seq(console_ui_t *ui, const unsigned char *s, size_t n, long lo
 }
 
 void ui_input(console_ui_t *ui, const unsigned char *data, size_t n, long long now_ms) {
+  /* M-20: line mode answers every input line into the output queue; a client
+   * that reads nothing must not grow it without bound: past the budget the
+   * session closes and further input is dropped. */
+  if (ui->closing) return;
+  if (ui->line_mode && ui->term.len + ui->held.len > CONSOLE_TERM_OUTQ_MAX) {
+    ui->closing = true;
+    usnprintf(ui->close_why, sizeof(ui->close_why), "output not read");
+    return;
+  }
   ui->last_input_ms = now_ms;
   ui->now_ms = now_ms;
   for (size_t i = 0; i < n; i++) {
     unsigned char b = data[i];
+    /* only a CR right before this byte makes an LF part of CRLF */
+    bool was_cr = ui->last_cr;
+    ui->last_cr = false;
     if (ui->esc_len > 0) {
       if (ui->esc_len < (int)sizeof(ui->esc)) ui->esc[ui->esc_len++] = b;
       int done;
@@ -5155,7 +5367,6 @@ void ui_input(console_ui_t *ui, const unsigned char *data, size_t n, long long n
       ui->esc_ms = now_ms;
       continue;
     }
-    bool was_cr = ui->last_cr;
     ui->last_cr = (b == '\r');
     if (b == '\r' || b == '\n') {
       if (b == '\n' && was_cr) continue;          /* CRLF = one Enter */
@@ -5239,6 +5450,21 @@ static void rb_sgr(rowb_t *r, const char *sgr) {
   cbuf_add(&r->b, "m", 1);
 }
 
+/* The character at s: its byte length, and the cells it takes in this row
+ * (and the ASCII text it is drawn as, if any).  Drawing and the input
+ * viewport both measure with this. */
+static size_t rb_cell(const rowb_t *r, const char *s, size_t n, int *cw, const char **a) {
+  unsigned cp;
+  size_t ul = next_char(s, n, &cp, cw);
+  *a = NULL;
+  if (r->ascii && (unsigned char)s[0] >= 0x80) {
+    size_t al;
+    *a = fmt_ascii_char(s, n, &al);
+    if (*a) *cw = (int)strlen(*a);
+  }
+  return ul;
+}
+
 /* Append sanitized text, at most `cells` cells (and never past the row). */
 static void rb_text(rowb_t *r, const char *s, int cells) {
   size_t n = strlen(s);
@@ -5246,15 +5472,9 @@ static void rb_text(rowb_t *r, const char *s, int cells) {
   if (cells >= 0 && cells < lim) lim = cells;
   int used = 0;
   for (size_t i = 0; i < n;) {
-    unsigned cp;
     int cw;
-    size_t ul = next_char(s + i, n - i, &cp, &cw);
-    const char *a = NULL;
-    if (r->ascii && (unsigned char)s[i] >= 0x80) {
-      size_t al;
-      a = fmt_ascii_char(s + i, n - i, &al);
-      if (a) cw = (int)strlen(a);
-    }
+    const char *a;
+    size_t ul = rb_cell(r, s + i, n - i, &cw, &a);
     if (used + cw > lim) break;
     if (a) cbuf_adds(&r->b, a);
     else cbuf_add(&r->b, s + i, ul);
@@ -5310,6 +5530,54 @@ static int tree_depth(const char *s) {
   return d < 0 ? 0 : d > TREE_DEPTH_MAX ? TREE_DEPTH_MAX : d;
 }
 
+/* One tree row to a trow_t, empty fields kept; false when it is not a row. */
+static bool parse_tree_row(char *row, trow_t *t) {
+  char *f[10] = {0};
+  int nf = 0;
+  /* keep empty fields: split by hand */
+  char *q = row;
+  while (nf < 10) {
+    f[nf++] = q;
+    char *bar = strchr(q, '|');
+    if (!bar) break;
+    *bar = '\0';
+    q = bar + 1;
+  }
+  memset(t, 0, sizeof(*t));
+  t->type = f[0][0];
+  if (t->type == 'H' && nf >= 9) {
+    t->depth = tree_depth(f[1]);
+    copy_field(t->name, sizeof(t->name), f[2]);
+    copy_field(t->uuid, sizeof(t->uuid), f[3]);
+    t->online = atoi(f[4]) != 0;
+    copy_field(t->ver, sizeof(t->ver), f[6]);
+    copy_field(t->var, sizeof(t->var), f[7]);
+    t->started = atoll(f[8]);
+    if (nf >= 10) copy_field(t->cron, sizeof(t->cron), f[9]);
+    return true;
+  }
+  if (t->type == 'B' && nf >= 9) {
+    t->depth = tree_depth(f[1]);
+    copy_field(t->name, sizeof(t->name), f[2]);
+    copy_field(t->uuid, sizeof(t->uuid), f[3]);
+    copy_field(t->ver, sizeof(t->ver), f[4]);
+    copy_field(t->server, sizeof(t->server), f[5]);
+    copy_field(t->var, sizeof(t->var), f[7]);
+    t->started = atoll(f[8]);
+    if (nf >= 10) copy_field(t->cron, sizeof(t->cron), f[9]);
+    t->online = true;
+    return true;
+  }
+  if (t->type == 'D' && nf >= 4) {
+    t->depth = 1;
+    copy_field(t->name, sizeof(t->name), f[1]);
+    copy_field(t->uuid, sizeof(t->uuid), f[2]);
+    t->started = atoll(f[3]);
+    return true;
+  }
+  return false;
+}
+
 static int parse_tree(const char *tree, trow_t *out, int max) {
   int n = 0;
   for (const char *p = tree; p && *p && n < max;) {
@@ -5319,48 +5587,8 @@ static int parse_tree(const char *tree, trow_t *out, int max) {
     if (ll < sizeof(row)) {
       memcpy(row, p, ll);
       row[ll] = '\0';
-      char *f[10] = {0};
-      int nf = 0;
-      /* keep empty fields: split by hand */
-      char *q = row;
-      while (nf < 10) {
-        f[nf++] = q;
-        char *bar = strchr(q, '|');
-        if (!bar) break;
-        *bar = '\0';
-        q = bar + 1;
-      }
       trow_t t;
-      memset(&t, 0, sizeof(t));
-      t.type = f[0][0];
-      if (t.type == 'H' && nf >= 9) {
-        t.depth = tree_depth(f[1]);
-        copy_field(t.name, sizeof(t.name), f[2]);
-        copy_field(t.uuid, sizeof(t.uuid), f[3]);
-        t.online = atoi(f[4]) != 0;
-        copy_field(t.ver, sizeof(t.ver), f[6]);
-        copy_field(t.var, sizeof(t.var), f[7]);
-        t.started = atoll(f[8]);
-        if (nf >= 10) copy_field(t.cron, sizeof(t.cron), f[9]);
-        out[n++] = t;
-      } else if (t.type == 'B' && nf >= 9) {
-        t.depth = tree_depth(f[1]);
-        copy_field(t.name, sizeof(t.name), f[2]);
-        copy_field(t.uuid, sizeof(t.uuid), f[3]);
-        copy_field(t.ver, sizeof(t.ver), f[4]);
-        copy_field(t.server, sizeof(t.server), f[5]);
-        copy_field(t.var, sizeof(t.var), f[7]);
-        t.started = atoll(f[8]);
-        if (nf >= 10) copy_field(t.cron, sizeof(t.cron), f[9]);
-        t.online = true;
-        out[n++] = t;
-      } else if (t.type == 'D' && nf >= 4) {
-        t.depth = 1;
-        copy_field(t.name, sizeof(t.name), f[1]);
-        copy_field(t.uuid, sizeof(t.uuid), f[2]);
-        t.started = atoll(f[3]);
-        out[n++] = t;
-      }
+      if (parse_tree_row(row, &t)) out[n++] = t;
     }
     p = nl ? nl + 1 : NULL;
   }
@@ -5571,9 +5799,12 @@ typedef struct {
  * nothing at all when the oldest lines are filtered out. */
 static long long sb_floor(const console_ui_t *ui, int view, int W, int H) {
   const sback_t *sb = &ui->sb[view];
-  long long last = sb->next - 1;
+  /* a paused log ends at its pause: lines held behind it are not shown, so
+   * they cannot fill the pane (it may stay partly empty) */
+  long long end = view == V_LOG && ui->paused && ui->paused_next < sb->next ? ui->paused_next : sb->next;
+  long long last = end - 1;
   int rows = 0;
-  for (long long s = sb->first; s < sb->next; s++) {
+  for (long long s = sb->first; s < end; s++) {
     const sline_t *l = sb_get(sb, s);
     if (!sb_visible(ui, view, l)) continue;
     last = s;
@@ -5617,7 +5848,7 @@ static void scroll_view(console_ui_t *ui, int dir) {
   if (H < 1) return;
   if (v == V_CONSOLE || v == V_LOG) {
     const sback_t *sb = &ui->sb[v];
-    int W = ui->cols;   /* close enough for paging */
+    int W = main_width(ui);
     long long floor_line = sb_floor(ui, v, W, H);
     /* From where the pane is drawn: an anchor the ring has since rolled
      * past (lines dropped while scrolled up) is shown at the floor, and
@@ -5911,7 +6142,7 @@ static void compose(console_ui_t *ui, rowb_t *rows, int *cur_row, int *cur_col,
   bool overlay = !wide && ui->overlay;
   if (overlay) pane_w = C - 20 < CONSOLE_PANE_MIN ? C - 20 : CONSOLE_PANE_MIN;
   if (pane_w < 0) pane_w = 0;
-  int main_w = pane_w ? C - pane_w - 1 : C;
+  int main_w = main_width(ui);
   int H = R - 3;
 
   /* title row */
@@ -6017,24 +6248,28 @@ static void compose(console_ui_t *ui, rowb_t *rows, int *cur_row, int *cur_col,
     rb_sgr(r, SGR_RESET);
     int pw = r->w;
     int avail = r->max - pw;
-    char before[CONSOLE_INPUT_MAX];
-    usnprintf(before, sizeof(before), "%.*s", ui->in_cur, ui->in);
-    int cw = str_width(before);
+    int cw = 0;
+    for (size_t k = 0; k < (size_t)ui->in_cur;) {
+      int w;
+      const char *a;
+      k += rb_cell(r, ui->in + k, (size_t)ui->in_cur - k, &w, &a);
+      cw += w;
+    }
     if (cw < ui->in_scroll) ui->in_scroll = cw;
     if (cw >= ui->in_scroll + avail) ui->in_scroll = cw - avail + 1;
     /* skip in_scroll cells */
     size_t len = (size_t)ui->in_len, i = 0;
     int skipped = 0;
     while (i < len && skipped < ui->in_scroll) {
-      unsigned cp;
       int w;
-      i += next_char(ui->in + i, len - i, &cp, &w);
+      const char *a;
+      i += rb_cell(r, ui->in + i, len - i, &w, &a);
       skipped += w;
     }
     rb_text(r, ui->in + i, avail);
     rb_pad(r, r->max);
     *cur_row = R - 1;
-    *cur_col = pw + cw - ui->in_scroll;
+    *cur_col = pw + cw - skipped;
   }
 }
 
@@ -6134,7 +6369,10 @@ void ui_free(console_ui_t *ui) {
   if (!ui) return;
   for (int v = 0; v < V_COUNT; v++) sb_free(&ui->sb[v]);
   for (int i = 0; i < ui->hist_n; i++) free(ui->hist[i]);
-  for (int i = 0; i < ui->queued_n; i++) free(ui->queued[i]);
+  for (int i = 0; i < ui->queued_n; i++) {
+    secure_wipe(ui->queued[i], strlen(ui->queued[i]));
+    free(ui->queued[i]);
+  }
   for (int i = 0; i < ui->prev_n; i++) free(ui->prev_rows[i]);
   free(ui->prev_rows);
   for (int i = 0; ui->ent && i < CONSOLE_SCROLLBACK; i++) {
@@ -6187,6 +6425,11 @@ void ui_resize(console_ui_t *ui, int cols, int rows, long long now_ms) {
 void ui_tick(console_ui_t *ui, long long now_ms) {
   if (!ui->started) return;
   ui->now_ms = now_ms;
+  if ((ui->term.oom || ui->core.oom) && !ui->closing) {
+    ui->closing = true;   /* output or a request was lost: end, do not go on with a wrong screen */
+    usnprintf(ui->close_why, sizeof(ui->close_why), "out of memory");
+    return;
+  }
   if (ui->esc_len > 0 && now_ms - ui->esc_ms >= CONSOLE_ESC_MS) {
     if (ui->esc_len == 1) handle_key(ui, (ckey_t){K_ESC, 0}, now_ms);
     ui->esc_len = 0;
@@ -6200,9 +6443,13 @@ void ui_tick(console_ui_t *ui, long long now_ms) {
   if (ui->queued_n > 0 && !ui->user_busy && !ui->confirming && !ui->closing && rate_ready(ui)) {
     int before = ui->queued_n;
     command_done(ui, false);
-    if (ui->line_mode && ui->queued_n < before && !line_pending(ui) && !ui->closing) {
-      flush_held(ui);
-      lm_prompt(ui);
+    if (ui->line_mode && ui->queued_n < before && !ui->closing) {
+      if (ui->confirming && !ui->user_busy && ui->queued_n == 0) {
+        lm_prompt(ui);   /* the question the last held line asked: "? " */
+      } else if (!line_pending(ui)) {
+        flush_held(ui);
+        lm_prompt(ui);
+      }
     }
   }
   if (ui->dropped && ui->term.len < CONSOLE_TERM_OUTQ_MAX / 2) {
@@ -6212,6 +6459,7 @@ void ui_tick(console_ui_t *ui, long long now_ms) {
     if (ui->line_mode) {
       usnprintf(m, sizeof(m), "[evt drop] %lu", n);
       lm_async(ui, m);
+      if (ui->dropped) ui->dropped = n;   /* the notice itself was refused: keep the real count */
     } else {
       usnprintf(m, sizeof(m), "[%lu lines dropped]", n);
       fs_add(ui, V_LOG, m, RL_WARN, LOG_ERROR);

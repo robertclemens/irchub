@@ -2,6 +2,8 @@
 #include "utf8_cut.h"
 
 #include <ctype.h>
+#include <errno.h>
+#include <openssl/crypto.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -113,56 +115,133 @@ void cli_err(const char *fmt, ...) {
   va_end(ap);
 }
 
-/* False when the line did not fit len - 1 bytes (the rest is read and
- * dropped; buf holds the cut start, for the caller to wipe). */
-static bool read_line(char *buf, size_t len) {
-  if (!fgets(buf, (int)len, stdin)) {
-    buf[0] = '\0';
-    return true;
+/* Legacy unlock uses the original C password bytes. New input is ASCII. */
+bool cli_valid_input(const char *buf, size_t len, bool legacy) {
+  for (size_t i = 0; i < len; i++) {
+    unsigned char c = (unsigned char)buf[i];
+    if (c == 0 || (!legacy && (c < 0x20 || c > 0x7e))) return false;
   }
-  bool fit = true;
-  if (strlen(buf) == len - 1 && !strchr(buf, '\n')) {
-    int c;
-    while ((c = getchar()) != '\n' && c != EOF)
-      if (c != '\r')
-        fit = false;
+  return true;
+}
+
+static bool input_ended;
+static bool keep_cut;
+
+void cli_keep_cut(bool on) {
+  keep_cut = on;
+}
+
+bool cli_input_ended(void) {
+  return input_ended;
+}
+
+static cli_input_t read_line(char *buf, size_t len, bool legacy) {
+  size_t used = 0;
+  bool any = false, cr = false, invalid = false, long_line = false;
+  cli_input_t status = CLI_INPUT_OK;
+  int c;
+  for (;;) {
+    errno = 0;
+    c = getchar();
+    if (c == EOF) {
+      if (ferror(stdin) && errno == EINTR) {
+        clearerr(stdin);
+        continue;
+      }
+      if (ferror(stdin)) status = CLI_INPUT_ERROR;
+      else if (!any) status = CLI_INPUT_END;
+      else if (cr) {
+        if (!legacy) invalid = true;
+        else if (used < len - 1) buf[used++] = '\r';
+        else long_line = true;
+      }
+      break;
+    }
+    any = true;
+    if (c == '\n') break;
+    if (cr) {
+      if (!legacy) invalid = true;
+      else if (used < len - 1) buf[used++] = '\r';
+      else long_line = true;
+    }
+    cr = c == '\r';
+    if (cr) continue;
+    if (c == 0 || (!legacy && (c < 0x20 || c > 0x7e))) invalid = true;
+    if (used < len - 1) buf[used++] = (char)c;
+    else long_line = true;
   }
-  buf[strcspn(buf, "\r\n")] = '\0';
-  return fit;
+  OPENSSL_cleanse(&c, sizeof(c));
+  if (status == CLI_INPUT_OK) {
+    if (invalid) status = CLI_INPUT_INVALID;
+    else if (long_line) status = CLI_INPUT_LONG;
+    else if (!cli_valid_input(buf, used, legacy)) status = CLI_INPUT_INVALID;
+  }
+  input_ended = status == CLI_INPUT_END || status == CLI_INPUT_ERROR;
+  if (status == CLI_INPUT_LONG && keep_cut) buf[used] = '\0'; /* the cut text stays: 2.5.6's reading */
+  else if (status != CLI_INPUT_OK) OPENSSL_cleanse(buf, len);
+  else buf[used] = '\0';
+  return status;
 }
 
 void cli_ask(const char *label, char *buf, size_t len) {
-  printf("    %-*s ", CLI_LABEL_W, label);
-  fflush(stdout);
-  (void)read_line(buf, len);
+  for (;;) {
+    printf("    %-*s ", CLI_LABEL_W, label);
+    fflush(stdout);
+    cli_input_t status = read_line(buf, len, false);
+    if (status != CLI_INPUT_INVALID && status != CLI_INPUT_LONG) return;
+    cli_err("enter printable ASCII within the field length");
+  }
 }
 
-/* No echo; the line then shows a fixed run of dots, never the length. */
-bool cli_ask_secret(const char *label, char *buf, size_t len) {
+cli_input_t cli_read_hidden(char *buf, size_t len, bool legacy) {
+  struct termios oldt;
+  if (tcgetattr(STDIN_FILENO, &oldt) != 0) {
+    if (errno == ENOTTY) return read_line(buf, len, legacy);
+    OPENSSL_cleanse(buf, len);
+    return CLI_INPUT_ERROR;
+  }
+  struct termios newt = oldt;
+  newt.c_lflag &= ~(tcflag_t)(ECHO | ECHONL);
+  if (tcsetattr(STDIN_FILENO, TCSANOW, &newt) != 0) {
+    (void)tcsetattr(STDIN_FILENO, TCSANOW, &oldt);
+    OPENSSL_cleanse(buf, len);
+    return CLI_INPUT_ERROR;
+  }
+  struct termios applied;
+  cli_input_t status = CLI_INPUT_ERROR;
+  if (tcgetattr(STDIN_FILENO, &applied) == 0 &&
+      !(applied.c_lflag & (ECHO | ECHONL)))
+    status = read_line(buf, len, legacy);
+  else
+    OPENSSL_cleanse(buf, len);
+  if (tcsetattr(STDIN_FILENO, TCSANOW, &oldt) != 0) {
+    (void)tcsetattr(STDIN_FILENO, TCSANOW, &oldt);
+    OPENSSL_cleanse(buf, len);
+    return CLI_INPUT_ERROR;
+  }
+  return status;
+}
+
+cli_input_t cli_ask_secret(const char *label, char *buf, size_t len) {
   printf("    %-*s ", CLI_LABEL_W, label);
   fflush(stdout);
-  struct termios oldt, newt;
-  bool tty = tcgetattr(STDIN_FILENO, &oldt) == 0;
-  if (tty) {
-    newt = oldt;
-    newt.c_lflag &= ~(tcflag_t)ECHO;
-    tcsetattr(STDIN_FILENO, TCSANOW, &newt);
-  }
-  bool fit = read_line(buf, len);
-  if (tty) tcsetattr(STDIN_FILENO, TCSANOW, &oldt);
+  cli_input_t status = cli_read_hidden(buf, len, false);
+  if (status == CLI_INPUT_ERROR || status == CLI_INPUT_INVALID) return status;
   rep(cli_g(CLI_G_SECRET), 8);
   fputs("\n", stdout);
-  return fit;
+  return status;
 }
 
 bool cli_ask_yes(const char *label, bool dflt) {
-  char q[128], a[16];
-  usnprintf(q, sizeof(q), "%s %s", label, dflt ? "(Y/n)" : "(y/N)");
-  printf("    %s ", q);
-  fflush(stdout);
-  read_line(a, sizeof(a));
-  if (!a[0]) return dflt;
-  return a[0] == 'y' || a[0] == 'Y';
+  char a[16];
+  for (;;) {
+    printf("    %s %s ", label, dflt ? "(Y/n)" : "(y/N)");
+    fflush(stdout);
+    cli_input_t status = read_line(a, sizeof(a), false);
+    if (status == CLI_INPUT_END || status == CLI_INPUT_ERROR) return false;
+    if (status == CLI_INPUT_OK) return a[0] ? a[0] == 'y' || a[0] == 'Y' : dflt;
+    cli_err("enter printable ASCII within the field length");
+  }
 }
 
 void cli_summary(const char *title) {
